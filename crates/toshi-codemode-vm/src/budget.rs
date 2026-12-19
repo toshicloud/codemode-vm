@@ -1,0 +1,160 @@
+//! Daemon-safe heap byte and instruction fuel accounting.
+
+use crate::error::VmError;
+
+/// Default maximum heap bytes allowed per VM instance (64 MiB).
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default instruction fuel budget per run.
+pub const DEFAULT_MAX_FUEL: u64 = 10_000_000;
+
+/// Strict byte budget guarding dynamic allocations inside a VM instance.
+#[derive(Debug, Clone)]
+pub struct ByteBudget {
+    limit: usize,
+    used: usize,
+}
+
+impl ByteBudget {
+    /// Creates a new byte budget with the given hard ceiling.
+    #[must_use]
+    pub const fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    /// Maximum bytes permitted by this budget.
+    #[must_use]
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Currently accounted live bytes.
+    #[must_use]
+    pub const fn used(&self) -> usize {
+        self.used
+    }
+
+    /// Remaining bytes before [`VmError::OutOfMemory`].
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    /// Charges `bytes` against the budget, failing closed if the ceiling would be exceeded.
+    pub fn try_alloc(&mut self, bytes: usize) -> Result<(), VmError> {
+        let next = self.used.checked_add(bytes).ok_or(VmError::OutOfMemory {
+            requested: bytes,
+            used: self.used,
+            limit: self.limit,
+        })?;
+        if next > self.limit {
+            return Err(VmError::OutOfMemory {
+                requested: bytes,
+                used: self.used,
+                limit: self.limit,
+            });
+        }
+        self.used = next;
+        Ok(())
+    }
+
+    /// Releases previously charged bytes (e.g., after garbage collection or buffer drop).
+    pub fn release(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
+    /// Fallibly reserves `additional` elements in `vec`, enforcing both [`ByteBudget`] and allocator limits.
+    pub fn try_reserve_vec<T>(&mut self, vec: &mut Vec<T>, additional: usize) -> Result<(), VmError> {
+        let bytes = additional.checked_mul(std::mem::size_of::<T>()).ok_or(VmError::OutOfMemory {
+            requested: usize::MAX,
+            used: self.used,
+            limit: self.limit,
+        })?;
+        self.try_alloc(bytes)?;
+        if vec.try_reserve(additional).is_err() {
+            self.release(bytes);
+            return Err(VmError::OutOfMemory {
+                requested: bytes,
+                used: self.used,
+                limit: self.limit,
+            });
+        }
+        Ok(())
+    }
+
+    /// Fallibly reserves `additional` bytes in `string`, enforcing both [`ByteBudget`] and allocator limits.
+    pub fn try_reserve_string(&mut self, string: &mut String, additional: usize) -> Result<(), VmError> {
+        self.try_alloc(additional)?;
+        if string.try_reserve(additional).is_err() {
+            self.release(additional);
+            return Err(VmError::OutOfMemory {
+                requested: additional,
+                used: self.used,
+                limit: self.limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for ByteBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_HEAP_BYTES)
+    }
+}
+
+/// Deterministic instruction and builtin-work fuel budget.
+#[derive(Debug, Clone)]
+pub struct FuelBudget {
+    limit: u64,
+    consumed: u64,
+}
+
+impl FuelBudget {
+    /// Creates a new fuel budget with the given ceiling.
+    #[must_use]
+    pub const fn new(limit: u64) -> Self {
+        Self { limit, consumed: 0 }
+    }
+
+    /// Total fuel ceiling.
+    #[must_use]
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// Total fuel consumed so far.
+    #[must_use]
+    pub const fn consumed(&self) -> u64 {
+        self.consumed
+    }
+
+    /// Remaining fuel units.
+    #[must_use]
+    pub const fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.consumed)
+    }
+
+    /// Consumes `cost` fuel units, returning [`VmError::FuelExhausted`] when depleted.
+    pub fn consume(&mut self, cost: u64) -> Result<(), VmError> {
+        let next = self.consumed.checked_add(cost).ok_or(VmError::FuelExhausted {
+            consumed: self.consumed,
+            limit: self.limit,
+        })?;
+        if next > self.limit {
+            self.consumed = self.limit;
+            return Err(VmError::FuelExhausted {
+                consumed: self.limit,
+                limit: self.limit,
+            });
+        }
+        self.consumed = next;
+        Ok(())
+    }
+}
+
+impl Default for FuelBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_FUEL)
+    }
+}

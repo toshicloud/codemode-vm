@@ -1,0 +1,33 @@
+[graph]
+all-features = false
+no-default-features = false
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # Keep toshi-codemode-vm pure safe Rust and free of C JS engines, tree-sitter, or async/network runtime lock-in.
+    { name = "rquickjs", reason = "toshi-codemode-vm is a pure-Rust VM; no C QuickJS FFI" },
+    { name = "rquickjs-sys", reason = "toshi-codemode-vm is a pure-Rust VM; no C QuickJS FFI" },
+    { name = "v8", reason = "No V8 C++ binding in toshi-codemode-vm" },
+    { name = "mlua", reason = "No Lua C/C++ binding in toshi-codemode-vm" },
+    { name = "tree-sitter", reason = "Use oxc_parser + oxc_semantic instead of tree-sitter C FFI" },
+    { name = "tokio", reason = "toshi-codemode-vm must remain executor-agnostic (StepResult trampoline)" },
+    { name = "async-std", reason = "toshi-codemode-vm must remain executor-agnostic" },
+    { name = "reqwest", reason = "VM must never perform direct network I/O" },
+    { name = "hyper", reason = "VM must never perform direct network I/O" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
