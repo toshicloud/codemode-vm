@@ -11,6 +11,43 @@ pub(super) fn index(key: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
+pub(super) const GLOBAL_NAMES: &[&str] = &[
+    "undefined",
+    "NaN",
+    "Infinity",
+    "globalThis",
+    "console",
+    "codemode",
+    #[cfg(feature = "indirect-eval")]
+    "eval",
+    "JSON",
+    "Object",
+    "Math",
+    "Reflect",
+    "RegExp",
+    "Map",
+    "Set",
+    "Date",
+    "URL",
+    "URLSearchParams",
+    "structuredClone",
+    "parseInt",
+    "parseFloat",
+    "Promise",
+    "tools",
+    "ToolError",
+    "state",
+    "Number",
+    "String",
+    "Boolean",
+    "Array",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+];
+
 impl Vm {
     pub(super) fn global(name: &str, optional: bool) -> Exec<Value> {
         use Native::*;
@@ -25,6 +62,7 @@ impl Vm {
             "JSON" => Builtin("JSON"),
             "Object" => Builtin("Object"),
             "Math" => Builtin("Math"),
+            "Reflect" => Builtin("Reflect"),
             "RegExp" => Builtin("RegExp"),
             "Map" => Builtin("Map"),
             "Set" => Builtin("Set"),
@@ -106,7 +144,7 @@ impl Vm {
         }
         out.id().ok_or_else(invalid)
     }
-    fn property(&mut self, id: Id, key: Value) -> Exec<Option<(usize, Value)>> {
+    pub(super) fn property(&mut self, id: Id, key: Value) -> Exec<Option<(usize, Value)>> {
         let Cell::Object(fields, _) = self.heap.get(id)? else {
             return Err(invalid());
         };

@@ -110,7 +110,12 @@ impl Vm {
             Kind::UrlSearchParams(_) => return self.url_params_string(v),
             Kind::Map(_) => "[object Map]",
             Kind::Set(_) => "[object Set]",
-            Kind::Object(_) | Kind::Native(Native::Console) => "[object Object]",
+            Kind::Object(_)
+            | Kind::Native(
+                Native::Console
+                | Native::CodeMode
+                | Native::Builtin("Reflect"),
+            ) => "[object Object]",
             Kind::Function(_) | Kind::Native(_) => "function () { [native code] }",
             _ => return Err(invalid()),
         };
@@ -168,8 +173,9 @@ impl Vm {
                 Kind::Number(_) => "number",
                 Kind::Text(_) | Kind::Static(_) => "string",
                 Kind::Native(
-                    Native::Builtin("Math" | "JSON")
+                    Native::Builtin("Math" | "JSON" | "Reflect")
                     | Native::Console
+                    | Native::CodeMode
                     | Native::Tools
                     | Native::Mcp
                     | Native::Server(_),

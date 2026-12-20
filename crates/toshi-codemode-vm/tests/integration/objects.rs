@@ -136,3 +136,149 @@ fn blob_exposes_only_metadata() {
     );
     assert_eq!(out.value, json!(["blob:1", "image/png", 3, true]));
 }
+
+fn run_vm(vm: &mut Vm, src: &str) -> Outcome {
+    vm.load(compile_script(src, &Default::default()).expect(src));
+    loop {
+        match vm.step().unwrap() {
+            StepResult::Yielded => continue,
+            StepResult::Completed(out) => return out,
+            other => panic!("unexpected result for {src:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn typeof_roots_including_codemode_and_globalthis() {
+    let mut vm = Vm::new(VmConfig::default());
+    let src = r#"
+        state.x = 1;
+        const forbidden = [
+            "fetch", "setTimeout", "require", "process",
+            "Deno", "Bun", "std", "os", "fs", "WebAssembly",
+        ].every((k) => typeof globalThis[k] === "undefined");
+        return {
+            tools: typeof tools,
+            codemode: typeof codemode,
+            codemodeStr: String(codemode),
+            state: typeof state,
+            console: typeof console,
+            globalThis: typeof globalThis,
+            reflect: typeof Reflect,
+            reflectStr: String(Reflect),
+            selfCycle: globalThis.globalThis === globalThis,
+            sameState: globalThis.state === state,
+            stateX: globalThis.state.x,
+            forbidden,
+        };
+    "#;
+    let out = run_vm(&mut vm, src);
+    assert_eq!(
+        out.value,
+        json!({
+            "tools": "object",
+            "codemode": "object",
+            "codemodeStr": "[object Object]",
+            "state": "object",
+            "console": "object",
+            "globalThis": "object",
+            "reflect": "object",
+            "reflectStr": "[object Object]",
+            "selfCycle": true,
+            "sameState": true,
+            "stateX": 1,
+            "forbidden": true,
+        })
+    );
+}
+
+#[test]
+fn globalthis_mutation_is_isolated_across_spawns() {
+    let base = toshi_codemode_vm::BaseImage::new(VmConfig {
+        max_heap_bytes: 256 * 1024,
+        ..VmConfig::default()
+    });
+    let mut vm1 = base.spawn();
+    let out1 = run_vm(
+        &mut vm1,
+        r#"
+            globalThis.leak = 1;
+            state.kept = 7;
+            // Drive GC pressure while globalThis.globalThis self-cycle is live.
+            for (let i = 0; i < 4000; i++) { const tmp = { i, arr: [i] }; }
+            return [globalThis.leak, typeof leak, state.kept, globalThis.state.kept];
+        "#,
+    );
+    assert_eq!(out1.value, json!([1, "undefined", 7, 7]));
+
+    let mut vm2 = base.spawn();
+    let out2 = run_vm(
+        &mut vm2,
+        r#"return [typeof globalThis.leak, typeof leak, typeof state.kept];"#,
+    );
+    assert_eq!(out2.value, json!(["undefined", "undefined", "undefined"]));
+}
+
+#[test]
+fn reflect_own_keys_and_get_own_property_descriptor_walk_globalthis() {
+    let mut vm = Vm::new(VmConfig::default());
+    let out = run_vm(
+        &mut vm,
+        r#"
+            state.sentinel = "found-it";
+            const seen = new Set();
+            let found = null;
+            const queue = [globalThis];
+            while (queue.length > 0) {
+                const cur = queue.pop();
+                if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+                seen.add(cur);
+                for (const key of Reflect.ownKeys(cur)) {
+                    const desc = Object.getOwnPropertyDescriptor(cur, key);
+                    if (!desc) continue;
+                    if (key === "sentinel") {
+                        found = {
+                            value: desc.value,
+                            writable: desc.writable,
+                            enumerable: desc.enumerable,
+                            configurable: desc.configurable,
+                        };
+                    }
+                    if (desc.value !== null && typeof desc.value === "object") {
+                        queue.push(desc.value);
+                    }
+                }
+            }
+            const missing = Object.getOwnPropertyDescriptor(globalThis, "doesNotExist");
+            const arrDesc = Object.getOwnPropertyDescriptor([10, 20], "1");
+            const arrLen = Object.getOwnPropertyDescriptor([10, 20], "length");
+            const selfDesc = Object.getOwnPropertyDescriptor(globalThis, "globalThis");
+            return {
+                found,
+                missing: missing === undefined,
+                arr1: arrDesc ? arrDesc.value : null,
+                arrLen: arrLen ? arrLen.value : null,
+                selfMatch: selfDesc ? selfDesc.value === globalThis : false,
+                keysHasGlobalThis: Reflect.ownKeys(globalThis).includes("globalThis"),
+                keysHasReflect: Reflect.ownKeys(globalThis).includes("Reflect"),
+            };
+        "#,
+    );
+    assert_eq!(
+        out.value,
+        json!({
+            "found": {
+                "value": "found-it",
+                "writable": true,
+                "enumerable": true,
+                "configurable": true,
+            },
+            "missing": true,
+            "arr1": 20,
+            "arrLen": 2,
+            "selfMatch": true,
+            "keysHasGlobalThis": true,
+            "keysHasReflect": true,
+        })
+    );
+}
