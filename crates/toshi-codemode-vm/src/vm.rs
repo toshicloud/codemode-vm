@@ -1,9 +1,11 @@
 //! Stackless VM configuration, outcome types, and execution trampoline.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::arena::{Arena, Binding, Cell, exception, invalid};
+use crate::arena::{Arena, Binding, Cell, exception, exception_owned, invalid};
 use crate::budget::{ByteBudget, DEFAULT_MAX_FUEL, DEFAULT_MAX_HEAP_BYTES, FuelBudget};
 use crate::bytecode::{Chunk, Constant, Op, Test};
 use crate::compiler::{CompileOptions, Program};
@@ -295,8 +297,12 @@ impl Vm {
             if let Some(source) = self.session.eval.take() {
                 match self.indirect(chunk, source) {
                     Ok(()) => continue,
-                    Err(VmError::Exception { kind, message }) => {
-                        let v = self.make_error(kind, Value::new(Kind::Static(message)))?;
+                    Err(VmError::Exception {
+                        kind,
+                        message,
+                        label,
+                    }) => {
+                        let v = self.exception_value(kind, message, label)?;
                         if let Some(r) = self.unwind(chunk, Flow::Throw(v))? {
                             return Ok(r);
                         }
@@ -328,8 +334,12 @@ impl Vm {
             };
             let flow = match self.execute(chunk, op) {
                 Ok(flow) => flow,
-                Err(VmError::Exception { kind, message }) => {
-                    let value = self.make_error(kind, Value::new(Kind::Static(message)))?;
+                Err(VmError::Exception {
+                    kind,
+                    message,
+                    label,
+                }) => {
+                    let value = self.exception_value(kind, message, label)?;
                     Flow::Throw(value)
                 }
                 Err(e) => return Err(e),
@@ -343,6 +353,19 @@ impl Vm {
                 return Ok(StepResult::Yielded);
             }
         }
+    }
+
+    pub(super) fn exception_value(
+        &mut self,
+        kind: &'static str,
+        message: Cow<'static, str>,
+        label: Label,
+    ) -> Exec<Value> {
+        let msg = match message {
+            Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
+            Cow::Owned(s) => self.text(&s)?.tagged(label),
+        };
+        self.make_error(kind, msg).map(|v| v.tagged(label))
     }
 
     fn push(&mut self, v: Value) -> Exec {

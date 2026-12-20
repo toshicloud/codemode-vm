@@ -10,9 +10,30 @@ use scan::Scan;
 #[derive(Debug, Default)]
 pub(super) struct MatchCache(pub(super) Option<BudgetedRegex>);
 
-fn syntax(e: VmError) -> VmError {
+fn syntax(pattern: &str, flags: &str, e: VmError, label: Label) -> VmError {
     match e {
-        VmError::Regex(_) => exception("SyntaxError", "invalid regular expression or flags"),
+        VmError::Regex(detail) => {
+            let reason = detail
+                .lines()
+                .rev()
+                .find_map(|line| line.trim().strip_prefix("error:").map(str::trim))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| detail.lines().next().unwrap_or("invalid pattern").trim());
+            let preview_end = pattern.floor_char_boundary(pattern.len().min(64));
+            let ellipsis = if preview_end < pattern.len() {
+                "..."
+            } else {
+                ""
+            };
+            let flags_end = flags.floor_char_boundary(flags.len().min(12));
+            let msg = format!(
+                "invalid regular expression /{}{ellipsis}/{}: {reason}",
+                &pattern[..preview_end],
+                &flags[..flags_end],
+            );
+            let end = msg.floor_char_boundary(msg.len().min(240));
+            exception_owned("SyntaxError", msg[..end].to_owned(), label)
+        }
         other => other,
     }
 }
@@ -142,10 +163,11 @@ impl Vm {
     }
 
     pub(super) fn compile_match(&mut self, source: Value, flags: Value) -> Exec<RegexFlags> {
+        let label = source.label.join(flags.label);
         let source = self.heap.text(source)?;
         let raw = self.heap.text(flags)?;
         self.fuel.consume((source.len() + raw.len()) as u64)?;
-        let parsed = RegexFlags::parse(raw).map_err(syntax)?;
+        let parsed = RegexFlags::parse(raw).map_err(|e| syntax(source, raw, e, label))?;
         if let Some(re) = &self.match_cache.0
             && re.source() == source
             && re.flags() == parsed
@@ -158,7 +180,7 @@ impl Vm {
         self.match_cache.0 = Some(
             self.regex
                 .compile_budgeted(source, raw, &mut self.bytes, &mut self.fuel)
-                .map_err(syntax)?,
+                .map_err(|e| syntax(source, raw, e, label))?,
         );
         Ok(parsed)
     }

@@ -213,8 +213,8 @@ impl Vm {
     pub(super) fn complete(&mut self, chunk: &Chunk, v: Value) -> Exec<StepResult> {
         let (value, label) = match self.json(v) {
             Ok(pair) => pair,
-            Err(VmError::Exception { kind, message }) => {
-                let error = RuntimeError::new(self.bytes.copy(kind)?, self.bytes.copy(message)?);
+            Err(VmError::Exception { kind, message, .. }) => {
+                let error = RuntimeError::new(self.bytes.copy(kind)?, self.bytes.copy(&message)?);
                 return self.report(chunk, error);
             }
             Err(e) => return Err(e),
@@ -297,18 +297,26 @@ fn format_rust_regex(
     raw_source: &str,
     raw_flags: &str,
 ) -> Exec<String> {
-    let body = if raw_source.is_empty() {
+    let raw_body = if raw_source.is_empty() {
         "(?:)"
     } else {
         raw_source
     };
+    let normalized = crate::regex_engine::normalize_js_pattern(raw_body, Some(bytes))?;
+    let body = normalized.as_ref();
     let has_i = raw_flags.contains('i');
     let has_m = raw_flags.contains('m');
     let has_s = raw_flags.contains('s');
     let flags_len = usize::from(has_i) + usize::from(has_m) + usize::from(has_s);
     let prefix_len = if flags_len > 0 { flags_len + 3 } else { 0 };
     let mut out = String::new();
-    bytes.grow_string(&mut out, prefix_len.saturating_add(body.len()))?;
+    let reserve_res = bytes.grow_string(&mut out, prefix_len.saturating_add(body.len()));
+    if let Err(err) = reserve_res {
+        if let Cow::Owned(buf) = normalized {
+            bytes.release(buf.capacity());
+        }
+        return Err(err);
+    }
     if flags_len > 0 {
         out.push_str("(?");
         if has_i {
@@ -336,6 +344,9 @@ fn format_rust_regex(
         } else {
             out.push(c);
         }
+    }
+    if let Cow::Owned(buf) = normalized {
+        bytes.release(buf.capacity());
     }
     Ok(out)
 }

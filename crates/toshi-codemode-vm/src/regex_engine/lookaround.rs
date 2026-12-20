@@ -1,15 +1,19 @@
 //! Permit lookaround, not arbitrary backtracking extensions.
 
+use std::borrow::Cow;
+
 use super::RegexFlags;
 use crate::budget::FuelBudget;
 use crate::error::VmError;
+use crate::host::Label;
 use fancy_regex::{Expr, Regex, RegexBuilder};
 
 const BACKTRACK_LIMIT: usize = 100_000;
 const INPUT_LIMIT: usize = 16 * 1024;
 const LIMIT: VmError = VmError::Exception {
     kind: "RangeError",
-    message: "regex execution limit exceeded",
+    message: Cow::Borrowed("regex execution limit exceeded"),
+    label: Label::TRUSTED_LOCAL,
 };
 
 pub(super) fn charge(input: &str, fuel: &mut FuelBudget) -> Result<(), VmError> {
