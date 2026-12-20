@@ -26,6 +26,9 @@ impl Compiler<'_> {
         Ok(())
     }
     fn block(&mut self, b: &BlockStatement<'_>) -> Result {
+        if b.body.is_empty() {
+            return Ok(());
+        }
         self.enter(b.scope_id.get())?;
         self.statements(&b.body)?;
         self.emit(Op::Exit)

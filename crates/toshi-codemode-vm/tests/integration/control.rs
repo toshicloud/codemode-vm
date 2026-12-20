@@ -568,3 +568,84 @@ fn rejects_invalid_labels_and_continues() {
         );
     }
 }
+
+fn drive_with_config(
+    src: &str,
+    config: VmConfig,
+    timeout: Option<std::time::Duration>,
+) -> Result<StepResult, VmError> {
+    let mut vm = Vm::new(config);
+    vm.load(compile_script(src, &Default::default()).expect(src));
+    if let Some(d) = timeout {
+        vm.set_deadline(Some(std::time::Instant::now() + d));
+    }
+    loop {
+        match vm.step()? {
+            StepResult::Yielded => continue,
+            other => return Ok(other),
+        }
+    }
+}
+
+#[test]
+fn while_true_empty_block_hits_deadline_not_oom() {
+    let config = VmConfig {
+        max_heap_bytes: 8 * 1024 * 1024,
+        max_fuel: 50_000_000,
+        ..VmConfig::default()
+    };
+    let result = drive_with_config(
+        "while (true) {}",
+        config,
+        Some(std::time::Duration::from_millis(150)),
+    );
+    assert!(
+        matches!(result, Err(VmError::DeadlineExceeded)),
+        "expected DeadlineExceeded for empty while(true) loop, got {result:?}"
+    );
+}
+
+#[test]
+fn while_true_temp_allocations_reuse_slots_without_oom() {
+    let config = VmConfig {
+        max_heap_bytes: 1024 * 1024,
+        ..VmConfig::default()
+    };
+    let src = "let i = 0; while (i < 50000) { const o = { a: i, b: [i, i + 1] }; i++; } return i;";
+    let result = drive_with_config(src, config.clone(), None);
+    assert!(
+        matches!(result, Ok(StepResult::Completed(ref out)) if out.value == json!(50_000)),
+        "expected Completed(50000) under 1 MiB heap, got {result:?}"
+    );
+
+    let payload_src =
+        r#"let i = 0; while (i < 20000) { const a = [1, 2, 3]; const s = "x".repeat(64); i++; } return i;"#;
+    let payload_result = drive_with_config(payload_src, config, None);
+    assert!(
+        matches!(payload_result, Ok(StepResult::Completed(ref out)) if out.value == json!(20_000)),
+        "expected Completed(20000) for payload loop under 1 MiB heap, got {payload_result:?}"
+    );
+}
+
+#[test]
+fn live_growth_loop_still_fails_oom_fast() {
+    let config = VmConfig {
+        max_heap_bytes: 8 * 1024 * 1024,
+        ..VmConfig::default()
+    };
+    let start = std::time::Instant::now();
+    let result = drive_with_config(
+        "const kept = []; for (;;) kept.push(new Array(100000).fill(kept.length));",
+        config,
+        None,
+    );
+    assert!(
+        matches!(result, Err(VmError::OutOfMemory { .. })),
+        "expected OutOfMemory for live growth loop, got {result:?}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "live growth OOM took too long: {:?}",
+        start.elapsed()
+    );
+}
