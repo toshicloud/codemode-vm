@@ -59,6 +59,12 @@ pub(super) fn filter(vm: &mut Vm, replacer: Value) -> Exec<Value> {
 pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
     let id = match holder.kind {
         Kind::Array(id) => return Ok(Value::number(vm.heap.array(id)?.len() as f64)),
+        Kind::Uint8Array(id) => {
+            if filter.kind != Kind::Undefined {
+                return Ok(filter);
+            }
+            return Ok(Value::number(vm.typed_array_bytes(id)?.len() as f64));
+        }
         Kind::Object(id) => id,
         _ => return Err(invalid()),
     };
@@ -173,7 +179,7 @@ impl Writer {
             Kind::Number(n) if n.is_finite() => self.push(vm, zmij_ecma::Buffer::new().format(n)),
             Kind::Bool(true) => self.push(vm, "true"),
             Kind::Bool(false) => self.push(vm, "false"),
-            Kind::Object(_) => self.push(vm, "{"),
+            Kind::Object(_) | Kind::Uint8Array(_) => self.push(vm, "{"),
             Kind::Array(_) => self.push(vm, "["),
             Kind::Promise(_)
             | Kind::Native(_)

@@ -201,3 +201,145 @@ fn es2023_non_mutating_methods_and_copy_within() {
         ])
     );
 }
+
+#[test]
+fn uint8array_construct_index_methods_and_for_of() {
+    let out = run(
+        r#"
+        const empty = new Uint8Array();
+        const sized = new Uint8Array(4);
+        sized[0] = 257;
+        sized[1] = -1;
+        sized[2] = 42.9;
+        sized[3] = 0;
+        sized[4] = 99; // OOB silent no-op
+
+        const fromArr = new Uint8Array([10, 20, 256, -2]);
+        const fromU8 = new Uint8Array(fromArr);
+        fromU8[0] = 77;
+
+        const sliced = fromArr.slice(1, 3);
+        const sub = fromArr.subarray(-2);
+        const filled = new Uint8Array(5);
+        filled.fill(9, 1, 4);
+        filled.set([3, 4], 2);
+        filled.set(filled.slice(0, 2), 3);
+
+        const iterated = [];
+        for (const b of fromArr) iterated.push(b);
+
+        const cloned = structuredClone(fromArr);
+        cloned[0] = 123;
+
+        let negErr = "";
+        try { new Uint8Array(-1); } catch (e) { negErr = e.name; }
+        let nanErr = "";
+        try { new Uint8Array(NaN); } catch (e) { nanErr = e.name; }
+        let callErr = "";
+        try { Uint8Array(4); } catch (e) { callErr = e.name; }
+        let oobSetErr = "";
+        try { filled.set([1, 2, 3], 4); } catch (e) { oobSetErr = e.name; }
+
+        return {
+            emptyLen: empty.length,
+            sizedLen: sized.length,
+            sizedByteLen: sized.byteLength,
+            sizedArr: Array.from(sized),
+            sizedOob: sized[4] === undefined,
+            fromArr: Array.from(fromArr),
+            fromU8: Array.from(fromU8),
+            sliced: Array.from(sliced),
+            sub: Array.from(sub),
+            filled: Array.from(filled),
+            iterated,
+            cloned: Array.from(cloned),
+            origAfterClone: fromArr[0],
+            typeOf: typeof sized,
+            isInst: sized instanceof Uint8Array,
+            isArray: Array.isArray(sized),
+            sameGlobal: globalThis.Uint8Array === Uint8Array,
+            str: String(fromArr),
+            json: JSON.stringify(fromArr),
+            has0: Object.hasOwn(fromArr, "0"),
+            has99: Object.hasOwn(fromArr, "99"),
+            desc1: Object.getOwnPropertyDescriptor(fromArr, "1").value,
+            ownKeys: Reflect.ownKeys(fromArr),
+            negErr,
+            nanErr,
+            callErr,
+            oobSetErr,
+        };
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({
+            "emptyLen": 0,
+            "sizedLen": 4,
+            "sizedByteLen": 4,
+            "sizedArr": [1, 255, 42, 0],
+            "sizedOob": true,
+            "fromArr": [10, 20, 0, 254],
+            "fromU8": [77, 20, 0, 254],
+            "sliced": [20, 0],
+            "sub": [0, 254],
+            "filled": [0, 9, 3, 0, 9],
+            "iterated": [10, 20, 0, 254],
+            "cloned": [123, 20, 0, 254],
+            "origAfterClone": 10,
+            "typeOf": "object",
+            "isInst": true,
+            "isArray": false,
+            "sameGlobal": true,
+            "str": "10,20,0,254",
+            "json": r#"{"0":10,"1":20,"2":0,"3":254}"#,
+            "has0": true,
+            "has99": false,
+            "desc1": 20,
+            "ownKeys": ["0", "1", "2", "3"],
+            "negErr": "RangeError",
+            "nanErr": "RangeError",
+            "callErr": "TypeError",
+            "oobSetErr": "RangeError",
+        })
+    );
+}
+
+#[test]
+fn uint8array_oversized_fails_oom_immediately() {
+    let start = std::time::Instant::now();
+    let err = run("return new Uint8Array(256 << 20).length;", VmConfig::default());
+    assert!(
+        matches!(err, Err(VmError::OutOfMemory { .. })),
+        "expected OutOfMemory for 256 MiB Uint8Array, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "oversized Uint8Array took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn uint8array_gc_releases_budget() {
+    let config = VmConfig {
+        max_heap_bytes: 4 * 1024 * 1024,
+        ..VmConfig::default()
+    };
+    let out = run(
+        r#"
+        let total = 0;
+        for (let i = 0; i < 40; i++) {
+            const buf = new Uint8Array(256 * 1024);
+            buf[0] = i;
+            total += buf[0];
+        }
+        return total;
+        "#,
+        config,
+    )
+    .unwrap();
+    assert_eq!(out, json!(780));
+}

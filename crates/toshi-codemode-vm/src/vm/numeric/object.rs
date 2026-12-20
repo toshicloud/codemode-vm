@@ -41,6 +41,13 @@ impl Vm {
                 self.fuel.consume(name.len() as u64)?;
                 let yes = match a.kind {
                     Kind::Array(_) if name != "length" && index(name).is_none() => false,
+                    Kind::Uint8Array(id) => {
+                        index(name).is_some_and(|i| {
+                            self.typed_array_bytes(id)
+                                .ok()
+                                .is_some_and(|b| (i as usize) < b.len())
+                        })
+                    }
                     Kind::Static(_) | Kind::Text(_) => {
                         let s = self.heap.text(a)?;
                         self.fuel.consume(s.len() as u64)?;
@@ -101,6 +108,9 @@ impl Vm {
                                 .filter(|v| v.kind != Kind::Hole)
                         }
                     }
+                    Kind::Uint8Array(id) => index(name)
+                        .and_then(|i| self.typed_array_bytes(id).ok()?.get(i as usize).copied())
+                        .map(|b| Value::number(b as f64).tagged(a.label)),
                     Kind::Static(_) | Kind::Text(_) => {
                         let s = self.heap.text(a)?;
                         self.fuel.consume(s.len() as u64)?;
@@ -144,6 +154,7 @@ impl Vm {
                         | Kind::Date(_)
                         | Kind::Url(_)
                         | Kind::UrlSearchParams(_)
+                        | Kind::Uint8Array(_)
                         | Kind::Native(_)
                 ) {
                     return Err(exception("TypeError", "Reflect.ownKeys called on non-object"));
@@ -210,6 +221,15 @@ impl Vm {
                         let key = self.stringify(Value::number(i as f64))?;
                         visit(self, key, v)?;
                     }
+                }
+            }
+            Kind::Uint8Array(id) => {
+                let len = self.typed_array_bytes(id)?.len();
+                for i in 0..len {
+                    self.fuel.consume(1)?;
+                    let b = *self.typed_array_bytes(id)?.get(i).ok_or_else(invalid)?;
+                    let key = self.stringify(Value::number(i as f64))?;
+                    visit(self, key, Value::number(b as f64).tagged(src.label))?;
                 }
             }
             Kind::Static(_) | Kind::Text(_) => {

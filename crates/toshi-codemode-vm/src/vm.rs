@@ -31,6 +31,7 @@ pub use session::{BaseImage, LabelPolicy, StateEntry};
 pub(crate) mod promises;
 mod strings;
 pub(crate) mod tasks;
+mod typed_array;
 mod url;
 use tasks::Reply;
 mod coerce;

@@ -21,6 +21,7 @@ pub(crate) struct Binding {
 #[derive(Debug)]
 pub(crate) enum Cell {
     Text(String),
+    Bytes(Vec<u8>),
     Shared(std::sync::Arc<str>),
     Host(std::sync::Arc<dyn crate::HostObject>),
     Promise(crate::vm::promises::Promise),
@@ -46,6 +47,7 @@ impl Cell {
             Self::Object(v, _) => v.capacity() * size_of::<(Value, Value)>(),
             Self::Env { vars, .. } => vars.capacity() * size_of::<Binding>(),
             Self::Text(s) => s.capacity(),
+            Self::Bytes(b) => b.capacity(),
             Self::Promise(p) => p.bytes(),
             _ => 0,
         }

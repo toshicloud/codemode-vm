@@ -30,6 +30,7 @@ pub(super) const GLOBAL_NAMES: &[&str] = &[
     "Date",
     "URL",
     "URLSearchParams",
+    "Uint8Array",
     "structuredClone",
     "parseInt",
     "parseFloat",
@@ -69,6 +70,7 @@ impl Vm {
             "Date" => Builtin("Date"),
             "URL" => Builtin("URL"),
             "URLSearchParams" => Builtin("URLSearchParams"),
+            "Uint8Array" => Builtin("Uint8Array"),
             "structuredClone" => Builtin("structuredClone"),
             "parseInt" => Builtin("Number.parseInt"),
             "parseFloat" => Builtin("Number.parseFloat"),
@@ -123,6 +125,9 @@ impl Vm {
         }
         if matches!(v.kind, Kind::UrlSearchParams(_)) {
             return self.url_search_params_entries(v);
+        }
+        if matches!(v.kind, Kind::Uint8Array(_)) {
+            return self.typed_array_items(v);
         }
         if let Kind::Array(id) = v.kind {
             return Ok(id);
@@ -179,6 +184,7 @@ impl Vm {
             | Kind::Date(_)
             | Kind::Url(_)
             | Kind::UrlSearchParams(_)
+            | Kind::Uint8Array(_)
             | Kind::Function(_)
             | Kind::Native(_) => Ok(self.get(obj, key)?.kind != Kind::Undefined),
             _ => Err(exception(
@@ -248,6 +254,10 @@ impl Vm {
                         .unwrap_or(Value::UNDEFINED),
                 }
             }
+            Kind::Uint8Array(id) => index(name)
+                .and_then(|i| self.typed_array_bytes(id).ok()?.get(i).copied())
+                .map(|b| Value::number(b as f64).tagged(obj.label))
+                .unwrap_or(Value::UNDEFINED),
             Kind::Static(_) | Kind::Text(_) => {
                 let s = self.heap.text(obj)?;
                 self.fuel.consume(s.len() as u64)?;
@@ -326,6 +336,18 @@ impl Vm {
                     *items.get_mut(i).ok_or_else(invalid)? = value;
                 } else {
                     items.truncate(length);
+                }
+                Ok(())
+            }
+            Kind::Uint8Array(id) => {
+                if let Some(i) = index(name) {
+                    let byte = self.coerce_uint8(value)?;
+                    let Cell::Bytes(data) = self.heap.get_mut(id)? else {
+                        return Err(invalid());
+                    };
+                    if let Some(slot) = data.get_mut(i) {
+                        *slot = byte;
+                    }
                 }
                 Ok(())
             }
