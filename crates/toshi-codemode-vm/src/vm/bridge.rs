@@ -106,7 +106,7 @@ impl Vm {
         })))
     }
     pub(super) fn dispatch_tool(&mut self, path: Id, args: Value) -> Exec<Value> {
-        let (args, label) = self.json(args)?;
+        let (args, label) = self.tool_args_json(args)?;
         let name = self.heap.text(Value::new(Kind::Text(path)))?;
         let mut found = None;
         for (tool, class) in &self.bridge.effects {

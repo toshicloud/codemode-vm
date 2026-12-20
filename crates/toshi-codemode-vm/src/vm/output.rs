@@ -49,6 +49,18 @@ impl Vm {
     }
 
     pub(super) fn json(&mut self, root: Value) -> Exec<(JsonValue, Label)> {
+        self.json_with(root, RegExpJson::EmptyObject)
+    }
+
+    pub(super) fn tool_args_json(&mut self, root: Value) -> Exec<(JsonValue, Label)> {
+        self.json_with(root, RegExpJson::RustPattern)
+    }
+
+    fn json_with(
+        &mut self,
+        root: Value,
+        regexp_mode: RegExpJson,
+    ) -> Exec<(JsonValue, Label)> {
         let mut stack: Vec<Container> = Vec::new();
         let mut next = Some(root);
         let mut result = None;
@@ -114,9 +126,25 @@ impl Vm {
                         }
                         result = Some(JsonValue::Object(map));
                     }
+                    Kind::RegExp(_) => match regexp_mode {
+                        RegExpJson::EmptyObject => {
+                            result = Some(JsonValue::Object(serde_json::Map::new()));
+                        }
+                        RegExpJson::RustPattern => {
+                            let (source_val, flags_val, _) =
+                                super::matching::fields(&self.heap, v)?;
+                            label = label.join(source_val.label).join(flags_val.label);
+                            let raw_source = self.heap.text(source_val)?;
+                            let raw_flags = self.heap.text(flags_val)?;
+                            self.fuel
+                                .consume((raw_source.len() + raw_flags.len() + 1) as u64)?;
+                            let pattern =
+                                format_rust_regex(&mut self.bytes, raw_source, raw_flags)?;
+                            result = Some(JsonValue::String(pattern));
+                        }
+                    },
                     Kind::Map(_)
                     | Kind::Set(_)
-                    | Kind::RegExp(_)
                     | Kind::UrlSearchParams(_)
                     | Kind::Promise(_) => {
                         result = Some(JsonValue::Object(serde_json::Map::new()))
@@ -256,4 +284,58 @@ impl Vm {
             fuel_consumed: self.fuel.consumed(),
         }))
     }
+}
+
+#[derive(Clone, Copy)]
+enum RegExpJson {
+    EmptyObject,
+    RustPattern,
+}
+
+fn format_rust_regex(
+    bytes: &mut ByteBudget,
+    raw_source: &str,
+    raw_flags: &str,
+) -> Exec<String> {
+    let body = if raw_source.is_empty() {
+        "(?:)"
+    } else {
+        raw_source
+    };
+    let has_i = raw_flags.contains('i');
+    let has_m = raw_flags.contains('m');
+    let has_s = raw_flags.contains('s');
+    let flags_len = usize::from(has_i) + usize::from(has_m) + usize::from(has_s);
+    let prefix_len = if flags_len > 0 { flags_len + 3 } else { 0 };
+    let mut out = String::new();
+    bytes.grow_string(&mut out, prefix_len.saturating_add(body.len()))?;
+    if flags_len > 0 {
+        out.push_str("(?");
+        if has_i {
+            out.push('i');
+        }
+        if has_m {
+            out.push('m');
+        }
+        if has_s {
+            out.push('s');
+        }
+        out.push(')');
+    }
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('/') => out.push('/'),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }

@@ -157,3 +157,131 @@ fn four_mib_split_and_regex_filter_succeeds_under_default_fuel_and_respects_low_
         "expected FuelExhausted under low explicit max_fuel, got {capped:?}"
     );
 }
+
+#[test]
+fn regexp_in_tool_args_coerces_to_rust_pattern_and_keeps_non_arg_json_unchanged() {
+    let src = r#"
+        await tools.grep({
+            audit: /permission\.decide|Gate::|\.admit\(/,
+            im: /foo\.bar/im,
+            ims: /a\.b/ims,
+            globalOnly: /foo/g,
+            mixedJsFlags: /foo/gimsu,
+            empty: new RegExp(""),
+            nested: [/x\(1/i, /y\[2/s],
+            slash: /foo\/bar/,
+            slashI: /foo\/bar/i,
+            literalBackslashSlash: /foo\\\/bar/,
+            classSlash: /[a\/b]/,
+        });
+        state.savedRe = /keep_state_plain/i;
+        return {
+            returnedRe: /keep_return_plain/i,
+            jsonStr: JSON.stringify(/keep_json_plain/i),
+        };
+    "#;
+    let config = VmConfig::default();
+    let program = compile_script(src, &config.compile).expect("compile");
+    let mut vm = Vm::new(config);
+    vm.register_tool("grep", EffectClass::PureRead)
+        .expect("register_tool");
+    vm.load(program);
+    let mut received_args = None;
+    let out = loop {
+        match vm.step().expect("step") {
+            StepResult::Yielded => continue,
+            StepResult::Suspended(wait) => {
+                let call = &wait.to_dispatch[0];
+                received_args = Some(call.args.clone());
+                vm.resume_host(
+                    call.id,
+                    Arc::new(FileView::new("ok", "", None, Label::TRUSTED_LOCAL)),
+                )
+                .expect("resume_host");
+            }
+            StepResult::Completed(out) => break out,
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        received_args.expect("captured tool args"),
+        json!({
+            "audit": r"permission\.decide|Gate::|\.admit\(",
+            "im": r"(?im)foo\.bar",
+            "ims": r"(?ims)a\.b",
+            "globalOnly": "foo",
+            "mixedJsFlags": "(?ims)foo",
+            "empty": "(?:)",
+            "nested": [r"(?i)x\(1", r"(?s)y\[2"],
+            "slash": "foo/bar",
+            "slashI": "(?i)foo/bar",
+            "literalBackslashSlash": r"foo\\/bar",
+            "classSlash": "[a/b]",
+        })
+    );
+    assert_eq!(out.value["returnedRe"], json!({}));
+    assert_eq!(out.value["jsonStr"], json!("{}"));
+    let saved = out
+        .state
+        .iter()
+        .find(|e| e.key == "savedRe")
+        .expect("savedRe entry");
+    assert_eq!(saved.value, json!({}));
+}
+
+#[test]
+fn regexp_in_tool_args_preserves_taint_label() {
+    let src = r#"
+        const tainted = await tools.read({});
+        const re = new RegExp(tainted.text, "i");
+        await tools.grep({ pattern: re });
+        return true;
+    "#;
+    let config = VmConfig::default();
+    let program = compile_script(src, &config.compile).expect("compile");
+    let mut vm = Vm::new(config);
+    vm.register_tool("read", EffectClass::PureRead)
+        .expect("register read");
+    vm.register_tool("grep", EffectClass::PureRead)
+        .expect("register grep");
+    vm.load(program);
+    let mut grep_label = None;
+    let mut grep_args = None;
+    loop {
+        match vm.step().expect("step") {
+            StepResult::Yielded => continue,
+            StepResult::Suspended(wait) => {
+                let call = &wait.to_dispatch[0];
+                if call.tool == "read" {
+                    vm.resume_host(
+                        call.id,
+                        Arc::new(FileView::new(
+                            "untrusted.txt",
+                            "secret_[a-z]+",
+                            None,
+                            Label::UNTRUSTED_EXTERNAL,
+                        )),
+                    )
+                    .expect("resume read");
+                } else {
+                    grep_label = Some(call.args_label);
+                    grep_args = Some(call.args.clone());
+                    vm.resume_host(
+                        call.id,
+                        Arc::new(FileView::new("ok", "", None, Label::TRUSTED_LOCAL)),
+                    )
+                    .expect("resume grep");
+                }
+            }
+            StepResult::Completed(_) => break,
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+    assert_eq!(grep_args, Some(json!({ "pattern": "(?i)secret_[a-z]+" })));
+    assert!(
+        grep_label
+            .expect("captured grep label")
+            .is_untrusted(),
+        "expected UNTRUSTED_EXTERNAL taint on grep tool call, got {grep_label:?}"
+    );
+}
