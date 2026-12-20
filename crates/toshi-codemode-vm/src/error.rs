@@ -1,6 +1,10 @@
 //! Error types returned by the compiler and VM.
 
+use std::borrow::Cow;
+
 use thiserror::Error;
+
+use crate::host::Label;
 
 /// Compile-time diagnostic produced by the `oxc_parser` / `oxc_semantic` frontend.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -89,12 +93,13 @@ pub enum VmError {
     #[error("execution deadline exceeded")]
     DeadlineExceeded,
 
-    /// Static exception before materializing a catchable JS error in the heap.
+    /// Exception before materializing a catchable JS error in the heap.
     #[doc(hidden)]
     #[error("{kind}: {message}")]
     Exception {
         kind: &'static str,
-        message: &'static str,
+        message: Cow<'static, str>,
+        label: Label,
     },
 
     /// Explicit call-frame depth ceiling reached.

@@ -3,10 +3,12 @@
 mod budgeted;
 #[cfg(feature = "lookaround-regex")]
 mod lookaround;
+mod normalize;
 #[cfg(test)]
 mod tests;
 
 pub use budgeted::{BudgetedRegex, RegexMatch};
+pub(crate) use normalize::normalize_js_pattern;
 
 use regex::{Regex, RegexBuilder};
 
@@ -122,8 +124,9 @@ impl RegexEngine {
             )));
         }
         let flags = RegexFlags::parse(flags_raw)?;
+        let normalized = normalize_js_pattern(pattern, None)?;
         let inner = self
-            .linear(pattern, flags)
+            .linear(normalized.as_ref(), flags)
             .map_err(|err| VmError::Regex(err.to_string()))?;
         Ok(CompiledRegex {
             source: pattern.to_owned(),

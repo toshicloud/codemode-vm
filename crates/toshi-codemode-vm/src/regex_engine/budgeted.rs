@@ -1,12 +1,14 @@
 //! VM regex searches keep the original input for anchors and lookbehind.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 #[cfg(feature = "lookaround-regex")]
 use super::lookaround;
-use super::{RegexEngine, RegexFlags};
+use super::{RegexEngine, RegexFlags, normalize_js_pattern};
 use crate::budget::{ByteBudget, FuelBudget};
 use crate::error::VmError;
+use crate::host::Label;
 
 #[derive(Debug)]
 enum Backend {
@@ -59,14 +61,22 @@ impl RegexEngine {
         let mut source = String::new();
         pending.try_reserve_string(&mut source, pattern.len())?;
         source.push_str(pattern);
-        let inner = match self.linear(pattern, flags) {
+        let normalized = normalize_js_pattern(pattern, Some(&mut pending))?;
+        let compiled_pattern = normalized.as_ref();
+        let inner = match self.linear(compiled_pattern, flags) {
             Ok(re) => Backend::Linear(re),
             #[cfg(feature = "lookaround-regex")]
-            Err(regex::Error::Syntax(_)) => {
-                Backend::Lookaround(lookaround::compile(pattern, flags, self.size_limit, fuel)?)
-            }
+            Err(regex::Error::Syntax(_)) => Backend::Lookaround(lookaround::compile(
+                compiled_pattern,
+                flags,
+                self.size_limit,
+                fuel,
+            )?),
             Err(err) => return Err(VmError::Regex(err.to_string())),
         };
+        if let Cow::Owned(buf) = normalized {
+            pending.release(buf.capacity());
+        }
         fuel.consume(0)?;
         let charged = pending.used() - bytes.used();
         *bytes = pending;
@@ -103,7 +113,8 @@ impl BudgetedRegex {
         if !input.is_char_boundary(start) {
             return Err(VmError::Exception {
                 kind: "RangeError",
-                message: "invalid regex byte offset",
+                message: Cow::Borrowed("invalid regex byte offset"),
+                label: Label::TRUSTED_LOCAL,
             });
         }
         let count = match &self.inner {

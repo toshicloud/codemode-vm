@@ -198,8 +198,13 @@ impl Vm {
             }
             _ => {
                 if let Err(e) = self.aggregate(out, method, first) {
-                    if let VmError::Exception { kind, message } = e {
-                        let reason = self.make_error(kind, Value::new(Kind::Static(message)))?;
+                    if let VmError::Exception {
+                        kind,
+                        message,
+                        label,
+                    } = e
+                    {
+                        let reason = self.exception_value(kind, message, label)?;
                         self.resolve(out, Reply::err(reason))?;
                     } else {
                         return Err(e);

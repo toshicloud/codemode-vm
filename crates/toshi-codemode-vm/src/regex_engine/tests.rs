@@ -130,3 +130,35 @@ fn backtracking_exhaustion_is_catchable() -> Result<(), VmError> {
     assert_eq!(bytes.used(), re.charged_bytes());
     Ok(())
 }
+
+#[test]
+fn js_empty_and_nested_character_classes_normalize_and_preserve_source() -> Result<(), VmError> {
+    let engine = RegexEngine::default();
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::default());
+
+    let any = engine.compile_budgeted(r"a[^]*?b", "", &mut bytes, &mut fuel)?;
+    assert_eq!(any.source(), r"a[^]*?b");
+    assert_eq!(bytes.used(), any.charged_bytes());
+    assert_eq!(any.search_at("a\n\r\tb", 0, &mut bytes, &mut fuel)?, Some(0..5));
+    bytes.release(any.charged_bytes());
+
+    let never = engine.compile_budgeted(r"[]", "", &mut bytes, &mut fuel)?;
+    assert_eq!(never.source(), "[]");
+    assert_eq!(bytes.used(), never.charged_bytes());
+    assert_eq!(never.search_at("abc\n", 0, &mut bytes, &mut fuel)?, None);
+    bytes.release(never.charged_bytes());
+
+    let literal_bracket = engine.compile_budgeted(r"[[\]]+", "", &mut bytes, &mut fuel)?;
+    assert_eq!(literal_bracket.source(), r"[[\]]+");
+    assert_eq!(
+        literal_bracket.search_at("x[]y", 0, &mut bytes, &mut fuel)?,
+        Some(1..3)
+    );
+    bytes.release(literal_bracket.charged_bytes());
+
+    let host = engine.compile(r"x[^]+y", "")?;
+    assert_eq!(host.source(), r"x[^]+y");
+    assert!(host.is_match("x\ny"));
+    assert!(!engine.compile("[]", "")?.is_match("a"));
+    Ok(())
+}

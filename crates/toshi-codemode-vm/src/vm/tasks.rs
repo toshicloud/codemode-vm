@@ -279,9 +279,13 @@ impl Vm {
                     self.push(f)?;
                     self.push(args)?;
                     if let Err(e) = self.call(chunk) {
-                        if let VmError::Exception { kind, message } = e {
-                            let reason =
-                                self.make_error(kind, Value::new(Kind::Static(message)))?;
+                        if let VmError::Exception {
+                            kind,
+                            message,
+                            label,
+                        } = e
+                        {
+                            let reason = self.exception_value(kind, message, label)?;
                             self.finish_callback(out, None, Reply::err(reason))?;
                         } else {
                             return Err(e);

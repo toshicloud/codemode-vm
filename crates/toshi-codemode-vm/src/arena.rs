@@ -3,12 +3,27 @@ use crate::value::{Id, Kind, Value};
 use crate::{ByteBudget, FuelBudget, VmError};
 use oxc_semantic::SymbolId;
 
+use std::borrow::Cow;
+
+use crate::host::Label;
+
 pub(crate) type Result<T> = std::result::Result<T, VmError>;
 pub(crate) fn invalid() -> VmError {
     VmError::Unimplemented("invalid bytecode state")
 }
 pub(crate) fn exception(kind: &'static str, message: &'static str) -> VmError {
-    VmError::Exception { kind, message }
+    VmError::Exception {
+        kind,
+        message: Cow::Borrowed(message),
+        label: Label::TRUSTED_LOCAL,
+    }
+}
+pub(crate) fn exception_owned(kind: &'static str, message: String, label: Label) -> VmError {
+    VmError::Exception {
+        kind,
+        message: Cow::Owned(message),
+        label,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

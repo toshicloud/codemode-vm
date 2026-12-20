@@ -285,3 +285,132 @@ fn regexp_in_tool_args_preserves_taint_label() {
         "expected UNTRUSTED_EXTERNAL taint on grep tool call, got {grep_label:?}"
     );
 }
+
+#[test]
+fn js_empty_character_classes_match_and_coerce_in_tool_args() {
+    assert_eq!(
+        run(r#"
+            const any = /use super::detect[^]*?use super::\{/;
+            const sample = "use super::detect;\nline2\nuse super::{a};";
+            const never = /[]/;
+            const bracket = /[[\]]+/;
+            const notOpen = /[^[]+/;
+            return {
+                replaced: sample.replace(any, "REPLACED{"),
+                anySource: any.source,
+                neverMatch: never.test("abc\n"),
+                neverSource: never.source,
+                bracketMatch: "foo[[bar]]".match(bracket),
+                notOpenMatch: "abc[def".match(notOpen),
+            };
+        "#),
+        json!({
+            "replaced": "REPLACED{a};",
+            "anySource": r"use super::detect[^]*?use super::\{",
+            "neverMatch": false,
+            "neverSource": "[]",
+            "bracketMatch": ["[["],
+            "notOpenMatch": ["abc"],
+        })
+    );
+
+    let src = r#"
+        await tools.grep({
+            any: /foo[^]*bar/i,
+            never: /[]/,
+            bracket: /[[\]]/,
+        });
+        return true;
+    "#;
+    let config = VmConfig::default();
+    let program = compile_script(src, &config.compile).expect("compile");
+    let mut vm = Vm::new(config);
+    vm.register_tool("grep", EffectClass::PureRead)
+        .expect("register grep");
+    vm.load(program);
+    let mut captured = None;
+    loop {
+        match vm.step().expect("step") {
+            StepResult::Yielded => continue,
+            StepResult::Suspended(wait) => {
+                captured = Some(wait.to_dispatch[0].args.clone());
+                vm.resume_host(
+                    wait.to_dispatch[0].id,
+                    Arc::new(FileView::new("ok", "", None, Label::TRUSTED_LOCAL)),
+                )
+                .expect("resume grep");
+            }
+            StepResult::Completed(_) => break,
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        captured,
+        Some(json!({
+            "any": r"(?i)foo[\s\S]*bar",
+            "never": r"[^\s\S]",
+            "bracket": r"[\[\]]",
+        }))
+    );
+}
+
+#[test]
+fn regex_syntax_errors_surface_reason_and_preserve_taint() {
+    let msgs = run(r#"
+        const out = [];
+        try { new RegExp("foo[bar"); } catch (e) { out.push([e.name, e.message]); }
+        try { new RegExp("abc", "y"); } catch (e) { out.push([e.name, e.message]); }
+        return out;
+    "#);
+    let arr = msgs.as_array().expect("array");
+    assert_eq!(arr[0][0], "SyntaxError");
+    let m0 = arr[0][1].as_str().expect("msg0");
+    assert!(m0.contains("/foo[bar/"), "expected pattern preview in {m0}");
+    assert!(
+        m0.to_ascii_lowercase().contains("character class"),
+        "expected parse reason in {m0}"
+    );
+    assert_eq!(arr[1][0], "SyntaxError");
+    let m1 = arr[1][1].as_str().expect("msg1");
+    assert!(m1.contains("flag"), "expected flag detail in {m1}");
+
+    // Untrusted regex input must keep UNTRUSTED_EXTERNAL taint on caught SyntaxError.message.
+    let src = r#"
+        const bad = await tools.read({});
+        try {
+            new RegExp(bad.text);
+        } catch (e) {
+            return e.message;
+        }
+        return "unexpected";
+    "#;
+    let config = VmConfig::default();
+    let program = compile_script(src, &config.compile).expect("compile");
+    let mut vm = Vm::new(config);
+    vm.register_tool("read", EffectClass::PureRead)
+        .expect("register read");
+    vm.load(program);
+    let out = loop {
+        match vm.step().expect("step") {
+            StepResult::Yielded => continue,
+            StepResult::Suspended(wait) => {
+                vm.resume_host(
+                    wait.to_dispatch[0].id,
+                    Arc::new(FileView::new(
+                        "bad.txt",
+                        "secret[unclosed",
+                        None,
+                        Label::UNTRUSTED_EXTERNAL,
+                    )),
+                )
+                .expect("resume read");
+            }
+            StepResult::Completed(out) => break out,
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    };
+    assert!(
+        out.label.is_untrusted(),
+        "expected caught SyntaxError.message to retain UNTRUSTED_EXTERNAL taint"
+    );
+}
