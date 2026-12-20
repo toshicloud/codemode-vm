@@ -177,7 +177,7 @@ impl Vm {
         let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let mut label = text.label.join(first.label);
         let s = self.heap.text(text)?;
-        self.fuel.consume(s.len() as u64)?;
+        self.fuel.consume_bytes(s.len())?;
         let len = s.encode_utf16().count();
         let mut out = String::new();
         match method {
@@ -276,7 +276,7 @@ impl Vm {
                     (n as usize).min(len)
                 };
                 let needle = self.heap.text(needle)?;
-                self.fuel.consume(needle.len() as u64)?;
+                self.fuel.consume_bytes(needle.len())?;
                 return Ok(search(method, self.heap.text(text)?, needle, pos)?.tagged(label));
             }
             "String.repeat" => {

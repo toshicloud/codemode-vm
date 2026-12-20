@@ -1,6 +1,7 @@
 //! RegExp state, capture metadata and string matching through the VM.
 use serde_json::{Value, json};
-use toshi_codemode_vm::{StepResult, Vm, VmConfig, compile_script};
+use std::sync::Arc;
+use toshi_codemode_vm::{EffectClass, FileView, Label, StepResult, Vm, VmConfig, compile_script};
 
 fn run(src: &str) -> Value {
     let config = VmConfig::default();
@@ -79,5 +80,80 @@ fn invalid_patterns_and_global_requirements_are_catchable() {
             "let a=[];try{RegExp('(')}catch(e){a.push(e.name)}try{'a'.matchAll(RegExp('a'))}catch(e){a.push(e.name)}try{'a'.replaceAll(RegExp('a'),'b')}catch(e){a.push(e.name)}return a;"
         ),
         json!(["SyntaxError", "TypeError", "TypeError"])
+    );
+}
+
+#[test]
+fn four_mib_split_and_regex_filter_succeeds_under_default_fuel_and_respects_low_cap() {
+    const TOTAL_LINES: usize = 48_000;
+    let mut raw = String::new();
+    let mut expected_hits = 0usize;
+    for i in 0..TOTAL_LINES {
+        if i % 250 == 0 {
+            raw.push_str(&format!(
+                "pub fn target_handler_{i}(ctx: &Context) -> Result<(), Error> {{ Ok(()) }}\n"
+            ));
+            expected_hits += 1;
+        } else {
+            raw.push_str(&format!(
+                "// helper filler line {i:06} padding text for multi-megabyte string split and regex scanning\n"
+            ));
+        }
+    }
+    assert!(raw.len() >= 4 * 1024 * 1024, "expected >= 4 MiB, got {}", raw.len());
+    let expected_bytes = raw.len();
+    let expected_lines = raw.split('\n').count();
+    let src = r#"
+        const file = await tools.read({});
+        const raw = file.text;
+        const lines = raw.split("\n");
+        const re = /pub fn target_handler_\d+/;
+        const hits = lines.filter(l => re.test(l));
+        return { bytes: raw.length, lines: lines.length, hits: hits.length };
+    "#;
+    let run_with = |config: VmConfig| {
+        let program = compile_script(src, &config.compile).expect("compile");
+        let mut vm = Vm::new(config);
+        vm.register_tool("read", EffectClass::PureRead).expect("register_tool");
+        vm.load(program);
+        let mut reply = Some(Arc::new(FileView::new(
+            "large.rs",
+            raw.clone(),
+            None,
+            Label::TRUSTED_LOCAL,
+        )));
+        loop {
+            match vm.step().expect("step") {
+                StepResult::Yielded => continue,
+                StepResult::Suspended(wait) => {
+                    vm.resume_host(wait.to_dispatch[0].id, reply.take().expect("single reply"))
+                        .expect("resume_host");
+                }
+                other => return other,
+            }
+        }
+    };
+
+    match run_with(VmConfig::default()) {
+        StepResult::Completed(out) => {
+            assert_eq!(
+                out.value,
+                json!({
+                    "bytes": expected_bytes,
+                    "lines": expected_lines,
+                    "hits": expected_hits,
+                })
+            );
+        }
+        other => panic!("expected Completed under default fuel, got {other:?}"),
+    }
+
+    let capped = run_with(VmConfig {
+        max_fuel: 500_000,
+        ..VmConfig::default()
+    });
+    assert!(
+        matches!(capped, StepResult::Failed(ref report) if report.error.kind == "FuelExhausted"),
+        "expected FuelExhausted under low explicit max_fuel, got {capped:?}"
     );
 }
