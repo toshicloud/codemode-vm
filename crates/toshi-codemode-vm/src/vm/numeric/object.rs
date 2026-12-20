@@ -107,8 +107,12 @@ impl Vm {
                 let key = self.stringify(b)?;
                 let name = self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
+                let mut enumerable = true;
                 let found = match a.kind {
-                    Kind::Object(id) => self.property(id, key)?.map(|(_, v)| v),
+                    Kind::Object(id) => self.own_property(id, key)?.map(|(value, visible)| {
+                        enumerable = visible;
+                        value.tagged(a.label)
+                    }),
                     Kind::Array(id) => {
                         let items = self.heap.array(id)?;
                         if name == "length" {
@@ -148,7 +152,11 @@ impl Vm {
                 let yes = Value::new(Kind::Bool(true));
                 self.set(desc, Value::new(Kind::Static("value")), value)?;
                 self.set(desc, Value::new(Kind::Static("writable")), yes)?;
-                self.set(desc, Value::new(Kind::Static("enumerable")), yes)?;
+                self.set(
+                    desc,
+                    Value::new(Kind::Static("enumerable")),
+                    Value::new(Kind::Bool(enumerable)),
+                )?;
                 self.set(desc, Value::new(Kind::Static("configurable")), yes)?;
                 Ok(desc.tagged(label).tagged(value.label))
             }
@@ -173,6 +181,12 @@ impl Vm {
                 }
                 let out = self.array()?.tagged(a.label);
                 self.for_own(a, |vm, key, _| vm.append(out, key))?;
+                if let Kind::Object(id) = a.kind
+                    && let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+                    && let Some(stack) = tag.stack
+                {
+                    self.append(out, Value::new(Kind::Static("stack")).tagged(stack.label))?;
+                }
                 Ok(out)
             }
             "Object.keys" | "Object.values" | "Object.entries" => {

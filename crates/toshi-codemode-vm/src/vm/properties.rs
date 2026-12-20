@@ -207,13 +207,26 @@ impl Vm {
         let &(k, v) = fields.get(i).ok_or_else(invalid)?;
         Ok(Some((i, v.tagged(k.label).tagged(key.label))))
     }
+    /// Own value and enumerability. Keep indexed storage limited to ordinary
+    /// fields: callers that mutate fields need a real position in that vector.
+    pub(super) fn own_property(&mut self, id: Id, key: Value) -> Exec<Option<(Value, bool)>> {
+        if let Some((_, value)) = self.property(id, key)? {
+            return Ok(Some((value, true)));
+        }
+        if self.heap.text(key)? == "stack"
+            && let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+        {
+            return Ok(tag.stack.map(|value| (value.tagged(key.label), false)));
+        }
+        Ok(None)
+    }
     pub(super) fn has(&mut self, obj: Value, key: Value) -> Exec<Value> {
         let key = self.stringify(key)?;
         let mut label = self.heap.label(obj)?.join(key.label);
         let exists = match obj.kind {
             Kind::Object(id) => {
-                let found = self.property(id, key)?;
-                if let Some((_, value)) = found {
+                let found = self.own_property(id, key)?;
+                if let Some((value, _)) = found {
                     label = label.join(self.heap.label(value)?);
                 }
                 found.is_some()
@@ -329,7 +342,7 @@ impl Vm {
             Kind::Object(id) => {
                 let own = name == "hasOwnProperty";
                 let is_to_string = name == "toString";
-                if let Some((_, v)) = self.property(id, key)? {
+                if let Some((v, _)) = self.own_property(id, key)? {
                     v
                 } else if own && !self.heap.null_prototype(id)? {
                     Value::new(Kind::Native(Native::Builtin("Object.hasOwnProperty")))
@@ -401,14 +414,20 @@ impl Vm {
         let name = self.heap.text(key)?;
         match obj.kind {
             Kind::Object(id) => {
+                let is_stack = name == "stack";
                 let entry = self.property(id, key)?;
-                let Cell::Object(fields, _) = self.heap.get_mut(id)? else {
+                let Cell::Object(fields, tag) = self.heap.get_mut(id)? else {
                     return Err(invalid());
                 };
                 if let Some((i, _)) = entry {
                     let (stored_key, stored_value) = fields.get_mut(i).ok_or_else(invalid)?;
                     *stored_key = stored_key.tagged(key.label);
                     *stored_value = value;
+                    Ok(())
+                } else if is_stack
+                    && let Some(stack) = tag.as_mut().and_then(|tag| tag.stack.as_mut())
+                {
+                    *stack = value.tagged(key.label);
                     Ok(())
                 } else {
                     self.bytes.push(fields, (key, value))
@@ -470,7 +489,13 @@ impl Vm {
         }
         let key = self.stringify(key)?;
         match obj.kind {
-            Kind::Object(_) => {
+            Kind::Object(id) => {
+                if self.heap.text(key)? == "stack"
+                    && let Cell::Object(_, Some(tag)) = self.heap.get_mut(id)?
+                    && tag.stack.take().is_some()
+                {
+                    return Ok(true);
+                }
                 self.exclude(obj, key)?;
                 Ok(true)
             }
@@ -558,8 +583,13 @@ impl Vm {
         call_id: Option<crate::CallId>,
     ) -> Exec<Value> {
         use crate::arena::ErrorTag;
+        let stack = self.error_stack(chunk, kind, message)?;
         self.bytes.try_alloc(size_of::<ErrorTag>())?;
-        let tag = Box::new(ErrorTag { class: kind, call_id });
+        let tag = Box::new(ErrorTag {
+            class: kind,
+            call_id,
+            stack: Some(stack),
+        });
         let error = Value::new(Kind::Object(
             self.alloc(Cell::Object(Vec::new(), Some(tag)))?,
         ));
@@ -569,8 +599,6 @@ impl Vm {
             Value::new(Kind::Static(kind)),
         )?;
         self.set(error, Value::new(Kind::Static("message")), message)?;
-        let stack = self.error_stack(chunk, kind, message)?;
-        self.set(error, Value::new(Kind::Static("stack")), stack)?;
         Ok(error.tagged(message.label))
     }
     pub(super) fn native(
