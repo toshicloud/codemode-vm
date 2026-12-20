@@ -26,6 +26,7 @@ pub mod budget;
 mod bytecode;
 pub mod compiler;
 pub mod error;
+pub mod heredoc;
 pub mod host;
 pub mod nursery;
 pub mod regex_engine;

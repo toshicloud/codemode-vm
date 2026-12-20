@@ -10,6 +10,7 @@ A pure-Rust, `#![forbid(unsafe_code)]`, executor-agnostic JavaScript and TypeScr
 - **Structured Concurrency (`CallNursery`):** Tags every pending host call with an `EffectClass` (`PureRead`, `Mutating`, `Exec`, `Network`, `Spawn`, `Ask`), cancelling queued and side-effect-free read calls immediately on sibling failure while observing active mutations through a bounded quiesce barrier.
 - **Zero-Copy Typed `HostObject`s:** Exposes immutable host handles (`FileView`, `SearchHits`, `DiffResult`, `BlobHandle`, and custom `HostObject` implementations) directly to scripts without copying megabytes across serialization boundaries.
 - **Linear-Time `RegExp`:** Backed by Rust's BurntSushi `regex` engine by default for guaranteed $O(n)$ matching without catastrophic backtracking (ReDoS), with optional bounded lookaround via `fancy-regex`.
+- **Raw Heredoc Preprocessor (`heredoc`):** Expands `// @input: <ident> <<'TAG'` blocks and `inputs` maps into JSON-escaped `const` bindings (hoisting top-level declarations to line 1 while preserving blank lines for stack-trace line numbers), ignoring directives inside strings, templates, comments, or regex literals.
 - **Per-Value 2-Bit Provenance Labels:** Tracks `TRUSTED_LOCAL`, `UNTRUSTED_EXTERNAL`, and `SECRET` labels per value and per container entry, with a monotonic `has_read_secret()` latch and host `CallPolicy` / `LabelPolicy` hooks.
 
 ## Quickstart
