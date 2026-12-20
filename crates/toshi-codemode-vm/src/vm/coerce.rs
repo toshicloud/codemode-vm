@@ -91,7 +91,51 @@ impl Vm {
         out.push_str(s);
         Ok(())
     }
-    fn scalar(&mut self, v: Value) -> Exec<Value> {
+    pub(super) fn error_string(&mut self, v: Value) -> Exec<Value> {
+        self.error_string_at(v, 0)
+    }
+    fn error_string_at(&mut self, v: Value, depth: usize) -> Exec<Value> {
+        if depth >= self.config.max_call_depth {
+            return Err(VmError::CallDepthExceeded {
+                limit: self.config.max_call_depth,
+            });
+        }
+        let Kind::Object(id) = v.kind else {
+            return Err(exception("TypeError", "expected Error receiver"));
+        };
+        let _ = self.heap.get(id)?;
+        let name_val = self.get(v, Value::new(Kind::Static("name")))?;
+        let msg_val = self.get(v, Value::new(Kind::Static("message")))?;
+        let name = if name_val.kind == Kind::Undefined {
+            Value::new(Kind::Static("Error")).tagged(name_val.label)
+        } else {
+            self.stringify_at(name_val, depth + 1)?
+        };
+        let msg = if msg_val.kind == Kind::Undefined {
+            Value::new(Kind::Static("")).tagged(msg_val.label)
+        } else {
+            self.stringify_at(msg_val, depth + 1)?
+        };
+        let label = v.label.join(name.label).join(msg.label);
+        let name_s = self.heap.text(name)?;
+        let msg_s = self.heap.text(msg)?;
+        self.fuel
+            .consume((name_s.len() + msg_s.len() + 1) as u64)?;
+        if name_s.is_empty() {
+            return Ok(msg.tagged(label));
+        }
+        if msg_s.is_empty() {
+            return Ok(name.tagged(label));
+        }
+        let mut out = String::new();
+        self.bytes
+            .grow_string(&mut out, name_s.len().saturating_add(2).saturating_add(msg_s.len()))?;
+        out.push_str(name_s);
+        out.push_str(": ");
+        out.push_str(msg_s);
+        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+    }
+    fn scalar_at(&mut self, v: Value, depth: usize) -> Exec<Value> {
         let s = match v.kind {
             Kind::Text(_) | Kind::Static(_) => return Ok(v),
             Kind::Number(n) => {
@@ -112,8 +156,13 @@ impl Vm {
             Kind::Uint8Array(_) => return self.typed_array_string(v),
             Kind::Map(_) => "[object Map]",
             Kind::Set(_) => "[object Set]",
-            Kind::Object(_)
-            | Kind::Native(
+            Kind::Object(id) => {
+                if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) {
+                    return self.error_string_at(v, depth);
+                }
+                "[object Object]"
+            }
+            Kind::Native(
                 Native::Console
                 | Native::CodeMode
                 | Native::Builtin("Reflect"),
@@ -124,8 +173,11 @@ impl Vm {
         Ok(Value::new(Kind::Static(s)).tagged(v.label))
     }
     pub(super) fn stringify(&mut self, v: Value) -> Exec<Value> {
+        self.stringify_at(v, 0)
+    }
+    fn stringify_at(&mut self, v: Value, depth: usize) -> Exec<Value> {
         let Kind::Array(root) = v.kind else {
-            return self.scalar(v);
+            return self.scalar_at(v, depth);
         };
         let mut work = Vec::new();
         let mut out = String::new();
@@ -147,14 +199,14 @@ impl Vm {
                 if work.iter().any(|(id, _)| *id == child) {
                     continue;
                 }
-                if work.len() >= self.config.max_call_depth {
+                if depth.saturating_add(work.len()) >= self.config.max_call_depth {
                     return Err(VmError::CallDepthExceeded {
                         limit: self.config.max_call_depth,
                     });
                 }
                 self.bytes.push(&mut work, (child, 0))?;
             } else if !item.nullish() && item.kind != Kind::Hole {
-                let s = self.scalar(item)?;
+                let s = self.scalar_at(item, depth)?;
                 self.append_text(&mut out, s)?;
             }
         }

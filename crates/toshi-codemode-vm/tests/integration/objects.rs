@@ -282,3 +282,88 @@ fn reflect_own_keys_and_get_own_property_descriptor_walk_globalthis() {
         })
     );
 }
+
+#[test]
+fn error_and_tool_error_stringify_with_name_and_message() {
+    let mut vm = Vm::new(VmConfig::default());
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    let src = r#"
+        const e = new Error("x");
+        e.name = "";
+        const custom = new Error("x");
+        custom.toString = () => "override";
+        const settled = await Promise.allSettled([tools.read({})]);
+        const reason = settled[0].reason;
+        console.log(reason);
+        return {
+            err: String(new Error("boom")),
+            typeErr: String(new TypeError("bad")),
+            empty: String(new Error()),
+            template: `${new RangeError("oob")}`,
+            method: new Error("hi").toString(),
+            noName: String(e),
+            override: custom.toString(),
+            reasonStr: String(reason),
+            reasonMethod: reason.toString(),
+            plain: String({ a: 1 }),
+        };
+    "#;
+    vm.load(compile_script(src, &Default::default()).expect(src));
+    let out = loop {
+        match vm.step().unwrap() {
+            StepResult::Yielded => continue,
+            StepResult::Suspended(wait) => {
+                vm.reject(wait.to_dispatch[0].id, "failed", "gone").unwrap();
+            }
+            StepResult::Completed(out) => break out,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    };
+    assert_eq!(
+        out.value,
+        json!({
+            "err": "Error: boom",
+            "typeErr": "TypeError: bad",
+            "empty": "Error",
+            "template": "RangeError: oob",
+            "method": "Error: hi",
+            "noName": "x",
+            "override": "override",
+            "reasonStr": "ToolError: gone",
+            "reasonMethod": "ToolError: gone",
+            "plain": "[object Object]",
+        })
+    );
+    assert_eq!(out.console.len(), 1);
+    assert_eq!(out.console[0].message, "ToolError: gone");
+}
+
+#[test]
+fn error_to_string_guards_cycles_and_preserves_taint() {
+    for src in [
+        r#"const e = new Error("x"); e.message = e; return String(e);"#,
+        r#"const e = new Error("x"); e.message = [e]; return String(e);"#,
+    ] {
+        let mut vm = Vm::new(VmConfig::default());
+        vm.load(compile_script(src, &Default::default()).expect(src));
+        let err = loop {
+            match vm.step() {
+                Ok(StepResult::Yielded) => continue,
+                Err(e) => break e,
+                Ok(other) => panic!("expected CallDepthExceeded for {src:?}, got {other:?}"),
+            }
+        };
+        assert!(
+            matches!(err, toshi_codemode_vm::VmError::CallDepthExceeded { .. }),
+            "expected CallDepthExceeded for {src:?}, got {err:?}"
+        );
+    }
+
+    let out = run(
+        r#"const f = await tools.read({}); return String(new Error(f.text));"#,
+        FileView::new("u.txt", "secret", None, Label::UNTRUSTED_EXTERNAL),
+        VmConfig::default(),
+    );
+    assert_eq!(out.value, json!("Error: secret"));
+    assert!(out.label.is_untrusted());
+}

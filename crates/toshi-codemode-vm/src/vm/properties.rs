@@ -241,7 +241,18 @@ impl Vm {
                 self.tool_path(obj, key)?
             }
             Kind::Native(Native::Promise) | Kind::Promise(_) => Self::promise_method(obj, name),
-            Kind::Object(id) => self.property(id, key)?.map_or(Value::UNDEFINED, |(_, v)| v),
+            Kind::Object(id) => {
+                let is_to_string = name == "toString";
+                if let Some((_, v)) = self.property(id, key)? {
+                    v
+                } else if is_to_string
+                    && matches!(self.heap.get(id)?, Cell::Object(_, Some(_)))
+                {
+                    Value::new(Kind::Native(Native::Builtin("Error.toString")))
+                } else {
+                    Value::UNDEFINED
+                }
+            }
             Kind::Array(id) => {
                 let items = self.heap.array(id)?;
                 match name {
