@@ -18,6 +18,20 @@ impl Vm {
         Err(exception("TypeError", "expected host object"))
     }
 
+    pub(super) fn host_projection(&mut self, id: Id) -> Exec<(JsonValue, Label)> {
+        let Cell::Host(handle) = self.heap.get(id)? else {
+            return Err(invalid());
+        };
+        // File contents can be much larger than the VM heap. Check before
+        // asking the host to materialize the otherwise zero-copy string.
+        if let Some(file) = handle.downcast_ref::<FileView>() {
+            let len = file.byte_len();
+            self.bytes.try_alloc(len)?;
+            self.bytes.release(len);
+        }
+        Ok((handle.to_json(), handle.label()))
+    }
+
     fn shared_string(&mut self, text: Arc<str>) -> Exec<Value> {
         Ok(Value::new(Kind::Text(self.alloc(Cell::Shared(text))?)))
     }
@@ -238,7 +252,7 @@ impl Vm {
             (self.stringify(pattern)?, Value::new(Kind::Static("")))
         };
         self.compile_match(source, flags)?;
-        let regex = self.match_cache.0.as_ref().ok_or_else(invalid)?;
+        let regex = self.match_cache.current()?;
         let matches = file.grep_budgeted(regex, limit, &mut self.bytes, &mut self.fuel)?;
         let out = self.array()?;
         for &(line, s) in &matches {

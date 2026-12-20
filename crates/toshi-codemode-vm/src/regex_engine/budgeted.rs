@@ -61,7 +61,7 @@ impl RegexEngine {
         let mut source = String::new();
         pending.try_reserve_string(&mut source, pattern.len())?;
         source.push_str(pattern);
-        let normalized = normalize_js_pattern(pattern, Some(&mut pending))?;
+        let normalized = normalize_js_pattern(pattern, flags.unicode, Some(&mut pending))?;
         let compiled_pattern = normalized.as_ref();
         let inner = match self.linear(compiled_pattern, flags) {
             Ok(re) => Backend::Linear(re),
@@ -96,6 +96,25 @@ impl BudgetedRegex {
 
     pub const fn flags(&self) -> RegexFlags {
         self.flags
+    }
+
+    pub(crate) fn capture_names(&self) -> impl Iterator<Item = Option<&str>> {
+        let linear = match &self.inner {
+            Backend::Linear(re) => Some(re.capture_names()),
+            #[cfg(feature = "lookaround-regex")]
+            _ => None,
+        };
+        let names = linear.into_iter().flatten();
+        #[cfg(feature = "lookaround-regex")]
+        let names = names.chain(
+            match &self.inner {
+                Backend::Lookaround(re) => Some(re.capture_names()),
+                _ => None,
+            }
+            .into_iter()
+            .flatten(),
+        );
+        names
     }
 
     /// Release this many bytes on eviction.

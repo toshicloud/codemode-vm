@@ -37,7 +37,7 @@ impl Vm {
 
     pub(super) fn typed_array_bytes(&self, id: Id) -> Exec<&[u8]> {
         match self.heap.get(id)? {
-            Cell::Bytes(data) => Ok(data),
+            Cell::Bytes { data, .. } => Ok(data),
             _ => Err(invalid()),
         }
     }
@@ -58,7 +58,7 @@ impl Vm {
     }
 
     pub(super) fn make_uint8_array(&mut self, data: Vec<u8>, label: Label) -> Exec<Value> {
-        let id = self.alloc(Cell::Bytes(data))?;
+        let id = self.alloc(Cell::Bytes { data, label })?;
         Ok(Value::new(Kind::Uint8Array(id)).tagged(label))
     }
 
@@ -79,6 +79,7 @@ impl Vm {
     }
 
     pub(super) fn typed_array_items(&mut self, v: Value) -> Exec<Id> {
+        let v = v.tagged(self.heap.label(v)?);
         let Kind::Uint8Array(id) = v.kind else {
             return Err(invalid());
         };
@@ -93,6 +94,7 @@ impl Vm {
     }
 
     pub(super) fn typed_array_string(&mut self, v: Value) -> Exec<Value> {
+        let v = v.tagged(self.heap.label(v)?);
         let Kind::Uint8Array(id) = v.kind else {
             return Err(invalid());
         };
@@ -138,14 +140,16 @@ impl Vm {
         receiver: Value,
         args: Id,
     ) -> Exec<Value> {
+        let receiver = receiver.tagged(self.heap.label(receiver)?);
         let list = self.heap.array(args)?;
         let a = list.first().copied().unwrap_or(Value::UNDEFINED);
         let b = list.get(1).copied().unwrap_or(Value::UNDEFINED);
         let c = list.get(2).copied().unwrap_or(Value::UNDEFINED);
+        let a = a.tagged(self.heap.label(a)?);
         match method {
             "Uint8Array" => {
                 if a.kind == Kind::Undefined {
-                    return self.make_uint8_array(Vec::new(), Label::TRUSTED_LOCAL);
+                    return self.make_uint8_array(Vec::new(), a.label);
                 }
                 if let Kind::Uint8Array(src_id) = a.kind {
                     let src_len = self.typed_array_bytes(src_id)?.len();
@@ -171,7 +175,7 @@ impl Vm {
                         if item.kind == Kind::Hole {
                             continue;
                         }
-                        label = label.join(item.label);
+                        label = label.join(self.heap.label(item)?);
                         *slot = self.coerce_uint8(item)?;
                     }
                     return self.make_uint8_array(data, label);
@@ -211,14 +215,16 @@ impl Vm {
                 let (start, end) = (start.min(len), end.min(len));
                 if end > start {
                     self.fuel.consume_bytes(end - start)?;
-                    let Cell::Bytes(data) = self.heap.get_mut(id)? else {
+                    let Cell::Bytes { data, .. } = self.heap.get_mut(id)? else {
                         return Err(invalid());
                     };
                     if let Some(dst) = data.get_mut(start..end) {
                         dst.fill(byte);
                     }
                 }
-                Ok(receiver.tagged(a.label))
+                self.heap
+                    .join_label(id, a.label.join(b.label).join(c.label))?;
+                Ok(receiver.tagged(self.heap.label(receiver)?))
             }
             "Uint8Array.set" => {
                 let Kind::Uint8Array(dst_id) = receiver.kind else {
@@ -233,6 +239,7 @@ impl Vm {
                     }
                     n.trunc() as usize
                 };
+                let mut label = a.label.join(b.label);
                 let dst_len = self.typed_array_bytes(dst_id)?.len();
                 if let Kind::Uint8Array(src_id) = a.kind {
                     let src_len = self.typed_array_bytes(src_id)?.len();
@@ -242,14 +249,14 @@ impl Vm {
                     };
                     self.fuel.consume_bytes(src_len)?;
                     if src_id == dst_id {
-                        let Cell::Bytes(dst) = self.heap.get_mut(dst_id)? else {
+                        let Cell::Bytes { data: dst, .. } = self.heap.get_mut(dst_id)? else {
                             return Err(invalid());
                         };
                         dst.copy_within(0..src_len, offset);
                     } else {
                         let mut tmp = self.alloc_bytes(src_len)?;
                         tmp.copy_from_slice(self.typed_array_bytes(src_id)?);
-                        let Cell::Bytes(dst) = self.heap.get_mut(dst_id)? else {
+                        let Cell::Bytes { data: dst, .. } = self.heap.get_mut(dst_id)? else {
                             return Err(invalid());
                         };
                         let Some(target) = dst.get_mut(offset..end) else {
@@ -258,6 +265,7 @@ impl Vm {
                         target.copy_from_slice(&tmp);
                         self.bytes.release(tmp.capacity());
                     }
+                    self.heap.join_label(dst_id, label)?;
                     return Ok(Value::UNDEFINED);
                 }
                 let src = self.iterable(a)?;
@@ -271,13 +279,14 @@ impl Vm {
                     for (i, slot) in tmp.iter_mut().enumerate() {
                         self.fuel.consume(1)?;
                         let item = *self.heap.array(src)?.get(i).ok_or_else(invalid)?;
+                        label = label.join(self.heap.label(item)?);
                         *slot = if item.kind == Kind::Hole {
                             0
                         } else {
                             self.coerce_uint8(item)?
                         };
                     }
-                    let Cell::Bytes(dst) = self.heap.get_mut(dst_id)? else {
+                    let Cell::Bytes { data: dst, .. } = self.heap.get_mut(dst_id)? else {
                         return Err(invalid());
                     };
                     let Some(target) = dst.get_mut(offset..end) else {
@@ -288,6 +297,7 @@ impl Vm {
                 })();
                 self.bytes.release(cap);
                 filled?;
+                self.heap.join_label(dst_id, label)?;
                 Ok(Value::UNDEFINED)
             }
             _ => Err(invalid()),

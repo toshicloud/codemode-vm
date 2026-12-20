@@ -1,0 +1,298 @@
+//! Run each flow independently so one labeled result cannot mask a lost label.
+use serde_json::{Value, json};
+use std::sync::Arc;
+use toshi_codemode_vm::{
+    BlobHandle, EffectClass, HostObject, Label, StepResult, Vm, VmConfig, compile_script,
+};
+
+const LABELS: [Label; 4] = [
+    Label::TRUSTED_LOCAL,
+    Label::SECRET,
+    Label::UNTRUSTED_EXTERNAL,
+    Label::SECRET.join(Label::UNTRUSTED_EXTERNAL),
+];
+
+fn run(body: &str, label: Label, host: Option<Arc<dyn HostObject>>) -> StepResult {
+    let source = format!("const x = await tools.read(); {body}");
+    let mut vm = Vm::new(VmConfig::default());
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    vm.load(compile_script(&source, &Default::default()).expect(body));
+    let mut reply = Some(host);
+    loop {
+        match vm.step().expect(body) {
+            StepResult::Yielded => continue,
+            StepResult::Suspended(wait) => {
+                let id = wait.to_dispatch[0].id;
+                match reply.take().expect(body) {
+                    Some(obj) => vm.resume_host(id, obj),
+                    None => vm.resume(id, json!("7"), label),
+                }
+                .expect(body);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn flows(setup: &str, cases: &[(&str, Value)]) {
+    for (expr, expected) in cases {
+        let body = format!("{setup} return {expr}");
+        for label in LABELS {
+            let StepResult::Completed(out) = run(&body, label, None) else {
+                panic!("did not complete: {body}");
+            };
+            assert_eq!(&out.value, expected, "{body}");
+            assert_eq!(out.label, label, "{body}");
+        }
+    }
+}
+
+#[test]
+fn builtins_observe_provenance_at_each_boundary() {
+    flows(
+        "",
+        &[
+            ("Object.fromEntries(new Map([[x,1]]))['7']", json!(1)),
+            (
+                "Object.fromEntries(new URLSearchParams('k='+x)).k",
+                json!("7"),
+            ),
+            ("x.match(/(?<a>.)/).groups.a", json!("7")),
+            ("x.replace(/(?<a>.)/,'$<a>')", json!("7")),
+            ("encodeURI(x)", json!("7")),
+            ("decodeURI(x)", json!("7")),
+            ("encodeURIComponent(x)", json!("7")),
+            ("decodeURIComponent(x)", json!("7")),
+            ("btoa(x)", json!("Nw==")),
+            ("atob(btoa(x))", json!("7")),
+            ("new TextEncoder().encode(x)[0]", json!(55)),
+            (
+                "new TextDecoder().decode(new Uint8Array([Number(x)+48]))",
+                json!("7"),
+            ),
+            ("String.fromCharCode(Number(x)+48)", json!("7")),
+            ("Number(x).toString(2)", json!("111")),
+            ("[x].entries()[0][1]", json!("7")),
+            ("(v=>v).bind(null,x)()", json!("7")),
+            ("await new Promise(ok=>ok(x))", json!("7")),
+        ],
+    );
+    flows(
+        "const u=new URL('https://x/');u.search='q='+x;",
+        &[
+            ("u.searchParams.get('q')", json!("7")),
+            ("u.href", json!("https://x/?q=7")),
+        ],
+    );
+}
+
+#[test]
+fn byte_provenance_follows_aliases_copies_and_overwrites() {
+    flows(
+        "const u=new Uint8Array(1);const alias=u;alias[0]=Number(x);",
+        &[
+            ("u[0]", json!(7)),
+            ("u.byteLength", json!(1)),
+            ("u.slice()[0]", json!(7)),
+            ("u.subarray()[0]", json!(7)),
+            ("new Uint8Array(u)[0]", json!(7)),
+            ("structuredClone(u)[0]", json!(7)),
+            ("[...u][0]", json!(7)),
+            ("String(u)", json!("7")),
+            ("u", json!({"0":7})),
+            ("JSON.stringify(u)", json!(r#"{"0":7}"#)),
+        ],
+    );
+    for write in [
+        "u.set([x])",
+        "u.set(new Uint8Array([x]))",
+        "u.fill(x)",
+        "const v=new Uint8Array(1);v[0]=x;u.set(v)",
+    ] {
+        flows(
+            &format!("const u=new Uint8Array(1);{write};"),
+            &[("u[0]", json!(7))],
+        );
+    }
+    flows(
+        "const u=new Uint8Array(1);u[0]=x;u[0]=1;",
+        &[("u[0]", json!(1))],
+    );
+}
+
+#[test]
+fn callbacks_preserve_sources_predicates_and_misses() {
+    for label in LABELS {
+        let body = "return [x,1].map(v=>v)[1]";
+        let StepResult::Completed(out) = run(body, label, None) else {
+            panic!("did not complete: {body}");
+        };
+        assert_eq!(out.label, Label::TRUSTED_LOCAL);
+    }
+    flows(
+        "const a=[3,4];",
+        &[
+            ("a.findIndex(v=>x==='7')", json!(0)),
+            ("a.findLastIndex(v=>x==='7')", json!(1)),
+            ("a.findIndex(v=>x==='0')", json!(-1)),
+            ("a.find(v=>x==='7')", json!(3)),
+            ("a.findLast(v=>x==='7')", json!(4)),
+            ("a.find(v=>x==='0')", Value::Null),
+            ("a.filter(v=>x==='7')[0]", json!(3)),
+            ("a.filter(v=>x==='0').length", json!(0)),
+            ("a.every(v=>x==='7')", json!(true)),
+            ("a.some(v=>x==='0')", json!(false)),
+            ("a.map(v=>x)[0]", json!("7")),
+            ("a.flatMap(v=>[x])[0]", json!("7")),
+            ("a.reduce((acc,v)=>v===3?x:0,1)", json!(0)),
+        ],
+    );
+    flows(
+        "const a=[x];",
+        &[
+            ("a.findIndex(()=>true)", json!(0)),
+            ("a.every(()=>false)", json!(false)),
+            ("a.some(()=>true)", json!(true)),
+            ("a.map(()=>1)[0]", json!(1)),
+            ("a.flatMap(()=>[1])[0]", json!(1)),
+            ("a.reduce(()=>1,0)", json!(1)),
+        ],
+    );
+}
+
+#[test]
+fn collection_queries_and_views_preserve_stored_provenance() {
+    flows(
+        "const m=new Map();m.set(x,1);",
+        &[
+            ("m.get('7')", json!(1)),
+            ("m.has('7')", json!(true)),
+            ("m.delete('7')", json!(true)),
+            ("m.size", json!(1)),
+            ("m.values()[0]", json!(1)),
+            ("m.entries()[0][1]", json!(1)),
+        ],
+    );
+    flows(
+        "const m=new Map([['k',x]]);",
+        &[
+            ("m.keys()[0]", json!("k")),
+            ("m.has('k')", json!(true)),
+            ("m.size", json!(1)),
+        ],
+    );
+    for label in LABELS {
+        let StepResult::Completed(out) = run(
+            "const m=new Map();m.set(x,1);m.set('local',2);return m.get('local')",
+            label,
+            None,
+        ) else {
+            panic!("expected local map value")
+        };
+        assert_eq!(out.label, Label::TRUSTED_LOCAL);
+    }
+    flows(
+        "const s=new Set();s.add(x);",
+        &[
+            ("s.has('7')", json!(true)),
+            ("s.delete('7')", json!(true)),
+            ("s.size", json!(1)),
+            ("s.values()[0]", json!("7")),
+        ],
+    );
+}
+
+#[test]
+fn property_selection_enumeration_and_lengths_preserve_labels() {
+    flows(
+        "const o={};o[x]=1;",
+        &[
+            ("o['7']", json!(1)),
+            ("'7' in o", json!(true)),
+            ("({...o})['7']", json!(1)),
+            ("Object.assign({},o)['7']", json!(1)),
+            ("Object.keys(o)[0]", json!("7")),
+            ("Object.values(o)[0]", json!(1)),
+            ("Object.entries(o)[0][1]", json!(1)),
+            ("Object.hasOwn(o,'7')", json!(true)),
+            ("Object.fromEntries([[x,1]])['7']", json!(1)),
+        ],
+    );
+    flows(
+        "",
+        &[
+            ("Object.keys({k:x})[0]", json!("k")),
+            ("Object.hasOwn({k:x},'k')", json!(true)),
+            ("x.length", json!(1)),
+            ("[x].length", json!(1)),
+            ("[].push(x)", json!(1)),
+            ("Array(Number(x)).length", json!(7)),
+        ],
+    );
+}
+
+#[test]
+fn query_pairs_and_url_parts_preserve_labels() {
+    flows(
+        "const q=new URLSearchParams();q.append(x,'ok');",
+        &[
+            ("q.get('7')", json!("ok")),
+            ("q.getAll('7')[0]", json!("ok")),
+            ("q.has('7')", json!(true)),
+            ("q.size", json!(1)),
+            ("q.toString()", json!("7=ok")),
+        ],
+    );
+    flows(
+        "const u=new URL('https://example.org/');u.searchParams.set('k',x);",
+        &[
+            ("u.searchParams.has('k')", json!(true)),
+            ("u.searchParams.size", json!(1)),
+            ("u.search", json!("?k=7")),
+            ("u.href", json!("https://example.org/?k=7")),
+            ("JSON.stringify(u)", json!(r#""https://example.org/?k=7""#)),
+        ],
+    );
+}
+
+#[test]
+fn uncaught_values_and_error_fields_reach_the_report() {
+    for body in [
+        "throw x",
+        "throw new Error(x)",
+        "throw {name:'Error', message:x}",
+    ] {
+        for label in LABELS {
+            let StepResult::Failed(report) = run(body, label, None) else {
+                panic!("expected failure: {body}");
+            };
+            assert_eq!(report.error.message, "7", "{body}");
+            assert_eq!(report.error.label, label, "{body}");
+        }
+    }
+}
+
+#[test]
+fn host_json_projects_data_and_labels_at_both_boundaries() {
+    for label in LABELS {
+        for stringify in [false, true] {
+            let blob = BlobHandle::new("blob:1", "image/png", [1, 2, 3], label);
+            let expected = json!({"item": blob.to_json()});
+            let body = if stringify {
+                "return JSON.stringify({item:x})"
+            } else {
+                "return {item:x}"
+            };
+            let StepResult::Completed(out) = run(body, label, Some(Arc::new(blob))) else {
+                panic!("did not complete: {body}");
+            };
+            let value = if stringify {
+                serde_json::from_str(out.value.as_str().unwrap()).unwrap()
+            } else {
+                out.value
+            };
+            assert_eq!(value, expected);
+            assert_eq!(out.label, label);
+        }
+    }
+}

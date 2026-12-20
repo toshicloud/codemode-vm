@@ -209,7 +209,7 @@ fn globalthis_mutation_is_isolated_across_spawns() {
             return [globalThis.leak, typeof leak, state.kept, globalThis.state.kept];
         "#,
     );
-    assert_eq!(out1.value, json!([1, "undefined", 7, 7]));
+    assert_eq!(out1.value, json!([1, "number", 7, 7]));
 
     let mut vm2 = base.spawn();
     let out2 = run_vm(

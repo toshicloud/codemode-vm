@@ -4,6 +4,7 @@ use crate::{ByteBudget, CompileError, VmError};
 use oxc_ast::ast::*;
 use oxc_semantic::{ScopeId, Scoping, SymbolFlags, SymbolId};
 use oxc_span::GetSpan;
+use std::collections::HashMap;
 mod control;
 mod expressions;
 mod patterns;
@@ -15,12 +16,15 @@ pub(super) fn compile(
     body: &[Statement<'_>],
     source: &str,
     offset: usize,
+    max_heap_bytes: usize,
 ) -> Result<Chunk> {
     let mut c = Compiler {
         scopes,
         source,
         chunk: Chunk::default(),
-        bytes: ByteBudget::default(),
+        text_pool: HashMap::new(),
+        num_pool: HashMap::new(),
+        bytes: ByteBudget::new(max_heap_bytes),
         location: Location { line: 1, column: 1 },
         lines: Vec::new(),
         offset,
@@ -66,6 +70,8 @@ struct Compiler<'a> {
     scopes: &'a Scoping,
     source: &'a str,
     chunk: Chunk,
+    text_pool: HashMap<String, u32>,
+    num_pool: HashMap<u64, u32>,
     bytes: ByteBudget,
     location: Location,
     lines: Vec<u32>,
@@ -73,6 +79,25 @@ struct Compiler<'a> {
     loops: Vec<ControlTarget>,
     labels: Vec<u32>,
     label_base: usize,
+}
+
+// Reserve the next table before adding a key. Account for the control byte
+// per slot and the empty buckets required by the table's load factor.
+fn reserve_key<K: Eq + std::hash::Hash>(
+    pool: &mut HashMap<K, u32>,
+    bytes: &mut ByteBudget,
+) -> Result {
+    if pool.len() == pool.capacity() {
+        let slots = (pool.len() + 1).next_power_of_two().max(4);
+        let requested = slots * (size_of::<(K, u32)>() + 1) + 16;
+        bytes.try_alloc(requested)?;
+        pool.try_reserve(1).map_err(|_| VmError::OutOfMemory {
+            used: bytes.used(),
+            limit: bytes.limit(),
+            requested,
+        })?;
+    }
+    Ok(())
 }
 
 impl Compiler<'_> {
@@ -101,8 +126,17 @@ impl Compiler<'_> {
         self.chunk.code.len() as u32
     }
     fn emit(&mut self, op: Op) -> Result {
-        self.bytes.push(&mut self.chunk.code, op)?;
-        self.bytes.push(&mut self.chunk.locations, self.location)
+        if self
+            .chunk
+            .locations
+            .last()
+            .is_none_or(|&(_, loc)| loc != self.location)
+        {
+            let start = self.pc();
+            self.bytes
+                .push(&mut self.chunk.locations, (start, self.location))?;
+        }
+        self.bytes.push(&mut self.chunk.code, op)
     }
     fn jump(&mut self, op: Op) -> Result<u32> {
         let pos = self.pc();
@@ -128,12 +162,25 @@ impl Compiler<'_> {
     }
     fn constant(&mut self, c: Constant) -> Result<u32> {
         let id = self.chunk.pool.len() as u32;
+        if let Constant::Number(n) = c {
+            if let Some(&known) = self.num_pool.get(&n.to_bits()) {
+                return Ok(known);
+            }
+            reserve_key(&mut self.num_pool, &mut self.bytes)?;
+            self.num_pool.insert(n.to_bits(), id);
+        }
         self.bytes.push(&mut self.chunk.pool, c)?;
         Ok(id)
     }
     fn text(&mut self, s: &str) -> Result<u32> {
+        if let Some(&known) = self.text_pool.get(s) {
+            return Ok(known);
+        }
+        reserve_key(&mut self.text_pool, &mut self.bytes)?;
         let owned = self.bytes.copy(s)?;
-        self.constant(Constant::Text(owned))
+        let id = self.constant(Constant::Text(owned))?;
+        self.text_pool.insert(self.bytes.copy(s)?, id);
+        Ok(id)
     }
     fn string(&mut self, s: &str) -> Result {
         let id = self.text(s)?;
@@ -185,14 +232,25 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn function(&mut self, f: &Function<'_>, named: bool) -> Result {
+    fn key_name<'a>(key: &'a PropertyKey<'_>) -> Option<&'a str> {
+        match key {
+            PropertyKey::StaticIdentifier(k) => Some(k.name.as_str()),
+            PropertyKey::StaticStringLiteral(k) => k.value.as_str(),
+            PropertyKey::StringLiteral(k) => k.value.as_str(),
+            _ => None,
+        }
+    }
+
+    fn function(&mut self, f: &Function<'_>, named: bool, inferred: Option<&str>) -> Result {
         let body = f
             .body
             .as_ref()
             .ok_or_else(|| self.error("function body required"))?;
         let name =
             f.id.as_ref()
-                .map(|id| self.text(id.name.as_str()))
+                .map(|id| id.name.as_str())
+                .or(inferred)
+                .map(|name| self.text(name))
                 .transpose()?;
         let self_id = if named {
             f.id.as_ref().map(|id| self.symbol(id)).transpose()?
@@ -204,17 +262,18 @@ impl Compiler<'_> {
             &f.params,
             name,
             self_id,
-            (false, f.r#async, f.span),
+            (false, f.r#async, f.span, !named && f.id.is_none()),
             |c| c.statements(&body.statements),
         )
     }
-    fn arrow(&mut self, f: &ArrowFunctionExpression<'_>) -> Result {
+    fn arrow(&mut self, f: &ArrowFunctionExpression<'_>, inferred: Option<&str>) -> Result {
+        let name = inferred.map(|name| self.text(name)).transpose()?;
         self.closure(
             f.scope_id.get(),
             &f.params,
+            name,
             None,
-            None,
-            (true, f.r#async, f.span),
+            (true, f.r#async, f.span, false),
             |c| match &f.body {
                 ArrowFunctionBody::FunctionBody(b) => c.statements(&b.statements),
                 other => {
@@ -234,7 +293,7 @@ impl Compiler<'_> {
         params: &FormalParameters<'_>,
         name: Option<u32>,
         self_id: Option<SymbolId>,
-        (arrow, asynchronous, span): (bool, bool, Span),
+        (arrow, asynchronous, span, method): (bool, bool, Span, bool),
         body: impl FnOnce(&mut Self) -> Result,
     ) -> Result {
         let skip = self.jump(Op::Jump(0))?;
@@ -242,7 +301,27 @@ impl Compiler<'_> {
             .source
             .get(span.start as usize..span.end as usize)
             .ok_or_else(|| self.error("invalid function source"))?;
-        let source = self.text(source)?;
+        // Method spans do not contain a standalone function expression.
+        // Persist the parameter list and body rather than the property key.
+        let source = if method {
+            let tail = self
+                .source
+                .get(params.span.start as usize..span.end as usize)
+                .ok_or_else(|| self.error("invalid method source"))?;
+            let prefix = if asynchronous {
+                "async function"
+            } else {
+                "function"
+            };
+            let mut text = String::new();
+            self.bytes
+                .grow_string(&mut text, prefix.len() + tail.len())?;
+            text.push_str(prefix);
+            text.push_str(tail);
+            self.constant(Constant::Text(text))?
+        } else {
+            self.text(source)?
+        };
         let template = Template {
             source,
             entry: self.pc(),
@@ -275,7 +354,8 @@ impl Compiler<'_> {
         self.emit(Op::Return)?;
         self.bytes
             .release(self.loops.capacity() * size_of::<ControlTarget>());
-        self.bytes.release(self.labels.capacity() * size_of::<u32>());
+        self.bytes
+            .release(self.labels.capacity() * size_of::<u32>());
         self.loops = outer_loops;
         self.labels = outer_labels;
         self.label_base = outer_label_base;

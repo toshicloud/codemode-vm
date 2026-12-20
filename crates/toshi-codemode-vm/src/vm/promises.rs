@@ -8,6 +8,7 @@ use crate::CallId;
 pub(crate) struct Promise {
     pub(super) result: Option<Reply>,
     pub(super) observed: bool,
+    resolving: bool,
     pub(super) host: Option<CallId>,
     // A chain or aggregate keeps links to its dependencies until settlement
     // so shutdown can distinguish awaited calls from floating mutations.
@@ -39,7 +40,8 @@ impl Promise {
 
 impl Vm {
     pub(super) fn promise(&mut self) -> Exec<Id> {
-        self.alloc(Cell::Promise(Promise::default()))
+        self.bytes.try_alloc(size_of::<Promise>())?;
+        self.alloc(Cell::Promise(Box::default()))
     }
     pub(super) fn state_of(&self, id: Id) -> Exec<&Promise> {
         match self.heap.get(id)? {
@@ -97,6 +99,15 @@ impl Vm {
             self.bytes.push(&mut self.heap.tasks.waiting, reaction)
         }
     }
+    // Resolving with another pending promise also consumes the resolver pair.
+    pub(super) fn resolve_once(&mut self, id: Id, reply: Reply) -> Exec {
+        if self.state_of(id)?.resolving {
+            return Ok(());
+        }
+        self.state_mut(id)?.resolving = true;
+        self.resolve(id, reply)
+    }
+
     pub(super) fn resolve(&mut self, id: Id, mut reply: Reply) -> Exec {
         if self.state_of(id)?.result.is_some() {
             return Ok(());
@@ -109,28 +120,48 @@ impl Vm {
                 return self.subscribe(source, Action::Forward(id, None));
             }
             let err = self.make_error(
+                None,
                 "TypeError",
                 Value::new(Kind::Static("promise cannot resolve to itself")),
             )?;
             reply = Reply::err(err);
         }
+        self.prepare_settlement(id, reply)?;
+        self.commit_settlement(id, reply)
+    }
+
+    // Pay for every queue update before publishing the result. A host call
+    // must still be in flight if this runs out of memory or fuel.
+    pub(super) fn prepare_settlement(&mut self, id: Id, reply: Reply) -> Exec {
+        let unobserved = reply.rejected && !self.state_of(id)?.observed;
+        let tasks = &mut self.heap.tasks;
+        if unobserved {
+            self.bytes.grow_vec(&mut tasks.rejections, 1)?;
+        }
+        self.fuel.consume(tasks.waiting.len() as u64)?;
+        let count = tasks.waiting.iter().filter(|r| r.source == id).count();
+        if count > 0 {
+            self.fuel.consume(tasks.waiting.len() as u64)?;
+            self.bytes.grow_vec(&mut tasks.ready, count)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_settlement(&mut self, id: Id, reply: Reply) -> Exec {
         let p = self.state_mut(id)?;
         p.result = Some(reply);
-        if reply.rejected && !p.observed {
-            self.bytes.push(&mut self.heap.tasks.rejections, id)?;
+        let unobserved = reply.rejected && !p.observed;
+        let tasks = &mut self.heap.tasks;
+        if unobserved {
+            tasks.rejections.push(id);
         }
-        let mut i = 0;
-        while let Some(&r) = self.heap.tasks.waiting.get(i) {
-            self.fuel.consume(1)?;
-            if r.source == id {
-                self.fuel
-                    .consume((self.heap.tasks.waiting.len() - i) as u64)?;
-                self.heap.tasks.waiting.remove(i);
-                self.enqueue(r, reply)?;
-            } else {
-                i += 1;
+        tasks.waiting.retain(|r| {
+            if r.source != id {
+                return true;
             }
-        }
+            tasks.ready.push((*r, reply));
+            false
+        });
         Ok(())
     }
     pub(super) fn promise_method(obj: Value, name: &str) -> Value {
@@ -156,6 +187,7 @@ impl Vm {
     }
     pub(super) fn promise_call(
         &mut self,
+        chunk: &Chunk,
         method: &'static str,
         receiver: Value,
         args: Id,
@@ -204,7 +236,7 @@ impl Vm {
                         label,
                     } = e
                     {
-                        let reason = self.exception_value(kind, message, label)?;
+                        let reason = self.exception_value(chunk, kind, message, label)?;
                         self.resolve(out, Reply::err(reason))?;
                     } else {
                         return Err(e);
@@ -247,6 +279,7 @@ impl Vm {
     }
     fn aggregate_error(&mut self, errors: Value) -> Exec<Reply> {
         let v = self.make_error(
+            None,
             "AggregateError",
             Value::new(Kind::Static("All promises were rejected")),
         )?;
@@ -264,9 +297,7 @@ impl Vm {
             || (method == "any" && !reply.rejected)
             || (method == "all" && reply.rejected)
         {
-            if method == "all" {
-                self.cancel_group(out)?;
-            }
+            self.cancel_group(out)?;
             return self.resolve(out, reply);
         }
         let value = if method == "allSettled" {

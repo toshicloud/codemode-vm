@@ -15,7 +15,13 @@ impl Output<'_> {
         Ok(())
     }
 
-    fn substitute(&mut self, input: &str, hit: &RegexMatch, mut template: &str) -> Exec {
+    fn substitute(
+        &mut self,
+        input: &str,
+        hit: &RegexMatch,
+        mut template: &str,
+        regex: Option<&BudgetedRegex>,
+    ) -> Exec {
         self.fuel.consume(template.len() as u64)?;
         while let Some((before, after)) = template.split_once('$') {
             self.push(before)?;
@@ -25,6 +31,30 @@ impl Output<'_> {
                 Some(b'&') => input.get(hit.start..hit.end).ok_or_else(invalid)?,
                 Some(b'`') => input.get(..hit.start).ok_or_else(invalid)?,
                 Some(b'\'') => input.get(hit.end..).ok_or_else(invalid)?,
+                Some(b'<')
+                    if let Some(re) = regex
+                        && let Some((name, _)) = after[1..].split_once('>') =>
+                {
+                    let mut named = false;
+                    let mut part = "";
+                    for (i, capture) in re.capture_names().enumerate() {
+                        self.fuel.consume(1 + name.len() as u64)?;
+                        named |= capture.is_some();
+                        if capture == Some(name) {
+                            if let Some(Some(range)) = hit.captures.get(i) {
+                                part = input.get(range.clone()).ok_or_else(invalid)?;
+                            }
+                            break;
+                        }
+                    }
+                    if named {
+                        consumed = name.len() + 2;
+                        part
+                    } else {
+                        consumed = 0;
+                        "$"
+                    }
+                }
                 Some(digit @ b'0'..=b'9') => {
                     let mut group = usize::from(digit - b'0');
                     if let Some(next @ b'0'..=b'9') = after.as_bytes().get(1) {
@@ -77,7 +107,12 @@ impl Vm {
                 fuel: &mut self.fuel,
             };
             out.push(raw.get(prev..hit.start).ok_or_else(invalid)?)?;
-            out.substitute(raw, &hit, self.heap.text(template)?)?;
+            let regex = if scan.literal.is_none() {
+                Some(self.match_cache.current()?)
+            } else {
+                None
+            };
+            out.substitute(raw, &hit, self.heap.text(template)?, regex)?;
             text = out.text;
             prev = hit.end;
             self.bytes.release(hit.charged_bytes());
@@ -118,9 +153,17 @@ impl Vm {
             } else {
                 self.append_captures(args, input, &hit, 0, usize::MAX)?;
             }
+            let groups = if scan.literal.is_none() {
+                self.named_groups(args, input.label)?
+            } else {
+                Value::UNDEFINED
+            };
             let offset = scan.index(self, hit.start)?;
             self.append(args, offset)?;
             self.append(args, input)?;
+            if groups.kind != Kind::Undefined {
+                self.append(args, groups)?;
+            }
             self.append(calls, args)?;
             prev = hit.end;
             self.bytes.release(hit.charged_bytes());

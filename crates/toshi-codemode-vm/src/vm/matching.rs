@@ -4,11 +4,32 @@ use crate::regex_engine::{BudgetedRegex, RegexFlags, RegexMatch};
 use std::ops::Range;
 mod replace;
 mod scan;
+#[cfg(test)]
+mod tests;
 use scan::Scan;
 
-// One program reserves two engine size ceilings. No GC roots in the cache.
+// Most recently used program last. No GC roots in the cache.
 #[derive(Debug, Default)]
-pub(super) struct MatchCache(pub(super) Option<BudgetedRegex>);
+pub(super) struct MatchCache(Vec<BudgetedRegex>);
+
+impl MatchCache {
+    const CAPACITY: usize = 16;
+
+    pub(super) fn current(&self) -> Exec<&BudgetedRegex> {
+        self.0.last().ok_or_else(invalid)
+    }
+
+    fn evict(&mut self, bytes: &mut ByteBudget) {
+        bytes.release(self.0.remove(0).charged_bytes());
+    }
+
+    pub(super) fn clear(&mut self, bytes: &mut ByteBudget) {
+        bytes.release(self.0.capacity() * size_of::<BudgetedRegex>());
+        for re in std::mem::take(&mut self.0) {
+            bytes.release(re.charged_bytes());
+        }
+    }
+}
 
 fn syntax(pattern: &str, flags: &str, e: VmError, label: Label) -> VmError {
     match e {
@@ -83,6 +104,7 @@ impl Vm {
                         "multiline" => 'm',
                         "dotAll" => 's',
                         "unicode" => 'u',
+                        "sticky" => 'y',
                         _ => return Ok(None),
                     };
                     return Ok(Some(
@@ -168,21 +190,35 @@ impl Vm {
         let raw = self.heap.text(flags)?;
         self.fuel.consume((source.len() + raw.len()) as u64)?;
         let parsed = RegexFlags::parse(raw).map_err(|e| syntax(source, raw, e, label))?;
-        if let Some(re) = &self.match_cache.0
-            && re.source() == source
-            && re.flags() == parsed
-        {
-            return Ok(parsed);
+        let entries = &mut self.match_cache.0;
+        for (i, re) in entries.iter().enumerate().rev() {
+            self.fuel
+                .consume(1 + source.len().min(re.source().len()) as u64)?;
+            if re.flags() == parsed && re.source() == source {
+                entries[i..].rotate_left(1);
+                return Ok(parsed);
+            }
         }
-        if let Some(old) = self.match_cache.0.take() {
-            self.bytes.release(old.charged_bytes())
+        if entries.len() == MatchCache::CAPACITY {
+            self.match_cache.evict(&mut self.bytes);
         }
-        self.match_cache.0 = Some(
-            self.regex
+        self.bytes.grow_vec(&mut self.match_cache.0, 1)?;
+        // A small heap may fit fewer than sixteen programs.
+        loop {
+            match self
+                .regex
                 .compile_budgeted(source, raw, &mut self.bytes, &mut self.fuel)
-                .map_err(|e| syntax(source, raw, e, label))?,
-        );
-        Ok(parsed)
+            {
+                Ok(re) => {
+                    self.match_cache.0.push(re);
+                    return Ok(parsed);
+                }
+                Err(VmError::OutOfMemory { .. }) if !self.match_cache.0.is_empty() => {
+                    self.match_cache.evict(&mut self.bytes);
+                }
+                Err(e) => return Err(syntax(source, raw, e, label)),
+            }
+        }
     }
 
     fn new_regexp(&mut self, pattern: Value, flags: Value) -> Exec<Value> {
@@ -201,9 +237,9 @@ impl Vm {
             self.stringify(flags)?
         };
         self.compile_match(source, flags)?;
-        let mut ordered = [0; 5];
+        let mut ordered = [0; 6];
         let mut len = 0;
-        for flag in b"gimsu" {
+        for flag in b"gimsuy" {
             if self.heap.text(flags)?.as_bytes().contains(flag) {
                 *ordered.get_mut(len).ok_or_else(invalid)? = *flag;
                 len += 1;
@@ -287,6 +323,31 @@ impl Vm {
         Ok(())
     }
 
+    fn named_groups(&mut self, values: Value, label: Label) -> Exec<Value> {
+        let id = values.id().ok_or_else(invalid)?;
+        let mut groups = Value::UNDEFINED.tagged(label);
+        let mut names = Vec::new();
+        for (i, name) in self.match_cache.current()?.capture_names().enumerate() {
+            self.fuel.consume(1)?;
+            if let Some(name) = name {
+                self.fuel.consume_bytes(name.len())?;
+                let key = self.bytes.copy(name)?;
+                self.bytes.push(&mut names, (i, key))?;
+            }
+        }
+        let cost = names.capacity() * size_of::<(usize, String)>();
+        for (i, name) in names {
+            if groups.kind == Kind::Undefined {
+                groups = self.null_object()?.tagged(label);
+            }
+            let key = Value::new(Kind::Text(self.alloc(Cell::Text(name))?)).tagged(label);
+            let value = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+            self.set(groups, key, value)?;
+        }
+        self.bytes.release(cost);
+        Ok(groups)
+    }
+
     fn run_match(&mut self, method: &str, input: Value, pattern: Value) -> Exec<Value> {
         let mut scan = Scan::new(self, method, input, pattern)?;
         let input = scan.input;
@@ -312,7 +373,8 @@ impl Vm {
                     let result = self.array()?.tagged(input.label);
                     self.append_captures(result, input, &hit, 0, usize::MAX)?;
                     let index = scan.index(self, hit.start)?;
-                    self.match_metadata(result, index, input)?;
+                    let groups = self.named_groups(result, input.label)?;
+                    self.match_metadata(result, index, input, groups)?;
                     if all {
                         self.append(out, result)?
                     } else {

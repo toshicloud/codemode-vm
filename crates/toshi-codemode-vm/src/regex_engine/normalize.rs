@@ -51,11 +51,56 @@ fn push_replacement(
 /// - `[^]` (empty negated class, matches any char incl. `\n`) -> `[\s\S]`
 /// - unescaped `[` inside `[...]` -> `\[` (JS non-`/v` treats it as literal `[`)
 ///
-/// Returns `Cow::Borrowed(pattern)` with zero allocations when no rewrite applies.
+/// Borrow the original pattern after validation when no rewrite applies.
 pub(crate) fn normalize_js_pattern<'a>(
     pattern: &'a str,
+    unicode: bool,
     mut bytes: Option<&mut ByteBudget>,
 ) -> Result<Cow<'a, str>, VmError> {
+    // Bound recursive descent before entering the JS parser, including on
+    // patterns supplied dynamically to the RegExp constructor.
+    let mut depth = 0usize;
+    let mut escaped = false;
+    let mut class = false;
+    for b in pattern.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'[' => class = true,
+            b']' => class = false,
+            b'(' if !class => {
+                depth += 1;
+                if depth > 64 {
+                    return Err(VmError::Regex("pattern nesting limit".into()));
+                }
+            }
+            b')' if !class => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let scratch = pattern.len().saturating_mul(128).saturating_add(4096);
+    if let Some(b) = bytes.as_deref_mut() {
+        b.try_alloc(scratch)?;
+    }
+    let parsed = {
+        let arena = oxc_allocator::Allocator::default();
+        oxc_regular_expression::LiteralParser::new(
+            &arena,
+            pattern,
+            unicode.then_some("u"),
+            Default::default(),
+        )
+        .parse()
+        .map(|_| ())
+        .map_err(|e| VmError::Regex(e.to_string()))
+    };
+    if let Some(b) = bytes.as_deref_mut() {
+        b.release(scratch);
+    }
+    parsed?;
     let raw = pattern.as_bytes();
     let mut out: Option<String> = None;
     let mut copied = 0usize;
@@ -65,6 +110,36 @@ pub(crate) fn normalize_js_pattern<'a>(
     while i < raw.len() {
         let b = raw[i];
         if b == b'\\' {
+            let code = raw.get(i + 1);
+            let mut width = 2;
+            let mut hex = *b"\\u{0000}";
+            let replacement = match code {
+                Some(b'u')
+                    if raw
+                        .get(i + 2..i + 6)
+                        .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)) =>
+                {
+                    hex[3..7].copy_from_slice(&raw[i + 2..i + 6]);
+                    width = 6;
+                    std::str::from_utf8(&hex).ok()
+                }
+                Some(b'0') if !raw.get(i + 2).is_some_and(u8::is_ascii_digit) => Some(r"\x00"),
+                Some(b'd') if !unicode => Some(if in_class { "0-9" } else { "[0-9]" }),
+                Some(b'w') if !unicode => Some(if in_class {
+                    "A-Za-z0-9_"
+                } else {
+                    "[A-Za-z0-9_]"
+                }),
+                Some(b'D') if !unicode => Some("[^0-9]"),
+                Some(b'W') if !unicode => Some("[^A-Za-z0-9_]"),
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                push_replacement(&mut out, pattern, &mut copied, i, replacement, &mut bytes)?;
+                i += width;
+                copied = i;
+                continue;
+            }
             i += 1;
             if let Some(ch) = pattern[i..].chars().next() {
                 i += ch.len_utf8();

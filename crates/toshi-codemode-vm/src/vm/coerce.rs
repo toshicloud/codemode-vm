@@ -271,6 +271,10 @@ impl Vm {
     }
     fn instance(&mut self, a: Value, b: Value) -> Exec<bool> {
         match b.kind {
+            Kind::Native(Native::Builtin("Object")) => match a.kind {
+                Kind::Object(id) => Ok(!self.heap.null_prototype(id)?),
+                _ => Ok(!primitive(a)),
+            },
             Kind::Native(Native::Builtin("Map")) => Ok(matches!(a.kind, Kind::Map(_))),
             Kind::Native(Native::Builtin("Set")) => Ok(matches!(a.kind, Kind::Set(_))),
             Kind::Native(Native::Builtin("RegExp")) => Ok(matches!(a.kind, Kind::RegExp(_))),
@@ -289,7 +293,8 @@ impl Vm {
                     return Ok(false);
                 };
                 Ok(
-                    matches!(self.heap.get(id)?,Cell::Object(_,Some(class)) if name=="Error" || *class==name),
+                    matches!(self.heap.get(id)?, Cell::Object(_, Some(tag))
+                        if name == "Error" || tag.class == name),
                 )
             }
             Kind::Function(_) | Kind::Native(_) => Ok(false),
@@ -299,7 +304,7 @@ impl Vm {
     pub(super) fn binary(&mut self, op: B, mut a: Value, mut b: Value) -> Exec<Value> {
         let label = a.label.join(b.label);
         let v = match op {
-            B::In => Kind::Bool(self.has(b, a)?),
+            B::In => return self.has(b, a),
             B::Instanceof => Kind::Bool(self.instance(a, b)?),
             B::Equality | B::StrictEquality | B::Inequality | B::StrictInequality => {
                 let eq = self.equal(a, b, matches!(op, B::Equality | B::Inequality))?;

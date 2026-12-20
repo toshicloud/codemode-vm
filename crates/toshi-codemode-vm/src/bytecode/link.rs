@@ -45,11 +45,18 @@ impl Chunk {
         }
         bytes.grow_vec(&mut self.pool, other.pool.len())?;
         bytes.grow_vec(&mut self.code, other.code.len())?;
-        bytes.grow_vec(&mut self.locations, other.locations.len())?;
+        for (start, _) in &mut other.locations {
+            *start = start.checked_add(code).ok_or(VmError::Snapshot)?;
+        }
+        let skip = usize::from(matches!(
+            (self.locations.last(), other.locations.first()),
+            (Some((_, a)), Some((_, b))) if a == b
+        ));
+        bytes.grow_vec(&mut self.locations, other.locations.len() - skip)?;
         bytes.grow_vec(&mut self.functions, other.functions.len())?;
         self.pool.append(&mut other.pool);
         self.code.append(&mut other.code);
-        self.locations.append(&mut other.locations);
+        self.locations.extend(other.locations.into_iter().skip(skip));
         self.functions.append(&mut other.functions);
         Ok(code)
     }

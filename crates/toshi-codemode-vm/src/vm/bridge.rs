@@ -117,14 +117,35 @@ impl Vm {
             }
         }
         let effect = found.ok_or_else(|| exception("ToolError", "unknown host tool"))?;
-        if let Some(policy) = self.session.policy
-            && !policy(name, effect, label)
-        {
+        let request = ToolCallPolicyRequest {
+            tool: name,
+            effect,
+            args: &args,
+            args_label: label,
+            has_read_secret: self.has_read_secret(),
+        };
+        let label_ok = self
+            .session
+            .policy
+            .is_none_or(|policy| policy(name, effect, label));
+        let call_ok = self
+            .session
+            .call_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows(&request));
+        if !label_ok || !call_ok {
             return Err(exception("ToolError", "tool call denied by label policy"));
         }
         let reserve = name
             .len()
             .saturating_add(size_of::<crate::DrainEntry>() + 4 * size_of::<CallId>());
+        // Keep one bounded diagnostic allowance per run, separate from the
+        // per-call cancellation/drain space even when the guest runs out of heap.
+        let reserve = if self.bridge.reserved == 0 {
+            reserve.saturating_add(diagnostics::REPORT_BYTES)
+        } else {
+            reserve
+        };
         self.bytes.try_alloc(reserve)?;
         self.bridge.reserved = self.bridge.reserved.saturating_add(reserve);
         let call = self.nursery.try_register(
@@ -140,75 +161,182 @@ impl Vm {
         self.bytes.push(&mut self.heap.tasks.calls, (call, id))?;
         Ok(Value::new(Kind::Promise(id)))
     }
-    pub(super) fn accept(&mut self, id: CallId, ok: bool) -> Exec<Option<Id>> {
+    // During shutdown the executor only owes the nursery an acknowledgement.
+    // Do not import data or spend ordinary VM fuel on that path.
+    fn delivery(&mut self, id: CallId, ok: bool) -> Exec<Option<(usize, Id)>> {
         if self.nursery.disposition(id) != Some(CallDisposition::InFlight) {
             return Err(VmError::UnknownCall(id.0));
         }
-        let now = self.now_ms();
-        let fuel = if self.bridge.pending.is_some() {
-            &mut self.bridge.cleanup
-        } else {
-            &mut self.fuel
-        };
-        if !self.nursery.try_settle(id, ok, now, fuel)? {
-            return Err(VmError::UnknownCall(id.0));
-        }
         if self.bridge.pending.is_some() {
+            if !self
+                .nursery
+                .try_settle(id, ok, self.now_ms(), &mut self.bridge.cleanup)?
+            {
+                return Err(VmError::UnknownCall(id.0));
+            }
             return Ok(None);
         }
-        self.fuel.consume(self.heap.tasks.calls.len() as u64)?;
-        let pos = self
-            .heap
-            .tasks
-            .calls
+        let calls = &self.heap.tasks.calls;
+        self.fuel.consume(calls.len() as u64)?;
+        let pos = calls
             .iter()
             .position(|&(c, _)| c == id)
             .ok_or(VmError::UnknownCall(id.0))?;
-        Ok(Some(self.heap.tasks.calls.swap_remove(pos).1))
+        let out = calls[pos].1;
+        self.state_of(out)?;
+        Ok(Some((pos, out)))
+    }
+    fn accept(
+        &mut self,
+        id: CallId,
+        (pos, out): (usize, Id),
+        reply: Reply,
+        #[cfg(feature = "snapshots")] event: Option<snapshot::Event>,
+    ) -> Exec {
+        let prepared = self.prepare_settlement(out, reply).and_then(|()| {
+            #[cfg(feature = "snapshots")]
+            if event.is_some() {
+                self.bytes.grow_vec(&mut self.session.events, 1)?;
+            }
+            if !self
+                .nursery
+                .try_settle(id, !reply.rejected, self.now_ms(), &mut self.fuel)?
+            {
+                return Err(VmError::UnknownCall(id.0));
+            }
+            Ok(())
+        });
+        #[cfg(feature = "snapshots")]
+        if let Err(error) = prepared {
+            if let Some(e) = event {
+                self.bytes.release(
+                    e.data.capacity()
+                        + e.error.map_or(0, |s| s.capacity())
+                        + e.meter.map_or(0, |s| s.capacity())
+                        + e.tool_step.map_or(0, |s| s.capacity()),
+                );
+            }
+            return Err(error);
+        }
+        #[cfg(not(feature = "snapshots"))]
+        prepared?;
+        self.heap.tasks.calls.swap_remove(pos);
+        self.session.has_read_secret |= reply.value.label.is_secret();
+        #[cfg(feature = "snapshots")]
+        if let Some(event) = event {
+            self.session.events.push(event);
+        }
+        self.commit_settlement(out, reply)
     }
     /// Deliver a JSON reply exactly once. Drive step again to run its reactions.
     pub fn resume(&mut self, id: CallId, result: JsonValue, label: Label) -> Exec {
-        if let Some(out) = self.accept(id, true)? {
-            let v = self.import_json(&result, label)?;
-            let data = self.json_text(v)?;
-            // Delivery can occur between steps. Keep the journal scoped to the current run.
-            self.journal(id, data, None, label)?;
-            self.resolve(out, Reply::ok(v))?;
-        }
-        Ok(())
+        let Some(target) = self.delivery(id, true)? else {
+            return Ok(());
+        };
+        let v = self.import_json(&result, label)?;
+        #[cfg(feature = "snapshots")]
+        let event = if self.config.record_snapshots {
+            Some(snapshot::Event {
+                step: self.session.steps,
+                call: id,
+                data: self.json_text(v)?,
+                error: None,
+                meter: None,
+                tool_step: None,
+                label,
+            })
+        } else {
+            None
+        };
+        self.accept(
+            id,
+            target,
+            Reply::ok(v),
+            #[cfg(feature = "snapshots")]
+            event,
+        )
     }
+
     /// Deliver an opaque immutable value without projecting the payload to JSON.
     pub fn resume_host(
         &mut self,
         id: CallId,
         object: std::sync::Arc<dyn crate::HostObject>,
     ) -> Exec {
-        if let Some(out) = self.accept(id, true)? {
-            let label = object.label();
-            let value = Value::new(Kind::Host(self.alloc(Cell::Host(object))?)).tagged(label);
-            self.session.opaque = true;
-            self.resolve(out, Reply::ok(value))?;
-        }
+        let Some(target) = self.delivery(id, true)? else {
+            return Ok(());
+        };
+        let label = object.label();
+        let value = Value::new(Kind::Host(self.alloc(Cell::Host(object))?)).tagged(label);
+        self.accept(
+            id,
+            target,
+            Reply::ok(value),
+            #[cfg(feature = "snapshots")]
+            None,
+        )?;
+        self.session.opaque = true;
         Ok(())
     }
+
     /// Reject a pending call with a catchable ToolError.
     pub fn reject(&mut self, id: CallId, kind: &str, message: &str) -> Exec {
-        if let Some(out) = self.accept(id, false)? {
-            let data = self.bytes.copy(message)?;
-            let reason = self.bytes.copy(kind)?;
-            self.journal(id, data, Some(reason), Label::TRUSTED_LOCAL)?;
-            let msg = self.text(message)?;
-            let v = self.make_error("ToolError", msg)?;
-            let kind = self.text(kind)?;
-            self.set(v, Value::new(Kind::Static("kind")), kind)?;
-            self.set(
-                v,
-                Value::new(Kind::Static("step")),
-                Value::number(id.0 as f64),
-            )?;
-            self.resolve(out, Reply::err(v))?;
+        self.reject_with_detail(id, kind, message, None, None)
+    }
+
+    /// Reject a pending call with optional meter and step names. Without a
+    /// step name, ToolError.step remains the numeric call ID.
+    pub fn reject_with_detail(
+        &mut self,
+        id: CallId,
+        kind: &str,
+        message: &str,
+        meter: Option<&str>,
+        step: Option<&str>,
+    ) -> Exec {
+        let Some(target) = self.delivery(id, false)? else {
+            return Ok(());
+        };
+        let msg = self.text(message)?;
+        let v = self.make_tagged_error(None, "ToolError", msg, Some(id))?;
+        let reason = self.text(kind)?;
+        self.set(v, Value::new(Kind::Static("kind")), reason)?;
+        let step_value = match step {
+            Some(name) => self.text(name)?,
+            None => Value::number(id.0 as f64),
+        };
+        self.set(v, Value::new(Kind::Static("step")), step_value)?;
+        if let Some(name) = meter {
+            let value = self.text(name)?;
+            self.set(v, Value::new(Kind::Static("meter")), value)?;
         }
-        Ok(())
+        #[cfg(feature = "snapshots")]
+        let event = if self.config.record_snapshots {
+            let mut scratch = ByteBudget::new(self.bytes.remaining());
+            let data = scratch.copy(message)?;
+            let error = Some(scratch.copy(kind)?);
+            let meter = meter.map(|s| scratch.copy(s)).transpose()?;
+            let tool_step = step.map(|s| scratch.copy(s)).transpose()?;
+            self.bytes.try_alloc(scratch.used())?;
+            Some(snapshot::Event {
+                step: self.session.steps,
+                call: id,
+                data,
+                error,
+                meter,
+                tool_step,
+                label: Label::TRUSTED_LOCAL,
+            })
+        } else {
+            None
+        };
+        self.accept(
+            id,
+            target,
+            Reply::err(v),
+            #[cfg(feature = "snapshots")]
+            event,
+        )
     }
 
     pub(super) fn cancel_group(&mut self, id: Id) -> Exec {
@@ -245,12 +373,10 @@ impl Vm {
         if !matches!(result, StepResult::Completed(_) | StepResult::Failed(_)) {
             return Ok(result);
         }
-        self.bytes.release(self.bridge.reserved);
-        self.bridge.cleanup = FuelBudget::new(
-            (self.bridge.reserved as u64)
-                .saturating_mul(16)
-                .saturating_add(1000),
-        );
+        let reserved = std::mem::take(&mut self.bridge.reserved);
+        self.bytes.release(reserved);
+        self.bridge.cleanup =
+            FuelBudget::new((reserved as u64).saturating_mul(16).saturating_add(1000));
         self.bridge.pending = Some(result);
         let mut wait = self.nursery.try_begin_shutdown_drain(
             self.now_ms(),

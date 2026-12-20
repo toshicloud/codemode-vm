@@ -33,11 +33,19 @@ fn validate(
     expr: &Expr,
     depth: usize,
     mut repeats: usize,
+    delegates: &mut usize,
     fuel: &mut FuelBudget,
 ) -> Result<bool, VmError> {
     fuel.consume(1)?;
     if depth >= 32 {
         return Err(LIMIT);
+    }
+    // Each leaf may start a separate delegated regex program.
+    if expr.children_iter().next().is_none() {
+        *delegates += 1;
+        if *delegates > 128 {
+            return Err(LIMIT);
+        }
     }
     let mut found = match expr {
         Expr::LookAround(..) => true,
@@ -52,7 +60,7 @@ fn validate(
         Expr::Repeat { lo, hi, .. } => {
             // Mandatory repetitions of zero-width assertions can multiply
             // without consuming input or incrementing the backtrack counter.
-            let bound = if *hi == usize::MAX { *lo } else { *hi };
+            let bound = if *hi == usize::MAX { (*lo).max(2) } else { *hi };
             repeats /= bound.max(1);
             if repeats == 0 {
                 return Err(LIMIT);
@@ -62,7 +70,7 @@ fn validate(
         _ => return Err(VmError::Regex("unsupported regex extension".into())),
     };
     for child in expr.children_iter() {
-        found |= validate(child, depth + 1, repeats, fuel)?;
+        found |= validate(child, depth + 1, repeats, delegates, fuel)?;
     }
     Ok(found)
 }
@@ -75,15 +83,17 @@ pub(super) fn compile(
 ) -> Result<Regex, VmError> {
     let syntax = |err: fancy_regex::Error| VmError::Regex(err.to_string());
     let tree = Expr::parse_tree(pattern).map_err(syntax)?;
-    if !validate(&tree.expr, 0, 1024, fuel)? {
+    let mut delegates = 0;
+    if !validate(&tree.expr, 0, 1024, &mut delegates, fuel)? {
         return Err(VmError::Regex("expected a lookaround expression".into()));
     }
+    let per_delegate = limit / delegates.max(1);
     RegexBuilder::new(pattern)
         .case_insensitive(flags.ignore_case)
         .multi_line(flags.multiline)
         .dot_matches_new_line(flags.dot_all)
-        .delegate_size_limit(limit)
-        .delegate_dfa_size_limit(limit)
+        .delegate_size_limit(per_delegate)
+        .delegate_dfa_size_limit(per_delegate)
         .max_prog_size((limit / 128).min(4096))
         .backtrack_limit(BACKTRACK_LIMIT)
         .build()

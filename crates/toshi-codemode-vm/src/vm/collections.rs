@@ -1,6 +1,6 @@
 //! Ordered Map and Set storage, SameValueZero lookup and eager iteration.
 use super::*;
-use oxc_ast::ast::BinaryOperator;
+use super::index::Keys;
 
 // Backing arrays are private: snapshots never expose mutable slots to JS.
 #[derive(Clone, Copy)]
@@ -38,22 +38,22 @@ impl Storage {
     }
 
     fn find(self, vm: &mut Vm, key: Value) -> Exec<Option<usize>> {
-        for i in (0..vm.heap.array(self.id)?.len()).step_by(self.width) {
-            vm.fuel.consume(1)?;
-            let other = self.slot(vm, i)?;
-            let both_nan = matches!((key.kind, other.kind),
-                (Kind::Number(a), Kind::Number(b)) if a.is_nan() && b.is_nan());
-            if both_nan
-                || vm.binary(BinaryOperator::StrictEquality, key, other)?.kind == Kind::Bool(true)
-            {
-                return Ok(Some(i));
-            }
-        }
-        Ok(None)
+        let pos = vm.find_key(self.id, Keys::Collection(self.width), self.len(vm)?, key)?;
+        Ok(pos.map(|i| i * self.width))
+    }
+
+    fn entry_label(self, vm: &Vm, index: usize) -> Exec<Label> {
+        let key = self.slot(vm, index)?;
+        let value = self.slot(vm, index + self.width - 1)?;
+        Ok(vm.heap.label(key)?.join(vm.heap.label(value)?))
     }
 
     fn insert(self, vm: &mut Vm, mut key: Value, value: Value) -> Exec {
+        let label = vm.heap.label(key)?.join(vm.heap.label(value)?);
+        vm.heap.join_label(self.id, label)?;
         if let Some(i) = self.find(vm, key)? {
+            let existing = self.items_mut(vm)?.get_mut(i).ok_or_else(invalid)?;
+            *existing = existing.tagged(key.label);
             if self.width == 2 {
                 *self.items_mut(vm)?.get_mut(i + 1).ok_or_else(invalid)? = value;
             }
@@ -91,7 +91,9 @@ impl Vm {
         let name = match key {
             "size" => {
                 let size = Storage::of(obj)?.len(self)?;
-                return Ok(Some(Value::number(size as f64).tagged(obj.label)));
+                return Ok(Some(
+                    Value::number(size as f64).tagged(self.heap.label(obj)?),
+                ));
             }
             "constructor" => {
                 if map {
@@ -174,34 +176,37 @@ impl Vm {
         if method.starts_with("Map.") != matches!(receiver.kind, Kind::Map(_)) {
             return Err(exception("TypeError", "incompatible collection receiver"));
         }
-        let label = receiver.label.join(key.label);
         match method {
             "Map.set" | "Set.add" => {
                 data.insert(self, key, value)?;
                 Ok(receiver)
             }
-            "Map.has" | "Set.has" => {
-                let has = data.find(self, key)?.is_some();
-                Ok(Value::new(Kind::Bool(has)).tagged(label))
-            }
-            "Map.get" => {
-                let result = match data.find(self, key)? {
-                    Some(i) => data.slot(self, i + 1)?,
-                    None => Value::UNDEFINED,
-                };
-                Ok(result.tagged(label))
-            }
-            "Map.delete" | "Set.delete" => {
+            "Map.get" | "Map.has" | "Set.has" | "Map.delete" | "Set.delete" => {
                 let found = data.find(self, key)?;
+                let mut label = receiver.label.join(self.heap.label(key)?);
                 if let Some(i) = found {
-                    self.fuel
-                        .consume((self.heap.array(data.id)?.len() - i) as u64)?;
-                    data.items_mut(self)?.drain(i..i + data.width);
+                    label = label.join(data.entry_label(self, i)?);
+                    if method == "Map.get" {
+                        return Ok(data.slot(self, i + 1)?.tagged(label));
+                    }
+                    if matches!(method, "Map.delete" | "Set.delete") {
+                        self.fuel
+                            .consume((self.heap.array(data.id)?.len() - i) as u64)?;
+                        self.invalidate_keys(data.id)?;
+                        data.items_mut(self)?.drain(i..i + data.width);
+                        self.heap.join_label(data.id, label)?;
+                    }
+                } else {
+                    label = label.join(self.heap.label(receiver)?);
+                    if method == "Map.get" {
+                        return Ok(Value::UNDEFINED.tagged(label));
+                    }
                 }
                 Ok(Value::new(Kind::Bool(found.is_some())).tagged(label))
             }
             "Map.clear" | "Set.clear" => {
                 self.fuel.consume(self.heap.array(data.id)?.len() as u64)?;
+                self.invalidate_keys(data.id)?;
                 data.items_mut(self)?.clear();
                 Ok(Value::UNDEFINED)
             }
@@ -276,8 +281,9 @@ impl Vm {
         let out = self.array()?.tagged(obj.label);
         for i in (0..self.heap.array(data.id)?.len()).step_by(data.width) {
             self.fuel.consume(1)?;
-            let key = data.slot(self, i)?.tagged(obj.label);
-            let value = data.slot(self, i + data.width - 1)?.tagged(obj.label);
+            let label = obj.label.join(data.entry_label(self, i)?);
+            let key = data.slot(self, i)?.tagged(label);
+            let value = data.slot(self, i + data.width - 1)?.tagged(label);
             let item = match view {
                 View::Keys => key,
                 View::Values => value,
@@ -285,7 +291,7 @@ impl Vm {
                     let pair = self.array()?;
                     self.append(pair, key)?;
                     self.append(pair, value)?;
-                    pair
+                    pair.tagged(label)
                 }
                 View::Callbacks => {
                     let args = self.array()?;
@@ -303,7 +309,7 @@ impl Vm {
     fn set_operation(&mut self, method: &str, receiver: Value, other: Value) -> Exec<Value> {
         let mut a = Storage::of(receiver)?;
         let mut b = Storage::of(other)?;
-        let label = receiver.label.join(other.label);
+        let label = self.heap.label(receiver)?.join(self.heap.label(other)?);
         // Intersection visits the smaller set in its own insertion order.
         if method == "Set.isSupersetOf"
             || (matches!(method, "Set.intersection" | "Set.isDisjointFrom")

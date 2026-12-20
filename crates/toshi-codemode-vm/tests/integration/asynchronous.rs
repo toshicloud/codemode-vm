@@ -71,6 +71,35 @@ fn rejected_without_observer_is_reported() {
     assert_eq!(f.error.message, "unobserved");
 }
 #[test]
+fn first_winner_cancels_pending_reads_not_writes() {
+    for method in ["race", "any"] {
+        let mut vm = load(&format!(
+            "const result=await Promise.{method}([tools.read(1),tools.read(2),tools.write(3)]);await tools.ask();return result"
+        ));
+        let w = wait(&mut vm);
+        let [first, loser, write] = w.to_dispatch.as_slice() else {
+            panic!("{w:?}")
+        };
+        vm.resume(first.id, json!(42), Label::SECRET).unwrap();
+        let mid = wait(&mut vm);
+        assert_eq!(mid.to_cancel, [loser.id]);
+        assert_eq!(mid.to_dispatch.len(), 1);
+        vm.resume(mid.to_dispatch[0].id, json!(null), Label::TRUSTED_LOCAL)
+            .unwrap();
+        assert_eq!(mid.draining, [write.id]);
+        vm.resume(write.id, json!(null), Label::TRUSTED_LOCAL)
+            .unwrap();
+        assert_eq!(value(&mut vm), json!(42));
+    }
+}
+
+#[test]
+fn executor_runs_now_and_first_resolution_wins() {
+    let src = "let log=[]; const p=new Promise((ok,no)=>{log.push(1); ok(Promise.resolve(3)); no(4); throw 5});log.push(2);return [log,await p,await new Promise(()=>{throw 'x'}).catch(e=>e)]";
+    assert_eq!(value(&mut load(src)), json!([[1, 2], 3, "x"]));
+}
+
+#[test]
 fn aggregates_empty_and_mixed() {
     let src = "return [await Promise.all([]),await Promise.allSettled([1,Promise.reject(2)]),await Promise.race([3,4]),await Promise.any([Promise.reject(5),6]),await Promise.any([]).catch(e=>e.errors)]";
     assert_eq!(
@@ -158,7 +187,37 @@ fn failed_root_waits_for_bounded_mutation_drain() {
     };
     assert!(report.drain.has_unknown_outcomes());
     assert_eq!(report.error.kind, "ToolError");
+    assert_eq!(report.error.call_id, Some(w.to_dispatch[1].id));
 }
+
+#[test]
+fn rejected_call_identity_is_hidden_and_cannot_be_forged() {
+    let mut vm = load(r#"
+        try { await tools.read() } catch (e) {
+            if (Reflect.ownKeys(e).includes("call_id")) throw "exposed";
+            e.call_id = 999;
+            e.step = "edited";
+            e.message = "edited";
+            throw e;
+        }
+    "#);
+    let id = wait(&mut vm).to_dispatch[0].id;
+    vm.reject_with_detail(id, "limit", "full", Some("bytes"), Some("fetch"))
+        .unwrap();
+    let StepResult::Failed(report) = drive(&mut vm) else {
+        panic!()
+    };
+    assert_eq!(report.error.message, "edited");
+    assert_eq!(report.error.call_id, Some(id));
+
+    let mut vm = load("const e = new ToolError('edited'); e.call_id = 1; throw e");
+    let StepResult::Failed(report) = drive(&mut vm) else {
+        panic!()
+    };
+    assert_eq!(report.error.kind, "ToolError");
+    assert_eq!(report.error.call_id, None);
+}
+
 #[test]
 fn floating_mutation_never_dispatched() {
     let mut vm = load("tools.write({});return 1");
@@ -196,6 +255,76 @@ fn deadline_still_cancels_reads_and_accounts_for_mutations() {
     };
     assert!(f.drain.has_unknown_outcomes());
     assert_eq!(f.error.kind, "DeadlineExceeded");
+}
+
+#[test]
+fn async_for_of_return_does_not_corrupt_sibling_coroutine() {
+    let mut vm = load(
+        r#"
+        async function early() {
+            await 0;
+            for (const x of [10,20]) return x;
+        }
+        async function sibling() {
+            let sum=0;
+            for (const x of [1,2]) {
+                try { await Promise.reject(x); } catch (e) { sum+=e; }
+            }
+            return sum;
+        }
+        return Promise.all([early(), sibling()]);
+    "#,
+    );
+    assert_eq!(value(&mut vm), json!([10, 3]));
+}
+
+#[test]
+fn failed_resume_does_not_orphan_call() {
+    let mut vm = load("return await tools.read({})");
+    let id = wait(&mut vm).to_dispatch[0].id;
+    let deep = (0..130).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    assert!(matches!(
+        vm.resume(id, deep, Label::TRUSTED_LOCAL),
+        Err(VmError::CallDepthExceeded { .. })
+    ));
+    assert_eq!(
+        vm.nursery_mut().disposition(id),
+        Some(CallDisposition::InFlight)
+    );
+    let remaining = vm.byte_budget().remaining();
+    vm.byte_budget_mut().try_alloc(remaining).unwrap();
+    assert!(matches!(
+        vm.reject(id, "error", "failed"),
+        Err(VmError::OutOfMemory { .. })
+    ));
+    vm.byte_budget_mut().release(remaining);
+    assert_eq!(
+        vm.nursery_mut().disposition(id),
+        Some(CallDisposition::InFlight)
+    );
+    vm.resume(id, json!(42), Label::TRUSTED_LOCAL).unwrap();
+    assert_eq!(value(&mut vm), json!(42));
+}
+
+#[cfg(feature = "snapshots")]
+#[test]
+fn record_snapshots_false_releases_sequential_tool_replies() {
+    let config = VmConfig {
+        record_snapshots: false,
+        max_heap_bytes: 256 * 1024,
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(config);
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    let script = "let n=0; for(let i=0;i<48;i++) n+=(await tools.read({})).length; return n";
+    vm.load(compile_script(script, &Default::default()).unwrap());
+    for _ in 0..48 {
+        let id = wait(&mut vm).to_dispatch[0].id;
+        assert!(matches!(vm.snapshot(), Err(VmError::Snapshot)));
+        vm.resume(id, Value::String("x".repeat(8192)), Label::TRUSTED_LOCAL)
+            .unwrap();
+    }
+    assert_eq!(value(&mut vm), json!(48 * 8192));
 }
 
 #[test]

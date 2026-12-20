@@ -357,6 +357,35 @@ fn structured_clone_enforces_depth_and_byte_budget() {
 }
 
 #[test]
+fn url_href_keeps_non_http_authorities() {
+    let script = r#"
+        const u = new URL("s3://bucket/key");
+        return [u.href, u.origin, new URL("other", u.href).href,
+                new URL("custom:///empty").href, new URL("mailto:a@b").href];
+    "#;
+    assert_eq!(
+        run(script, VmConfig::default()).unwrap().value,
+        json!([
+            "s3://bucket/key",
+            "null",
+            "s3://bucket/other",
+            "custom:///empty",
+            "mailto:a@b"
+        ])
+    );
+}
+
+#[test]
+fn structured_clone_avoids_native_recursion() {
+    let deep = "let a=[]; for (let i=0;i<200;i++) a=[a]; return structuredClone(a).length";
+    let config = VmConfig {
+        max_call_depth: 10_000,
+        ..VmConfig::default()
+    };
+    assert_eq!(run(deep, config).unwrap().value, json!(1));
+}
+
+#[test]
 fn differential_parity_with_node() {
     assert_matches_node(
         r#"

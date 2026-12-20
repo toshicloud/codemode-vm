@@ -9,6 +9,12 @@ fn index(name: &str) -> Option<u32> {
 }
 
 impl Vm {
+    pub(in crate::vm) fn null_object(&mut self) -> Exec<Value> {
+        let obj = self.object()?;
+        self.heap.clear_prototype(obj.id().ok_or_else(invalid)?)?;
+        Ok(obj)
+    }
+
     pub(super) fn object_call(
         &mut self,
         method: &str,
@@ -31,9 +37,19 @@ impl Vm {
             };
             return Ok(Value::new(Kind::Bool(same)).tagged(a.label.join(b.label)));
         }
+        if method == "Object.create" {
+            if a.kind != Kind::Null || b.kind != Kind::Undefined {
+                return Err(exception(
+                    "TypeError",
+                    "only Object.create(null) is supported",
+                ));
+            }
+            return Ok(self.null_object()?.tagged(a.label));
+        }
         if a.nullish() {
             return Err(exception("TypeError", "expected non-null object"));
         }
+        let a = a.tagged(self.heap.label(a)?);
         match method {
             "Object.hasOwn" => {
                 let key = self.stringify(b)?;
@@ -56,18 +72,13 @@ impl Vm {
                                 .is_some_and(|i| s.encode_utf16().nth(i as usize).is_some())
                     }
                     Kind::Number(_) | Kind::Bool(_) => false,
-                    _ => self.has(a, key)?,
+                    _ => return self.has(a, key),
                 };
                 Ok(Value::new(Kind::Bool(yes)).tagged(a.label.join(key.label)))
             }
             "Object.fromEntries" => {
-                let Kind::Array(id) = a.kind else {
-                    if a.string() && self.heap.text(a)?.is_empty() {
-                        return self.object();
-                    }
-                    return Err(exception("TypeError", "expected iterable of entries"));
-                };
-                let out = self.object()?;
+                let id = self.iterable(a)?;
+                let out = self.object()?.tagged(a.label);
                 for i in 0..self.heap.array(id)?.len() {
                     self.fuel.consume(1)?;
                     let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
@@ -79,7 +90,8 @@ impl Vm {
                     }
                     let key = self.get(item, Value::new(Kind::Static("0")))?;
                     let value = self.get(item, Value::new(Kind::Static("1")))?;
-                    self.set(out, key, value)?;
+                    let label = a.label.join(item.label).join(key.label);
+                    self.set(out, key.tagged(label), value.tagged(label))?;
                 }
                 Ok(out)
             }
@@ -138,7 +150,7 @@ impl Vm {
                 self.set(desc, Value::new(Kind::Static("writable")), yes)?;
                 self.set(desc, Value::new(Kind::Static("enumerable")), yes)?;
                 self.set(desc, Value::new(Kind::Static("configurable")), yes)?;
-                Ok(desc.tagged(label))
+                Ok(desc.tagged(label).tagged(value.label))
             }
             "Reflect.ownKeys" => {
                 if !matches!(
@@ -159,12 +171,12 @@ impl Vm {
                 ) {
                     return Err(exception("TypeError", "Reflect.ownKeys called on non-object"));
                 }
-                let out = self.array()?;
+                let out = self.array()?.tagged(a.label);
                 self.for_own(a, |vm, key, _| vm.append(out, key))?;
                 Ok(out)
             }
             "Object.keys" | "Object.values" | "Object.entries" => {
-                let out = self.array()?;
+                let out = self.array()?.tagged(a.label);
                 self.for_own(a, |vm, key, value| {
                     let item = match method {
                         "Object.keys" => key,
@@ -173,7 +185,7 @@ impl Vm {
                             let pair = vm.array()?;
                             vm.append(pair, key)?;
                             vm.append(pair, value)?;
-                            pair
+                            pair.tagged(key.label).tagged(value.label)
                         }
                     };
                     vm.append(out, item)
@@ -191,27 +203,34 @@ impl Vm {
     ) -> Exec {
         match src.kind {
             Kind::Object(id) => {
-                let Cell::Object(fields, _) = self.heap.get(id)? else {
-                    return Err(invalid());
-                };
                 let mut ordered = Vec::new();
-                for (pos, &(key, value)) in fields.iter().enumerate() {
-                    let name = self.heap.text(key)?;
-                    self.fuel.consume(1 + name.len() as u64)?;
-                    self.bytes.push(
-                        &mut ordered,
-                        (index(name).unwrap_or(u32::MAX), pos, key, value),
-                    )?;
-                }
-                // Position breaks ties so the in-place sort preserves insertion order.
-                let len = ordered.len() as u64;
-                self.fuel
-                    .consume(len.saturating_mul(u64::from(len.max(1).ilog2())))?;
-                ordered.sort_unstable_by_key(|&(index, pos, ..)| (index, pos));
-                for (_, _, key, value) in ordered {
-                    self.fuel.consume(1)?;
-                    visit(self, key, value)?;
-                }
+                let result: Exec = (|| {
+                    let Cell::Object(fields, _) = self.heap.get(id)? else {
+                        return Err(invalid());
+                    };
+                    for (pos, &(key, value)) in fields.iter().enumerate() {
+                        let name = self.heap.text(key)?;
+                        self.fuel.consume(1 + name.len() as u64)?;
+                        self.bytes.push(
+                            &mut ordered,
+                            (index(name).unwrap_or(u32::MAX), pos, key, value),
+                        )?;
+                    }
+                    // Position breaks ties so the in-place sort preserves insertion order.
+                    let len = ordered.len() as u64;
+                    self.fuel
+                        .consume(len.saturating_mul(u64::from(len.max(1).ilog2())))?;
+                    ordered.sort_unstable_by_key(|&(index, pos, ..)| (index, pos));
+                    for &(_, _, key, value) in &ordered {
+                        self.fuel.consume(1)?;
+                        let label = src.label.join(key.label).join(self.heap.label(value)?);
+                        visit(self, key.tagged(label), value.tagged(label))?;
+                    }
+                    Ok(())
+                })();
+                self.bytes
+                    .release(ordered.capacity() * size_of::<(u32, usize, Value, Value)>());
+                result?;
             }
             Kind::Array(id) => {
                 for i in 0..self.heap.array(id)?.len() {
@@ -219,7 +238,8 @@ impl Vm {
                     let v = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     if v.kind != Kind::Hole {
                         let key = self.stringify(Value::number(i as f64))?;
-                        visit(self, key, v)?;
+                        let label = src.label.join(v.label);
+                        visit(self, key.tagged(label), v.tagged(label))?;
                     }
                 }
             }
@@ -229,7 +249,11 @@ impl Vm {
                     self.fuel.consume(1)?;
                     let b = *self.typed_array_bytes(id)?.get(i).ok_or_else(invalid)?;
                     let key = self.stringify(Value::number(i as f64))?;
-                    visit(self, key, Value::number(b as f64).tagged(src.label))?;
+                    visit(
+                        self,
+                        key.tagged(src.label),
+                        Value::number(b as f64).tagged(src.label),
+                    )?;
                 }
             }
             Kind::Static(_) | Kind::Text(_) => {
@@ -248,7 +272,8 @@ impl Vm {
                             char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER);
                         let v = self.text(ch.encode_utf8(&mut [0; 4]))?.tagged(src.label);
                         let key = self.stringify(Value::number(i as f64))?;
-                        visit(self, key, v)?;
+                        let label = src.label.join(v.label);
+                        visit(self, key.tagged(label), v.tagged(label))?;
                         i += 1;
                     }
                 }

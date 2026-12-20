@@ -105,6 +105,53 @@ fn adversarial_nesting_chains_and_complexity_are_rejected() {
 }
 
 #[test]
+fn regex_with_backtick_after_paren_respects_depth_limit() {
+    let opts = CompileOptions::default();
+    for head in [
+        "if (1)",
+        "while /* gap */ ((0))",
+        "for (;false;)",
+        "with (obj)",
+    ] {
+        let prefix = format!("{head} /`/.test('x'); return ");
+        let nested = format!("{prefix}{}1{};", "(".repeat(257), ")".repeat(257));
+        let err = compile_script(&nested, &opts).unwrap_err();
+        assert!(err.to_string().contains("nesting limit"), "{head}: {err}");
+        let chain = format!("{prefix}1{};", "+1".repeat(257));
+        let err = compile_script(&chain, &opts).unwrap_err();
+        assert!(
+            err.to_string().contains("complexity limit"),
+            "{head}: {err}"
+        );
+    }
+    let division = "const obj={if:()=>12}; return obj.if() / (2) / 3";
+    assert_eq!(run(division, VmConfig::default()).unwrap(), json!(2));
+}
+
+#[test]
+fn lowering_respects_the_configured_heap_ceiling() {
+    let vm = Vm::new(VmConfig {
+        max_heap_bytes: 32,
+        ..VmConfig::default()
+    });
+    assert!(matches!(
+        compile_script("return 1 + 2;", &vm.config().compile),
+        Err(VmError::OutOfMemory { limit: 32, .. })
+    ));
+}
+
+#[test]
+fn for_own_repeated_keys_does_not_leak_budget() {
+    let src = "const o={a:1,b:2,c:3,d:4}; let n=0;
+               for(let i=0;i<2000;i++) n+=Object.keys(o).length; return n";
+    let config = VmConfig {
+        max_heap_bytes: 96 * 1024,
+        ..VmConfig::default()
+    };
+    assert_eq!(run(src, config).unwrap(), json!(8000));
+}
+
+#[test]
 fn tagged_templates_preserve_cooked_raw_order_and_receiver() {
     let result = run(
         r#"
@@ -205,7 +252,6 @@ fn string_raw_supports_tagged_templates_and_array_likes() {
     );
     assert!(matches!(err, Err(VmError::OutOfMemory { .. })));
 }
-
 #[test]
 fn delete_operator_handles_objects_arrays_optional_and_errors() {
     let result = run(

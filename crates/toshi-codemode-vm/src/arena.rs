@@ -33,16 +33,42 @@ pub(crate) struct Binding {
     pub immutable: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoundData {
+    pub target: Value,
+    pub receiver: Value,
+    pub args: Id,
+}
+
+#[derive(Debug)]
+pub(crate) struct MatchData {
+    pub items: Vec<Value>,
+    pub index: Value,
+    pub input: Value,
+    pub groups: Value,
+}
+
+/// Internal error identity, separate from mutable, enumerable JS properties.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ErrorTag {
+    pub class: &'static str,
+    pub call_id: Option<crate::CallId>,
+}
+
 #[derive(Debug)]
 pub(crate) enum Cell {
     Text(String),
-    Bytes(Vec<u8>),
+    Bytes {
+        data: Vec<u8>,
+        label: Label,
+    },
     Shared(std::sync::Arc<str>),
     Host(std::sync::Arc<dyn crate::HostObject>),
-    Promise(crate::vm::promises::Promise),
+    Promise(Box<crate::vm::promises::Promise>),
     Array(Vec<Value>),
-    Match(Vec<Value>, Value, Value),
-    Object(Vec<(Value, Value)>, Option<&'static str>),
+    Match(Box<MatchData>),
+    Object(Vec<(Value, Value)>, Option<Box<ErrorTag>>),
+    Bound(Box<BoundData>),
     Closure {
         template: u32,
         env: Option<Id>,
@@ -55,15 +81,28 @@ pub(crate) enum Cell {
     Free,
 }
 
+#[cfg(test)]
+#[test]
+fn compact_layout() {
+    eprintln!("Cell={} Slot={}", size_of::<Cell>(), size_of::<Slot>());
+    assert!(size_of::<Cell>() <= 48);
+    assert!(size_of::<Slot>() <= 88);
+}
+
 impl Cell {
     fn bytes(&self) -> usize {
         match self {
-            Self::Match(v, ..) | Self::Array(v) => v.capacity() * size_of::<Value>(),
-            Self::Object(v, _) => v.capacity() * size_of::<(Value, Value)>(),
+            Self::Bound(_) => size_of::<BoundData>(),
+            Self::Match(m) => size_of::<MatchData>() + m.items.capacity() * size_of::<Value>(),
+            Self::Array(v) => v.capacity() * size_of::<Value>(),
+            Self::Object(v, tag) => {
+                v.capacity() * size_of::<(Value, Value)>()
+                    + tag.as_deref().map_or(0, size_of_val)
+            }
             Self::Env { vars, .. } => vars.capacity() * size_of::<Binding>(),
             Self::Text(s) => s.capacity(),
-            Self::Bytes(b) => b.capacity(),
-            Self::Promise(p) => p.bytes(),
+            Self::Bytes { data, .. } => data.capacity(),
+            Self::Promise(p) => size_of::<crate::vm::promises::Promise>() + p.bytes(),
             _ => 0,
         }
     }
@@ -71,10 +110,9 @@ impl Cell {
     fn edges(&self, index: usize) -> Option<[Option<Id>; 2]> {
         match self {
             Self::Promise(p) => p.edges(index),
-            Self::Match(_, index_value, input) if index == 0 => {
-                Some([index_value.id(), input.id()])
-            }
-            Self::Match(v, ..) => Some([v.get(index - 1)?.id(), None]),
+            Self::Match(m) if index == 0 => Some([m.index.id(), m.input.id()]),
+            Self::Match(m) if index == 1 => Some([m.groups.id(), None]),
+            Self::Match(m) => Some([m.items.get(index - 2)?.id(), None]),
             Self::Array(v) => Some([v.get(index)?.id(), None]),
             Self::Object(v, _) => {
                 let (k, v) = v.get(index)?;
@@ -82,6 +120,8 @@ impl Cell {
             }
             Self::Env { parent, .. } if index == 0 => Some([*parent, None]),
             Self::Env { vars, .. } => Some([vars.get(index - 1)?.value.id(), None]),
+            Self::Bound(b) if index == 0 => Some([b.target.id(), b.receiver.id()]),
+            Self::Bound(b) if index == 1 => Some([Some(b.args), None]),
             Self::Closure { env, receiver, .. } if index == 0 => Some([*env, receiver.id()]),
             _ => None,
         }
@@ -91,6 +131,11 @@ impl Cell {
 #[derive(Debug)]
 struct Slot {
     cell: Cell,
+    index: Option<Box<crate::vm::index::KeyIndex>>,
+    // Structural provenance survives mutations through any alias. Individual
+    // object fields retain their own labels, independent of their siblings.
+    aggregate: Label,
+    null_prototype: bool,
     marked: bool,
     next: Option<Id>,
 }
@@ -110,6 +155,9 @@ impl Arena {
     pub fn alloc(&mut self, bytes: &mut ByteBudget, cell: Cell) -> Result<Id> {
         let slot = Slot {
             cell,
+            index: None,
+            aggregate: Label::TRUSTED_LOCAL,
+            null_prototype: false,
             marked: false,
             next: None,
         };
@@ -128,15 +176,60 @@ impl Arena {
         bytes.push(&mut self.slots, slot)?;
         Ok(id)
     }
+    pub fn index(&mut self, id: Id) -> Result<&mut Option<Box<crate::vm::index::KeyIndex>>> {
+        Ok(&mut self.slots.get_mut(id as usize).ok_or_else(invalid)?.index)
+    }
     pub fn get(&self, id: Id) -> Result<&Cell> {
         Ok(&self.slots.get(id as usize).ok_or_else(invalid)?.cell)
     }
     pub fn get_mut(&mut self, id: Id) -> Result<&mut Cell> {
         Ok(&mut self.slots.get_mut(id as usize).ok_or_else(invalid)?.cell)
     }
+    pub fn clear_prototype(&mut self, id: Id) -> Result<()> {
+        self.slots
+            .get_mut(id as usize)
+            .ok_or_else(invalid)?
+            .null_prototype = true;
+        Ok(())
+    }
+    pub fn null_prototype(&self, id: Id) -> Result<bool> {
+        Ok(self
+            .slots
+            .get(id as usize)
+            .ok_or_else(invalid)?
+            .null_prototype)
+    }
+    pub fn join_label(&mut self, id: Id, label: Label) -> Result<()> {
+        let slot = self.slots.get_mut(id as usize).ok_or_else(invalid)?;
+        let current = match &mut slot.cell {
+            Cell::Bytes { label, .. } => label,
+            _ => &mut slot.aggregate,
+        };
+        *current = current.join(label);
+        Ok(())
+    }
+    pub fn label(&self, value: Value) -> Result<Label> {
+        let Some(id) = value.id() else {
+            return Ok(value.label);
+        };
+        let slot = self.slots.get(id as usize).ok_or_else(invalid)?;
+        let stored = match &slot.cell {
+            Cell::Bytes { label, .. } => *label,
+            _ => slot.aggregate,
+        };
+        Ok(value.label.join(stored))
+    }
+    pub fn array_mut(&mut self, id: Id) -> Result<&mut Vec<Value>> {
+        match self.get_mut(id)? {
+            Cell::Match(m) => Ok(&mut m.items),
+            Cell::Array(items) => Ok(items),
+            _ => Err(invalid()),
+        }
+    }
     pub fn array(&self, id: Id) -> Result<&[Value]> {
         match self.get(id)? {
-            Cell::Match(items, ..) | Cell::Array(items) => Ok(items),
+            Cell::Match(m) => Ok(&m.items),
+            Cell::Array(items) => Ok(items),
             _ => Err(invalid()),
         }
     }
@@ -175,6 +268,13 @@ impl Arena {
             env = parent;
         }
         Err(exception("ReferenceError", "binding not found"))
+    }
+    pub fn slot_cost(&self) -> usize {
+        if self.available_slots() == 0 {
+            size_of::<Slot>()
+        } else {
+            0
+        }
     }
     fn slot_headroom(&self) -> usize {
         (self.slots.capacity() / 4).clamp(1, 1024)
@@ -229,6 +329,9 @@ impl Arena {
                 slot.next = None;
             } else if !matches!(slot.cell, Cell::Free) {
                 bytes.release(slot.cell.bytes());
+                if let Some(index) = slot.index.take() {
+                    bytes.release(index.bytes());
+                }
                 slot.cell = Cell::Free;
                 slot.next = self.free;
                 self.free = Some(id as Id);
@@ -241,7 +344,12 @@ impl Arena {
             .saturating_add((bytes.remaining() / 3).clamp(128, 256 * 1024));
         // If a full collection still left no slot headroom, let `slots` grow once
         // before collecting again to avoid O(N^2) GC thrashing on live-heavy heaps.
-        if self.available_slots() <= self.slot_headroom() {
+        // A small number of live slots can hold large arrays. In that case
+        // sweeping on every handful of callback allocations repeatedly scans
+        // the entire array. Allow slot growth until a sweep can be amortized
+        // over enough allocations, while retaining the byte-pressure trigger.
+        let live_headroom = (bytes.used() / (4 * size_of::<Slot>())).min(1024);
+        if self.available_slots() <= self.slot_headroom().max(live_headroom) {
             self.slots_gc_cap = self.slots.capacity();
         } else {
             self.slots_gc_cap = 0;

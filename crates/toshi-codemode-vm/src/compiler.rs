@@ -10,6 +10,7 @@ use oxc_span::SourceType;
 
 use crate::error::{CompileError, VmError};
 
+mod check_tools;
 mod lower;
 
 /// Default maximum source script size (64 KiB).
@@ -28,6 +29,10 @@ pub struct CompileOptions {
     pub typescript: bool,
     /// Maximum source size in bytes.
     pub max_script_bytes: usize,
+    /// Maximum bytes for owned buffers during bytecode lowering.
+    pub max_heap_bytes: usize,
+    /// Optional host tool names (e.g. `read`, `mcp.server.search`) for static checks.
+    pub known_tools: Option<Vec<String>>,
 }
 
 impl Default for CompileOptions {
@@ -36,6 +41,8 @@ impl Default for CompileOptions {
             implicit_async_body: true,
             typescript: true,
             max_script_bytes: DEFAULT_MAX_SCRIPT_BYTES,
+            max_heap_bytes: crate::budget::DEFAULT_MAX_HEAP_BYTES,
+            known_tools: None,
         }
     }
 }
@@ -95,23 +102,24 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
         )
         .into());
     }
-    // An ordinary short script needs no auxiliary thread. Reserve a
-    // separate, bounded compiler stack only for larger syntax trees.
-    if complexity <= LARGE_SYNTAX_COMPLEXITY {
-        return compile_inner(source, options);
+    // Wide, shallow scripts do not need an auxiliary stack.
+    #[cfg(not(target_arch = "wasm32"))]
+    if max_depth > 48 || max_chain > 48 {
+        const STACK: usize = 8 * 1024 * 1024;
+        return std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn_scoped(scope, || compile_inner(source, options))
+                .map_err(|_| VmError::OutOfMemory {
+                    requested: STACK,
+                    used: 0,
+                    limit: STACK,
+                })?
+                .join()
+                .map_err(|_| CompileError::new("frontend failed to process script", 1, 1, None))?
+        });
     }
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(scope, || compile_inner(source, options))
-            .map_err(|_| VmError::OutOfMemory {
-                requested: 64 * 1024 * 1024,
-                used: 0,
-                limit: 64 * 1024 * 1024,
-            })?
-            .join()
-            .map_err(|_| CompileError::new("frontend failed to process script", 1, 1, None))?
-    })
+    compile_inner(source, options)
 }
 
 fn compile_inner(source: &str, options: &CompileOptions) -> Result<Program, VmError> {
@@ -158,6 +166,16 @@ fn compile_inner(source: &str, options: &CompileOptions) -> Result<Program, VmEr
             .map_or(0, |label| label.offset() as usize);
         let (line, column) = offset_to_line_col(&wrapped, offset, line_offset);
         return Err(CompileError::new(diag.message.to_string(), line, column, None).into());
+    }
+
+    if let Some(known) = &options.known_tools {
+        check_tools::check(
+            &semantic_ret.semantic,
+            &wrapped,
+            line_offset,
+            known,
+            options.max_heap_bytes,
+        )?;
     }
 
     let mut uses_await = false;
@@ -385,6 +403,7 @@ fn compile_inner(source: &str, options: &CompileOptions) -> Result<Program, VmEr
         body,
         &wrapped,
         line_offset,
+        options.max_heap_bytes,
     )?;
     Ok(Program {
         chunk,
@@ -418,10 +437,6 @@ const MAX_SYNTAX_CHAIN: usize = 256;
 /// invoking `oxc_parser`.
 const MAX_SYNTAX_COMPLEXITY: usize = 32_768;
 
-/// Non-string structural token count above which compilation runs on a
-/// dedicated 64 MiB stack thread.
-const LARGE_SYNTAX_COMPLEXITY: usize = 128;
-
 #[derive(Debug, Clone, Copy)]
 struct SyntaxStats {
     max_depth: usize,
@@ -432,6 +447,7 @@ struct SyntaxStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delim {
     Paren,
+    ControlParen,
     Bracket,
     Brace,
     TemplateExpr,
@@ -542,6 +558,7 @@ fn scan_syntax(source: &str) -> SyntaxStats {
     let mut stack: Vec<Frame> = Vec::new();
     let mut regex_allowed = true;
     let mut prev_was_dot = false;
+    let mut control_head = false;
     let mut prev_was_op = false;
 
     let bump_chain = |stack: &mut [Frame], top_chain: &mut usize, max_chain: &mut usize| {
@@ -586,6 +603,9 @@ fn scan_syntax(source: &str) -> SyntaxStats {
             }
             continue;
         }
+        // Comments and whitespace do not separate a control keyword from
+        // its header. Only its matching ')' starts a statement, not a call's.
+        let control = std::mem::take(&mut control_head);
         let was_dot = prev_was_dot;
         let was_op = prev_was_op;
         let allow_re = regex_allowed;
@@ -630,9 +650,17 @@ fn scan_syntax(source: &str) -> SyntaxStats {
             complexity += 1;
             unary_run = if !was_dot && is_unary_keyword(word) { unary_run + 1 } else { 0 };
             max_depth = max_depth.max(stack.len() + unary_run);
+            control_head = !was_dot
+                && (matches!(word, b"if" | b"while" | b"for" | b"with")
+                    || (control && word == b"await"));
             regex_allowed = !was_dot && keyword_allows_regex(word);
         } else if matches!(b, b'(' | b'[' | b'{') {
-            let delim = match b { b'(' => Delim::Paren, b'[' => Delim::Bracket, _ => Delim::Brace };
+            let delim = match b {
+                b'(' if control => Delim::ControlParen,
+                b'(' => Delim::Paren,
+                b'[' => Delim::Bracket,
+                _ => Delim::Brace,
+            };
             i += 1;
             if matches!(b, b'(' | b'[') && !allow_re {
                 bump_chain(&mut stack, &mut top_chain, &mut max_chain);
@@ -646,12 +674,19 @@ fn scan_syntax(source: &str) -> SyntaxStats {
             i += 1;
             complexity += 1;
             unary_run = 0;
-            let resume = if b == b'}' && stack.last().map(|f| f.delim) == Some(Delim::TemplateExpr) {
+            let after_control =
+                b == b')' && stack.last().is_some_and(|f| f.delim == Delim::ControlParen);
+            let resume = if b == b'}' && stack.last().map(|f| f.delim) == Some(Delim::TemplateExpr)
+            {
                 stack.pop();
                 true
             } else {
-                let want = match b { b')' => Delim::Paren, b']' => Delim::Bracket, _ => Delim::Brace };
-                if stack.last().map(|f| f.delim) == Some(want) {
+                let want = match b {
+                    b')' => Delim::Paren,
+                    b']' => Delim::Bracket,
+                    _ => Delim::Brace,
+                };
+                if after_control || stack.last().map(|f| f.delim) == Some(want) {
                     stack.pop();
                 }
                 if b == b'}' {
@@ -664,7 +699,7 @@ fn scan_syntax(source: &str) -> SyntaxStats {
                 max_depth = max_depth.max(stack.len());
                 regex_allowed = true;
             } else {
-                regex_allowed = !resume && b == b'}';
+                regex_allowed = after_control || (!resume && b == b'}');
             }
         } else if (b == b'+' || b == b'-') && bytes.get(i + 1) == Some(&b) {
             i += 2;

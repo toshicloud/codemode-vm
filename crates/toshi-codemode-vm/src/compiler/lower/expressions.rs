@@ -11,6 +11,11 @@ fn short_circuit(op: LogicalOperator) -> Test {
 
 impl Compiler<'_> {
     pub(super) fn expr(&mut self, e: &Expression<'_>) -> Result {
+        self.initializer(e, None)
+    }
+
+    // Only the initializer itself gets the inferred name, not nested closures.
+    pub(super) fn initializer(&mut self, e: &Expression<'_>, name: Option<&str>) -> Result {
         self.at(e.span());
         let e = e.get_inner_expression();
         match e {
@@ -27,8 +32,8 @@ impl Compiler<'_> {
             ),
             Expression::Identifier(id) => self.read(id, false),
             Expression::ThisExpression(_) => self.emit(Op::This),
-            Expression::FunctionExpression(f) => self.function(f, true),
-            Expression::ArrowFunctionExpression(f) => self.arrow(f),
+            Expression::FunctionExpression(f) => self.function(f, true, name),
+            Expression::ArrowFunctionExpression(f) => self.arrow(f, name),
             Expression::UnaryExpression(u) => {
                 if u.operator == UnaryOperator::Delete {
                     return self.delete(&u.argument, u.span);
@@ -127,14 +132,14 @@ impl Compiler<'_> {
                     match item {
                         ObjectPropertyKind::ObjectProperty(p) => {
                             self.key(&p.key)?;
-                            self.expr(&p.value)?;
+                            self.initializer(&p.value, Self::key_name(&p.key))?;
                             self.emit(Op::Define)?;
                         }
                         ObjectPropertyKind::MethodProperty(p)
                             if p.kind == ObjectMethodKind::Method =>
                         {
                             self.key(&p.key)?;
-                            self.function(&p.value, false)?;
+                            self.function(&p.value, false, Self::key_name(&p.key))?;
                             self.emit(Op::Define)?;
                         }
                         ObjectPropertyKind::MethodProperty(_) => {
@@ -173,7 +178,7 @@ impl Compiler<'_> {
             }
             Expression::AssignmentExpression(a) => self.assignment(a),
             Expression::NewExpression(n) => {
-                if !matches!(&n.callee,Expression::Identifier(id) if matches!(id.name.as_str(),"Error"|"TypeError"|"RangeError"|"ReferenceError"|"SyntaxError"|"ToolError"|"Map"|"Set"|"RegExp"|"Array"|"Date"|"URL"|"URLSearchParams"|"Uint8Array"))
+                if !matches!(&n.callee,Expression::Identifier(id) if matches!(id.name.as_str(),"Error"|"TypeError"|"RangeError"|"ReferenceError"|"SyntaxError"|"ToolError"|"Map"|"Set"|"RegExp"|"Array"|"Date"|"URL"|"URLSearchParams"|"Uint8Array"|"Promise"|"TextEncoder"|"TextDecoder"|"AggregateError"|"URIError"))
                 {
                     return self.emit(Op::Constructor);
                 }
@@ -297,18 +302,30 @@ impl Compiler<'_> {
         }
         self.at(t.span);
         self.emit(Op::Call)
-    }    fn assignment(&mut self, a: &AssignmentExpression<'_>) -> Result {
+    }
+    fn assignment(&mut self, a: &AssignmentExpression<'_>) -> Result {
         let Some(t) = a.left.as_simple_assignment_target() else {
             self.expr(&a.right)?;
             self.emit(Op::Dup)?;
             return self.assign_pattern(&a.left);
         };
         let target = self.target(t, !a.operator.is_assign())?;
+        let name = match t {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
+            SimpleAssignmentTarget::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                match m.expression.get_inner_expression() {
+                    Expression::StringLiteral(k) => k.value.as_str(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         if let Some(op) = a.operator.to_logical_operator() {
             self.emit(Op::Dup)?;
             let skip = self.jump(Op::Branch(short_circuit(op), 0))?;
             self.emit(Op::Pop)?;
-            self.expr(&a.right)?;
+            self.initializer(&a.right, name)?;
             self.store(target)?;
             let end = self.jump(Op::Jump(0))?;
             self.patch(skip)?;
@@ -317,7 +334,7 @@ impl Compiler<'_> {
             }
             self.patch(end)
         } else {
-            self.expr(&a.right)?;
+            self.initializer(&a.right, name)?;
             if let Some(op) = a.operator.to_binary_operator() {
                 self.emit(Op::Binary(op))?;
             }

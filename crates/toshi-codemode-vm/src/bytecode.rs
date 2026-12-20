@@ -3,7 +3,7 @@ use oxc_ast::ast::{BinaryOperator, UnaryOperator};
 use oxc_semantic::SymbolId;
 mod link;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Location {
     pub line: u32,
     pub column: u32,
@@ -107,7 +107,8 @@ pub(crate) enum Op {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Chunk {
     pub code: Vec<Op>,
-    pub locations: Vec<Location>,
+    /// Start PC of each run of identical source positions.
+    pub locations: Vec<(u32, Location)>,
     pub pool: Vec<Constant>,
     pub functions: Vec<Function>,
 }
