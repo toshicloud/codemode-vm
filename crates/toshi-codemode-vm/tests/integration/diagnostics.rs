@@ -72,6 +72,57 @@ fn caught_error_has_stack_and_inferred_arrow_name() {
 }
 
 #[test]
+fn tool_error_stack_is_readable_but_not_enumerable() {
+    let mut vm = Vm::new(VmConfig::default());
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    load(
+        &mut vm,
+        r#"
+        const capture = () => new Error("local");
+        const local = capture();
+        try { await tools.read(); } catch (err) {
+            const keys = [];
+            for (const key in err) keys.push(key);
+            const stack = err.stack;
+            const desc = Object.getOwnPropertyDescriptor(err, "stack");
+            const result = [local.stack, stack, "stack" in err, desc.enumerable,
+                JSON.parse(JSON.stringify(err)), Object.keys(err), {...err}, keys];
+            err.stack = "custom";
+            result.push(err.stack, Object.keys(err));
+            delete err.stack;
+            result.push("stack" in err);
+            return result;
+        }
+        "#,
+    );
+    let StepResult::Suspended(wait) = drive(&mut vm) else {
+        panic!()
+    };
+    vm.reject_with_detail(
+        wait.to_dispatch[0].id,
+        "limit",
+        "full",
+        Some("bytes"),
+        Some("fetch"),
+    )
+    .unwrap();
+    let StepResult::Completed(out) = drive(&mut vm) else {
+        panic!()
+    };
+    let stack = out.value[0].as_str().unwrap();
+    assert!(stack.contains("at capture ("), "{stack}");
+    let fields = json!({
+        "name": "ToolError", "message": "full", "kind": "limit", "step": "fetch", "meter": "bytes"
+    });
+    let keys = json!(["name", "message", "kind", "step", "meter"]);
+    assert_eq!(
+        out.value,
+        json!([stack, "ToolError: full", true, false, fields, keys, fields, keys,
+            "custom", keys, false])
+    );
+}
+
+#[test]
 fn direct_state_and_global_injection_preserves_labels_and_handles_large_arrays() {
     let mut vm = Vm::new(VmConfig::default());
     load(

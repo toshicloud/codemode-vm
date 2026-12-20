@@ -53,6 +53,8 @@ pub(crate) struct MatchData {
 pub(crate) struct ErrorTag {
     pub class: &'static str,
     pub call_id: Option<crate::CallId>,
+    /// Non-enumerable own property, absent after deletion.
+    pub stack: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -114,6 +116,9 @@ impl Cell {
             Self::Match(m) if index == 1 => Some([m.groups.id(), None]),
             Self::Match(m) => Some([m.items.get(index - 2)?.id(), None]),
             Self::Array(v) => Some([v.get(index)?.id(), None]),
+            Self::Object(fields, Some(tag)) if index == fields.len() => {
+                Some([tag.stack?.id(), None])
+            }
             Self::Object(v, _) => {
                 let (k, v) = v.get(index)?;
                 Some([k.id(), v.id()])
