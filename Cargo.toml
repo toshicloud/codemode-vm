@@ -2,7 +2,9 @@
 resolver = "3"
 members = [
     "crates/toshi-codemode-vm",
+    "tests/conformance",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

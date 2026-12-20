@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-deny
+
+      - name: Check dependency advisories, bans, licenses & sources
+        run: cargo deny check all
+
+      - name: Clippy (default, all-features, no-default-features)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy -p toshi-codemode-vm --all-targets --no-default-features -- -D warnings
+
+      - name: Workspace tests (default, all-features, no-default-features)
+        run: |
+          cargo nextest run --workspace --no-tests=pass
+          cargo nextest run -p toshi-codemode-vm --all-features --no-tests=pass
+          cargo nextest run -p toshi-codemode-vm --no-default-features --no-tests=pass
+
+      - name: Doc tests & rustdoc
+        run: |
+          cargo test --doc
+          RUSTDOCFLAGS="-D warnings" cargo doc -p toshi-codemode-vm --all-features --no-deps
+
+      - name: Check fuzz targets & ByteBudget conservation
+        run: |
+          cargo check --manifest-path fuzz/Cargo.toml --all-targets
+          cargo test --manifest-path fuzz/Cargo.toml --test budget_conservation
+
+      - name: Package file list sanity
+        run: cargo package --list -p toshi-codemode-vm
