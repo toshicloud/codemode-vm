@@ -73,6 +73,9 @@ pub struct VmConfig {
     pub compile: CompileOptions,
     /// Retain the reply journal needed to snapshot suspended runs (effective when the `snapshots` feature is enabled).
     pub record_snapshots: bool,
+    /// Enable isolated indirect `eval()` for trusted local expressions
+    /// (requires the `indirect-eval` feature; default `false`).
+    pub allow_eval: bool,
 }
 
 impl Default for VmConfig {
@@ -89,6 +92,7 @@ impl Default for VmConfig {
             clock_ms: None,
             compile: CompileOptions::default(),
             record_snapshots: true,
+            allow_eval: false,
         }
     }
 }
@@ -203,6 +207,13 @@ impl Vm {
     #[must_use]
     pub const fn config(&self) -> &VmConfig {
         &self.config
+    }
+
+    /// Replace compile options (such as per-run `known_tools`) used by dynamic
+    /// helper compilation (`codemode.define` and `eval`).
+    pub fn set_compile_options(&mut self, mut compile: CompileOptions) {
+        compile.max_heap_bytes = compile.max_heap_bytes.min(self.config.max_heap_bytes);
+        self.config.compile = compile;
     }
 
     /// Current byte budget tracker.

@@ -252,7 +252,10 @@ impl Vm {
             let val = match name {
                 "globalThis" => gt,
                 "state" => state,
-                _ => Self::global(name).ok_or_else(invalid)?,
+                _ => match self.global(name) {
+                    Some(v) => v,
+                    None => continue,
+                },
             };
             self.set(gt, Value::new(Kind::Static(name)), val)?;
         }
@@ -278,7 +281,7 @@ impl Vm {
                 return Ok(v);
             }
         }
-        match Self::global(name) {
+        match self.global(name) {
             Some(value) => Ok(value),
             None if optional => Ok(Value::UNDEFINED),
             None => self.missing_identifier(name),
@@ -455,7 +458,12 @@ impl Vm {
             return Err(exception("TypeError", "expected helper name"));
         }
         let name = self.heap.text(key)?;
-        if name.is_empty() || name == "define" || name == "state" || Self::global(name).is_some() {
+        if name.is_empty()
+            || name == "define"
+            || name == "state"
+            || name == "eval"
+            || self.global(name).is_some()
+        {
             return Err(exception("TypeError", "reserved helper name"));
         }
         let Cell::Closure { template, .. } = self.heap.get(id)? else {
@@ -489,6 +497,9 @@ impl Vm {
     }
     #[cfg(feature = "indirect-eval")]
     pub(super) fn indirect(&mut self, chunk: &mut Chunk, source: Value) -> Exec {
+        if !self.config.allow_eval {
+            return Err(exception("ReferenceError", "eval is not defined"));
+        }
         if self.frames.len() >= self.config.max_call_depth {
             return Err(VmError::CallDepthExceeded {
                 limit: self.config.max_call_depth,
