@@ -56,6 +56,59 @@ struct HeredocHeader<'a> {
     tag: &'a str,
 }
 
+/// Line span recorded for an expanded `// @input:` heredoc so syntax-error diagnostics can detect
+/// a premature delimiter close without blaming a separate valid heredoc using the same tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeredocSpan {
+    /// Bound JavaScript identifier name.
+    pub ident: String,
+    /// Closing delimiter tag (without surrounding single quotes).
+    pub tag: String,
+    /// 1-based line number of the `// @input:` header line.
+    pub header_line: usize,
+    /// 1-based line number of the closing delimiter line.
+    pub close_line: usize,
+    /// First 1-based line number after `close_line` (outside any expanded heredoc block) that
+    /// matches `tag` verbatim after stripping an optional trailing `\r`, if any.
+    pub later_tag_line: Option<usize>,
+}
+
+/// Returns a targeted delimiter-collision hint when a JS syntax error occurs right after an
+/// expanded heredoc closed (or between its close line and a stray standalone matching delimiter).
+pub fn delimiter_collision_hint(message: &str, heredocs: &[HeredocSpan]) -> Option<String> {
+    if heredocs.is_empty() {
+        return None;
+    }
+    let error_line = parse_error_line(message)?;
+    for span in heredocs.iter().rev() {
+        if let Some(later_line) = span.later_tag_line
+            && error_line > span.close_line
+            && error_line <= later_line
+        {
+            return Some(format!(
+                "Heredoc `// @input: {} <<'{}'` closed early at line {} because the payload contained a standalone `{}` line (another `{}` appears at line {later_line}); choose a unique delimiter tag such as `<<'{}_EOF'`.",
+                span.ident, span.tag, span.close_line, span.tag, span.tag, span.ident
+            ));
+        }
+        if error_line > span.close_line && error_line <= span.close_line.saturating_add(3) {
+            return Some(format!(
+                "Heredoc `// @input: {} <<'{}'` closed at line {} right before this syntax error — if the payload itself contained a standalone `{}` line, choose a unique delimiter tag such as `<<'{}_EOF'`.",
+                span.ident, span.tag, span.close_line, span.tag, span.ident
+            ));
+        }
+    }
+    None
+}
+
+fn parse_error_line(message: &str) -> Option<usize> {
+    let rest = message.split("(line ").nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// Validates an identifier key against ASCII JS identifier rules, reserved keywords, and
 /// [`DEFAULT_RESERVED_GLOBALS`].
 pub fn validate_input_ident(ident: &str) -> Result<(), String> {
@@ -132,18 +185,33 @@ pub fn prepend_inputs_with_reserved(
 /// declarations while preserving line numbers. Returns `Err(message)` on unterminated heredocs,
 /// reserved identifiers, or output exceeding [`MAX_EXPANDED_BYTES`].
 pub fn expand(source: &str) -> Result<String, String> {
-    expand_with_reserved(source, &[])
+    expand_with_spans(source).map(|(expanded, _)| expanded)
 }
 
 /// Like [`expand`], also rejecting heredoc identifiers that shadow any name in `extra_reserved`.
 pub fn expand_with_reserved(source: &str, extra_reserved: &[&str]) -> Result<String, String> {
+    expand_with_spans_and_reserved(source, extra_reserved).map(|(expanded, _)| expanded)
+}
+
+/// Like [`expand`], also returning the 1-based [`HeredocSpan`] for every expanded heredoc block.
+pub fn expand_with_spans(source: &str) -> Result<(String, Vec<HeredocSpan>), String> {
+    expand_with_spans_and_reserved(source, &[])
+}
+
+/// Like [`expand_with_spans`], also rejecting heredoc identifiers that shadow any name in
+/// `extra_reserved`.
+pub fn expand_with_spans_and_reserved(
+    source: &str,
+    extra_reserved: &[&str],
+) -> Result<(String, Vec<HeredocSpan>), String> {
     if !source.contains("@input:") {
-        return Ok(source.to_owned());
+        return Ok((source.to_owned(), Vec::new()));
     }
     let bytes = source.as_bytes();
     let n = bytes.len();
     let mut hoisted = String::new();
     let mut out = String::with_capacity(n);
+    let mut spans: Vec<HeredocSpan> = Vec::new();
     // Tracks `{` nesting: `true` for a template literal's `${`, `false` for a normal `{`.
     let mut braces: Vec<bool> = Vec::new();
     // Tracks `(` nesting: `true` when opened directly after `if`/`while`/`for`/`with` so `/` after
@@ -233,6 +301,19 @@ pub fn expand_with_reserved(source: &str, extra_reserved: &[&str]) -> Result<Str
                     out.push_str(&encoded);
                     out.push(';');
                 }
+                let header_line = source[..i].bytes().filter(|&b| b == b'\n').count() + 1;
+                let close_line = source[..delim_start]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1;
+                spans.push(HeredocSpan {
+                    ident: parsed.ident.to_owned(),
+                    tag: parsed.tag.to_owned(),
+                    header_line,
+                    close_line,
+                    later_tag_line: None,
+                });
                 for _ in 0..newlines {
                     out.push('\n');
                 }
@@ -446,8 +527,26 @@ pub fn expand_with_reserved(source: &str, extra_reserved: &[&str]) -> Result<Str
             ));
         }
     }
+    let ranges: Vec<(usize, usize)> = spans
+        .iter()
+        .map(|s| (s.header_line, s.close_line))
+        .collect();
+    if !spans.is_empty() {
+        for (idx, raw_line) in source.split('\n').enumerate() {
+            let ln = idx + 1;
+            if ranges.iter().any(|&(start, end)| ln >= start && ln <= end) {
+                continue;
+            }
+            let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            for span in &mut spans {
+                if span.later_tag_line.is_none() && ln > span.close_line && trimmed == span.tag {
+                    span.later_tag_line = Some(ln);
+                }
+            }
+        }
+    }
     if hoisted.is_empty() {
-        return Ok(out);
+        return Ok((out, spans));
     }
     if hoisted.len() + out.len() > MAX_EXPANDED_BYTES {
         return Err(format!(
@@ -455,7 +554,7 @@ pub fn expand_with_reserved(source: &str, extra_reserved: &[&str]) -> Result<Str
         ));
     }
     hoisted.push_str(&out);
-    Ok(hoisted)
+    Ok((hoisted, spans))
 }
 
 /// Parses a `// @input: <ident> <<'TAG'` or `// @input: <ident> <<TAG` line.

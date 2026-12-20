@@ -281,3 +281,65 @@ fn escapes_unicode_line_and_paragraph_separators() {
     assert!(expanded.contains(r"\u2028"), "{expanded}");
     assert!(expanded.contains(r"\u2029"), "{expanded}");
 }
+
+#[test]
+fn expand_with_spans_detects_premature_close_and_ignores_separate_valid_heredocs() {
+    let colliding = concat!(
+        "// @input: testsRs <<'EOF'\n",
+        "let script = r#\"cat <<'EOF'\n",
+        "hello\n",
+        "EOF\n",
+        "\"#;\n",
+        "EOF\n",
+        "return testsRs;\n",
+    );
+    let (_, spans) = super::expand_with_spans(colliding).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].ident, "testsRs");
+    assert_eq!(spans[0].tag, "EOF");
+    assert_eq!(spans[0].header_line, 1);
+    assert_eq!(spans[0].close_line, 4);
+    assert_eq!(spans[0].later_tag_line, Some(6));
+
+    let hint = super::delimiter_collision_hint(
+        "SyntaxError: unexpected token (line 5, col 1)",
+        &spans,
+    )
+    .expect("expected delimiter collision hint");
+    assert!(hint.contains("closed early at line 4"), "{hint}");
+    assert!(hint.contains("another `EOF` appears at line 6"), "{hint}");
+    assert!(hint.contains("<<'testsRs_EOF'"), "{hint}");
+
+    let two_valid = concat!(
+        "// @input: first <<'EOF'\n",
+        "one\n",
+        "EOF\n",
+        "// @input: second <<'EOF'\n",
+        "two\n",
+        "EOF\n",
+        "const a = 1;\n",
+        "const b = 2;\n",
+        "const c = 3;\n",
+        "const d = 4;\n",
+        "const e = `a `b` c`;\n",
+    );
+    let (_, valid_spans) = super::expand_with_spans_and_reserved(two_valid, HOST_GLOBALS).unwrap();
+    assert_eq!(valid_spans.len(), 2);
+    assert_eq!(valid_spans[0].later_tag_line, None);
+    assert_eq!(valid_spans[1].later_tag_line, None);
+    assert!(
+        super::delimiter_collision_hint(
+            "SyntaxError: unexpected token (line 11, col 15)",
+            &valid_spans,
+        )
+        .is_none()
+    );
+
+    assert!(
+        super::expand_with_spans_and_reserved(
+            "// @input: tools <<'EOF'\nhi\nEOF\n",
+            HOST_GLOBALS,
+        )
+        .is_err()
+    );
+}
