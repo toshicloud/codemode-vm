@@ -1,4 +1,12 @@
-//! Linear-time primary `RegExp` engine backed by BurntSushi `regex` (zero ReDoS by construction).
+//! Linear host regexes and budgeted VM searches with optional bounded lookaround.
+
+mod budgeted;
+#[cfg(feature = "lookaround-regex")]
+mod lookaround;
+#[cfg(test)]
+mod tests;
+
+pub use budgeted::{BudgetedRegex, RegexMatch};
 
 use regex::{Regex, RegexBuilder};
 
@@ -31,7 +39,11 @@ impl RegexFlags {
                 'm' if !flags.multiline => flags.multiline = true,
                 's' if !flags.dot_all => flags.dot_all = true,
                 'u' if !flags.unicode => flags.unicode = true,
-                other => return Err(VmError::Regex(format!("invalid or duplicate regex flag `{other}`"))),
+                other => {
+                    return Err(VmError::Regex(format!(
+                        "invalid or duplicate regex flag `{other}`"
+                    )));
+                }
             }
         }
         Ok(flags)
@@ -110,6 +122,17 @@ impl RegexEngine {
             )));
         }
         let flags = RegexFlags::parse(flags_raw)?;
+        let inner = self
+            .linear(pattern, flags)
+            .map_err(|err| VmError::Regex(err.to_string()))?;
+        Ok(CompiledRegex {
+            source: pattern.to_owned(),
+            flags,
+            inner,
+        })
+    }
+
+    fn linear(&self, pattern: &str, flags: RegexFlags) -> Result<Regex, regex::Error> {
         let mut builder = RegexBuilder::new(pattern);
         builder
             .case_insensitive(flags.ignore_case)
@@ -118,14 +141,7 @@ impl RegexEngine {
             .unicode(true)
             .size_limit(self.size_limit)
             .dfa_size_limit(self.size_limit);
-        let inner = builder
-            .build()
-            .map_err(|err| VmError::Regex(err.to_string()))?;
-        Ok(CompiledRegex {
-            source: pattern.to_owned(),
-            flags,
-            inner,
-        })
+        builder.build()
     }
 }
 

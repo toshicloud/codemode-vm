@@ -19,7 +19,12 @@ pub struct CompileError {
 impl CompileError {
     /// Constructs a compile error with optional recovery hint.
     #[must_use]
-    pub fn new(message: impl Into<String>, line: usize, column: usize, hint: Option<String>) -> Self {
+    pub fn new(
+        message: impl Into<String>,
+        line: usize,
+        column: usize,
+        hint: Option<String>,
+    ) -> Self {
         Self {
             message: message.into(),
             line,
@@ -80,6 +85,18 @@ pub enum VmError {
     #[error("fuel budget exhausted ({consumed} / {limit})")]
     FuelExhausted { consumed: u64, limit: u64 },
 
+    /// A host-supplied execution deadline was reached.
+    #[error("execution deadline exceeded")]
+    DeadlineExceeded,
+
+    /// Static exception before materializing a catchable JS error in the heap.
+    #[doc(hidden)]
+    #[error("{kind}: {message}")]
+    Exception {
+        kind: &'static str,
+        message: &'static str,
+    },
+
     /// Explicit call-frame depth ceiling reached.
     #[error("maximum call depth {limit} exceeded")]
     CallDepthExceeded { limit: usize },
@@ -91,6 +108,10 @@ pub enum VmError {
     /// Host returned a response for an unknown or already-settled call ID.
     #[error("unknown or already-settled host call id {0}")]
     UnknownCall(u64),
+
+    /// Snapshot is malformed, unsupported or not at a safe checkpoint.
+    #[error("invalid or unsupported VM snapshot")]
+    Snapshot,
 
     /// Feature not yet implemented in the current development milestone.
     #[error("unimplemented VM execution step: {0}")]

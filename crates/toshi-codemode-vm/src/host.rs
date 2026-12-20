@@ -1,5 +1,12 @@
 //! Zero-copy host object handles, VM values, and 2-bit provenance labels.
 
+mod file;
+mod results;
+#[cfg(test)]
+mod tests;
+
+pub use results::{DiffResult, SearchHit, SearchHits};
+
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
@@ -109,9 +116,12 @@ impl Value {
             JsonValue::Bool(b) => Self::Bool(b),
             JsonValue::Number(n) => Self::Number(n.as_f64().unwrap_or(f64::NAN)),
             JsonValue::String(s) => Self::String(Arc::from(s)),
-            JsonValue::Array(items) => {
-                Self::Array(items.into_iter().map(|item| Self::from_json(item, label)).collect())
-            }
+            JsonValue::Array(items) => Self::Array(
+                items
+                    .into_iter()
+                    .map(|item| Self::from_json(item, label))
+                    .collect(),
+            ),
             JsonValue::Object(map) => Self::Object(
                 map.into_iter()
                     .map(|(k, v)| (k, Self::from_json(v, label)))
@@ -175,6 +185,20 @@ pub trait HostObject: Send + Sync + Any {
     fn to_json(&self) -> JsonValue;
 }
 
+impl fmt::Debug for dyn HostObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.type_name())
+    }
+}
+
+impl dyn HostObject {
+    /// Inspect a concrete handle without trusting its diagnostic type name.
+    #[must_use]
+    pub fn downcast_ref<T: HostObject>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
+}
+
 /// Zero-copy read-only view over a file's UTF-8 contents.
 #[derive(Debug, Clone)]
 pub struct FileView {
@@ -187,7 +211,12 @@ pub struct FileView {
 impl FileView {
     /// Wraps already-loaded UTF-8 text without copying into the VM heap.
     #[must_use]
-    pub fn new(path: impl Into<Arc<str>>, text: impl Into<Arc<str>>, digest: Option<Arc<str>>, label: Label) -> Self {
+    pub fn new(
+        path: impl Into<Arc<str>>,
+        text: impl Into<Arc<str>>,
+        digest: Option<Arc<str>>,
+        label: Label,
+    ) -> Self {
         Self {
             path: path.into(),
             text: text.into(),
@@ -256,6 +285,9 @@ impl FileView {
     #[must_use]
     pub fn grep<'a>(&'a self, regex: &CompiledRegex, max_matches: usize) -> Vec<(usize, &'a str)> {
         let mut hits = Vec::new();
+        if max_matches == 0 {
+            return hits;
+        }
         for (idx, line) in self.text.lines().enumerate() {
             if regex.is_match(line) {
                 hits.push((idx + 1, line));
@@ -322,6 +354,12 @@ impl BlobHandle {
     #[must_use]
     pub fn media_type(&self) -> &str {
         &self.media_type
+    }
+
+    /// Size of the opaque payload without exposing its contents.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
     }
 
     /// Underlying zero-copy bytes.

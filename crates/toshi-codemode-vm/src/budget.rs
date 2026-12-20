@@ -64,14 +64,21 @@ impl ByteBudget {
     }
 
     /// Fallibly reserves `additional` elements in `vec`, enforcing both [`ByteBudget`] and allocator limits.
-    pub fn try_reserve_vec<T>(&mut self, vec: &mut Vec<T>, additional: usize) -> Result<(), VmError> {
-        let bytes = additional.checked_mul(std::mem::size_of::<T>()).ok_or(VmError::OutOfMemory {
-            requested: usize::MAX,
-            used: self.used,
-            limit: self.limit,
-        })?;
+    pub fn try_reserve_vec<T>(
+        &mut self,
+        vec: &mut Vec<T>,
+        additional: usize,
+    ) -> Result<(), VmError> {
+        let bytes =
+            additional
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or(VmError::OutOfMemory {
+                    requested: usize::MAX,
+                    used: self.used,
+                    limit: self.limit,
+                })?;
         self.try_alloc(bytes)?;
-        if vec.try_reserve(additional).is_err() {
+        if vec.try_reserve_exact(additional).is_err() {
             self.release(bytes);
             return Err(VmError::OutOfMemory {
                 requested: bytes,
@@ -83,9 +90,13 @@ impl ByteBudget {
     }
 
     /// Fallibly reserves `additional` bytes in `string`, enforcing both [`ByteBudget`] and allocator limits.
-    pub fn try_reserve_string(&mut self, string: &mut String, additional: usize) -> Result<(), VmError> {
+    pub fn try_reserve_string(
+        &mut self,
+        string: &mut String,
+        additional: usize,
+    ) -> Result<(), VmError> {
         self.try_alloc(additional)?;
-        if string.try_reserve(additional).is_err() {
+        if string.try_reserve_exact(additional).is_err() {
             self.release(additional);
             return Err(VmError::OutOfMemory {
                 requested: additional,
@@ -94,6 +105,75 @@ impl ByteBudget {
             });
         }
         Ok(())
+    }
+
+    // Host reservations charge each request. Internal buffers instead own
+    // their capacity until GC or drop, and only pay for capacity increases.
+    fn growth(
+        &mut self,
+        len: usize,
+        cap: usize,
+        additional: usize,
+        width: usize,
+    ) -> Result<(usize, usize), VmError> {
+        let overflow = VmError::OutOfMemory {
+            requested: usize::MAX,
+            used: self.used,
+            limit: self.limit,
+        };
+        let needed = len
+            .checked_add(additional)
+            .ok_or_else(|| overflow.clone())?;
+        if needed <= cap {
+            return Ok((0, 0));
+        }
+        let doubled = cap.saturating_mul(2);
+        let target = if (doubled - cap).saturating_mul(width) <= self.remaining() {
+            needed.max(doubled)
+        } else {
+            needed
+        };
+        let bytes = (target - cap).checked_mul(width).ok_or(overflow)?;
+        self.try_alloc(bytes)?;
+        Ok((target - len, bytes))
+    }
+    fn allocation_failed(&mut self, bytes: usize) -> VmError {
+        self.release(bytes);
+        VmError::OutOfMemory {
+            requested: bytes,
+            used: self.used,
+            limit: self.limit,
+        }
+    }
+    pub(crate) fn grow_vec<T>(
+        &mut self,
+        vec: &mut Vec<T>,
+        additional: usize,
+    ) -> Result<(), VmError> {
+        let (extra, bytes) = self.growth(vec.len(), vec.capacity(), additional, size_of::<T>())?;
+        vec.try_reserve_exact(extra)
+            .map_err(|_| self.allocation_failed(bytes))
+    }
+    pub(crate) fn grow_string(
+        &mut self,
+        string: &mut String,
+        additional: usize,
+    ) -> Result<(), VmError> {
+        let (extra, bytes) = self.growth(string.len(), string.capacity(), additional, 1)?;
+        string
+            .try_reserve_exact(extra)
+            .map_err(|_| self.allocation_failed(bytes))
+    }
+    pub(crate) fn push<T>(&mut self, values: &mut Vec<T>, value: T) -> Result<(), VmError> {
+        self.grow_vec(values, 1)?;
+        values.push(value);
+        Ok(())
+    }
+    pub(crate) fn copy(&mut self, text: &str) -> Result<String, VmError> {
+        let mut result = String::new();
+        self.try_reserve_string(&mut result, text.len())?;
+        result.push_str(text);
+        Ok(result)
     }
 }
 
@@ -108,13 +188,22 @@ impl Default for ByteBudget {
 pub struct FuelBudget {
     limit: u64,
     consumed: u64,
+    deadline: Option<std::time::Instant>,
 }
 
 impl FuelBudget {
     /// Creates a new fuel budget with the given ceiling.
     #[must_use]
     pub const fn new(limit: u64) -> Self {
-        Self { limit, consumed: 0 }
+        Self {
+            limit,
+            consumed: 0,
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
     }
 
     /// Total fuel ceiling.
@@ -137,10 +226,19 @@ impl FuelBudget {
 
     /// Consumes `cost` fuel units, returning [`VmError::FuelExhausted`] when depleted.
     pub fn consume(&mut self, cost: u64) -> Result<(), VmError> {
-        let next = self.consumed.checked_add(cost).ok_or(VmError::FuelExhausted {
-            consumed: self.consumed,
-            limit: self.limit,
-        })?;
+        if self
+            .deadline
+            .is_some_and(|t| std::time::Instant::now() >= t)
+        {
+            return Err(VmError::DeadlineExceeded);
+        }
+        let next = self
+            .consumed
+            .checked_add(cost)
+            .ok_or(VmError::FuelExhausted {
+                consumed: self.consumed,
+                limit: self.limit,
+            })?;
         if next > self.limit {
             self.consumed = self.limit;
             return Err(VmError::FuelExhausted {

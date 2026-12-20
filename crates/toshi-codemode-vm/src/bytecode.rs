@@ -1,0 +1,113 @@
+//! Stack bytecode. Branches and function entries use absolute instruction offsets.
+use oxc_ast::ast::{BinaryOperator, UnaryOperator};
+use oxc_semantic::SymbolId;
+mod link;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Location {
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Constant {
+    Text(String),
+    Number(f64),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Function {
+    pub entry: u32,
+    pub source: u32,
+    pub arrow: bool,
+    pub asynchronous: bool,
+    pub name: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Test {
+    Truthy,
+    Falsy,
+    Present,
+    Defined,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Op {
+    Constant(u32),
+    Undefined,
+    Null,
+    Boolean(bool),
+    Hole,
+    Global(u32, bool),
+    Unbound,
+    This,
+    Callee,
+    Closure(u32),
+    Argument(u32),
+    Rest(u32),
+    Enter,
+    Exit,
+    /// Copy the current lexical environment; update the loop's continue root when active.
+    Fork(bool),
+    Declare(SymbolId, bool, bool),
+    Read(SymbolId),
+    Write(SymbolId, bool),
+    Pop,
+    Dup,
+    Swap,
+    DropPair,
+    Unary(UnaryOperator),
+    Binary(BinaryOperator),
+    Stringify,
+    Array,
+    Append,
+    Spread,
+    Object,
+    Merge,
+    Define,
+    Get,
+    /// Retain base and key below the value for a compound assignment.
+    GetKeep,
+    GetMethod,
+    Set,
+    Delete,
+    TemplateRaw,
+    /// Move the third operand to the top for a destructuring store.
+    Rotate,
+    /// Preserve the original value below the reference for a postfix update.
+    SaveOld,
+    /// Read a destructured field and exclude the key from the rest copy.
+    Take,
+    Slice(u32),
+    Iterable,
+    RequireObject,
+    Call,
+    Return,
+    Throw,
+    Jump(u32),
+    Branch(Test, u32),
+    Guard(bool, u32),
+    Loop(u32, u32),
+    EndLoop,
+    Next(u32),
+    Break(u32),
+    Continue(u32),
+    Catch(u32),
+    Finally(u32),
+    Leave,
+    RunFinally(u32),
+    Resume,
+    Await,
+    Construct,
+    Tick,
+    Constructor,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Chunk {
+    pub code: Vec<Op>,
+    pub locations: Vec<Location>,
+    pub pool: Vec<Constant>,
+    pub functions: Vec<Function>,
+}

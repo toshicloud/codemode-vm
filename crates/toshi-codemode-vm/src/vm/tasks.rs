@@ -1,0 +1,307 @@
+//! Detached activations and FIFO microtasks live in the arena. Only the
+//! currently running activation uses the interpreter's operand stack.
+use super::*;
+use crate::CallId;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reply {
+    pub value: Value,
+    pub rejected: bool,
+}
+impl Reply {
+    pub fn ok(value: Value) -> Self {
+        Self {
+            value,
+            rejected: false,
+        }
+    }
+    pub fn err(value: Value) -> Self {
+        Self {
+            value,
+            rejected: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Action {
+    Resume(usize),
+    Forward(Id, Option<Reply>),
+    Then {
+        out: Id,
+        ok: Value,
+        err: Value,
+        finally: bool,
+    },
+    Member {
+        out: Id,
+        index: usize,
+    },
+    Root,
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reaction {
+    pub source: Id,
+    pub action: Action,
+}
+
+#[derive(Debug)]
+struct Suspended {
+    frame: Frame,
+    operands: Vec<Value>,
+    handlers: Vec<Handler>,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Tasks {
+    pub(super) idle: bool,
+    pub(super) waiting: Vec<Reaction>,
+    ready: Vec<(Reaction, Reply)>,
+    head: usize,
+    suspended: Vec<Option<Suspended>>,
+    pub(super) rejections: Vec<Id>,
+    pub(super) calls: Vec<(CallId, Id)>,
+    pub(super) completed: Option<Reply>,
+}
+
+impl Tasks {
+    pub(super) fn trace(&self, heap: &mut Arena, fuel: &mut FuelBudget) -> Exec {
+        for &(_, id) in &self.calls {
+            fuel.consume(1)?;
+            heap.mark(Some(id))?;
+        }
+        for &id in &self.rejections {
+            fuel.consume(1)?;
+            heap.mark(Some(id))?;
+        }
+        for r in self
+            .waiting
+            .iter()
+            .chain(self.ready.iter().skip(self.head).map(|x| &x.0))
+        {
+            fuel.consume(1)?;
+            heap.mark(Some(r.source))?;
+            match r.action {
+                Action::Member { out, .. } => heap.mark(Some(out))?,
+                Action::Forward(id, prior) => {
+                    heap.mark(Some(id))?;
+                    heap.mark(prior.and_then(|p| p.value.id()))?;
+                }
+                Action::Then { out, ok, err, .. } => {
+                    heap.mark(Some(out))?;
+                    heap.mark(ok.id())?;
+                    heap.mark(err.id())?;
+                }
+                _ => {}
+            }
+        }
+        if let Some(reply) = self.completed {
+            heap.mark(reply.value.id())?;
+        }
+        for slot in &self.suspended {
+            fuel.consume(1)?;
+            if let Some(s) = slot {
+                s.frame.trace(heap)?;
+                fuel.consume((s.operands.len() + s.handlers.len()) as u64)?;
+                for &v in &s.operands {
+                    heap.mark(v.id())?;
+                }
+                for h in &s.handlers {
+                    h.trace(heap)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Vm {
+    pub(super) fn enqueue(&mut self, r: Reaction, reply: Reply) -> Exec {
+        self.bytes.push(&mut self.heap.tasks.ready, (r, reply))
+    }
+    fn restore_caller(&mut self, v: Value) -> Exec {
+        if let Some(caller) = self.frames.pop() {
+            self.stack.truncate(self.frame.base);
+            self.frame = caller;
+            self.push(v)?;
+        } else {
+            self.frame = Frame::default();
+            self.heap.tasks.idle = true;
+        }
+        Ok(())
+    }
+    pub(super) fn pause(&mut self) -> Exec {
+        let v = self.pop()?;
+        let source = self.as_promise(v)?;
+        let mut frame = self.frame;
+        let mut operands = Vec::new();
+        let mut handlers = Vec::new();
+        let base = frame.base;
+        frame.base = 0;
+        let segment = self.stack.get(base..).ok_or_else(invalid)?;
+        self.fuel.consume(segment.len() as u64)?;
+        self.bytes.grow_vec(&mut operands, segment.len())?;
+        operands.extend_from_slice(segment);
+        self.stack.truncate(base);
+        while self
+            .handlers
+            .last()
+            .is_some_and(|h| h.depth == self.frames.len())
+        {
+            self.fuel.consume(1)?;
+            let mut h = self.handlers.pop().ok_or_else(invalid)?;
+            h.depth = 0;
+            h.base = h.base.checked_sub(base).ok_or_else(invalid)?;
+            self.bytes.push(&mut handlers, h)?;
+        }
+        let suspended = Suspended {
+            frame,
+            operands,
+            handlers,
+        };
+        let slots = &mut self.heap.tasks.suspended;
+        self.fuel.consume(slots.len() as u64)?;
+        let index = if let Some(i) = slots.iter().position(Option::is_none) {
+            *slots.get_mut(i).ok_or_else(invalid)? = Some(suspended);
+            i
+        } else {
+            self.bytes.push(slots, Some(suspended))?;
+            slots.len() - 1
+        };
+        self.subscribe(source, Action::Resume(index))?;
+        if let Some(out) = frame.output {
+            self.link(out, source)?;
+        }
+        self.restore_caller(
+            frame
+                .output
+                .map_or(Value::UNDEFINED, |id| Value::new(Kind::Promise(id))),
+        )
+    }
+    pub(super) fn finish_async(&mut self, out: Id, reply: Reply) -> Exec {
+        self.resolve(out, reply)?;
+        self.restore_caller(Value::new(Kind::Promise(out)))
+    }
+    pub(super) fn finish_callback(&mut self, out: Id, prior: Option<Reply>, reply: Reply) -> Exec {
+        self.frame = Frame::default();
+        self.heap.tasks.idle = true;
+        if !reply.rejected
+            && let Some(original) = prior
+        {
+            let id = self.as_promise(reply.value)?;
+            self.link(out, id)?;
+            self.subscribe(id, Action::Forward(out, Some(original)))
+        } else {
+            self.resolve(out, reply)
+        }
+    }
+    pub(super) fn finish_root(&mut self, reply: Reply) -> Exec {
+        self.heap.tasks.idle = true;
+        if !reply.rejected
+            && let Kind::Promise(source) = reply.value.kind
+        {
+            self.subscribe(source, Action::Root)
+        } else {
+            self.heap.tasks.completed = Some(reply);
+            Ok(())
+        }
+    }
+    pub(super) fn schedule(&mut self, chunk: &Chunk) -> Exec<Option<StepResult>> {
+        let tasks = &mut self.heap.tasks;
+        let Some(&(reaction, reply)) = tasks.ready.get(tasks.head) else {
+            if let Some(result) = tasks.completed {
+                if !result.rejected {
+                    for i in 0..self.heap.tasks.rejections.len() {
+                        self.fuel.consume(1)?;
+                        let id = *self.heap.tasks.rejections.get(i).ok_or_else(invalid)?;
+                        let state = self.state_of(id)?;
+                        if !state.observed
+                            && let Some(reason) = state.result
+                        {
+                            return self.failure(chunk, reason.value).map(Some);
+                        }
+                    }
+                    return self.complete(chunk, result.value).map(Some);
+                }
+                return self.failure(chunk, result.value).map(Some);
+            }
+            return self.suspend_host().map(Some);
+        };
+        tasks.head += 1;
+        if tasks.head == tasks.ready.len() {
+            tasks.ready.clear();
+            tasks.head = 0;
+        }
+        match reaction.action {
+            Action::Resume(i) => {
+                let suspended = tasks
+                    .suspended
+                    .get_mut(i)
+                    .and_then(Option::take)
+                    .ok_or_else(invalid)?;
+                self.frame = suspended.frame;
+                tasks.idle = false;
+                self.fuel
+                    .consume((suspended.operands.len() + suspended.handlers.len()) as u64)?;
+                self.bytes
+                    .grow_vec(&mut self.stack, suspended.operands.len())?;
+                self.stack.extend_from_slice(&suspended.operands);
+                self.bytes
+                    .release(suspended.operands.capacity() * size_of::<Value>());
+                self.bytes
+                    .grow_vec(&mut self.handlers, suspended.handlers.len())?;
+                self.bytes
+                    .release(suspended.handlers.capacity() * size_of::<Handler>());
+                self.handlers.extend(suspended.handlers.into_iter().rev());
+                if reply.rejected {
+                    return self.unwind(chunk, Flow::Throw(reply.value));
+                }
+                self.push(reply.value)?;
+            }
+            Action::Then {
+                out,
+                ok,
+                err,
+                finally,
+            } => {
+                let f = if reply.rejected { err } else { ok };
+                if matches!(f.kind, Kind::Function(_) | Kind::Native(_)) {
+                    self.frame = Frame {
+                        callback: Some((out, finally.then_some(reply))),
+                        ..Default::default()
+                    };
+                    self.heap.tasks.idle = false;
+                    let args = self.array()?;
+                    if !finally {
+                        self.append(args, reply.value)?;
+                    }
+                    self.push(Value::UNDEFINED)?;
+                    self.push(f)?;
+                    self.push(args)?;
+                    if let Err(e) = self.call(chunk) {
+                        if let VmError::Exception { kind, message } = e {
+                            let reason =
+                                self.make_error(kind, Value::new(Kind::Static(message)))?;
+                            self.finish_callback(out, None, Reply::err(reason))?;
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    self.resolve(out, reply)?;
+                }
+            }
+            Action::Forward(out, prior) => self.resolve(
+                out,
+                if reply.rejected {
+                    reply
+                } else {
+                    prior.unwrap_or(reply)
+                },
+            )?,
+            Action::Member { out, index } => self.member(out, index, reply)?,
+            Action::Root => self.heap.tasks.completed = Some(reply),
+        }
+        Ok(None)
+    }
+}

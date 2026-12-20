@@ -1,0 +1,446 @@
+//! Own properties, array iteration and synchronous native calls.
+use super::*;
+
+pub(super) fn index(key: &str) -> Option<usize> {
+    if key.is_empty() || key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    key.parse::<u32>()
+        .ok()
+        .filter(|n| *n != u32::MAX)
+        .map(|n| n as usize)
+}
+
+impl Vm {
+    pub(super) fn global(name: &str, optional: bool) -> Exec<Value> {
+        use Native::*;
+        let native = match name {
+            "undefined" => return Ok(Value::UNDEFINED),
+            "NaN" => return Ok(Value::number(f64::NAN)),
+            "Infinity" => return Ok(Value::number(f64::INFINITY)),
+            "console" => Console,
+            "codemode" => CodeMode,
+            #[cfg(feature = "indirect-eval")]
+            "eval" => Eval,
+            "JSON" => Builtin("JSON"),
+            "Object" => Builtin("Object"),
+            "Math" => Builtin("Math"),
+            "RegExp" => Builtin("RegExp"),
+            "Map" => Builtin("Map"),
+            "Set" => Builtin("Set"),
+            "Date" => Builtin("Date"),
+            "URL" => Builtin("URL"),
+            "URLSearchParams" => Builtin("URLSearchParams"),
+            "structuredClone" => Builtin("structuredClone"),
+            "parseInt" => Builtin("Number.parseInt"),
+            "parseFloat" => Builtin("Number.parseFloat"),
+            "Promise" => Promise,
+            "tools" => Tools,
+            "ToolError" => Error("ToolError"),
+            "Number" => Number,
+            "String" => String,
+            "Boolean" => Boolean,
+            "Array" => Array,
+            "Error" => Error("Error"),
+            "TypeError" => Error("TypeError"),
+            "RangeError" => Error("RangeError"),
+            "ReferenceError" => Error("ReferenceError"),
+            "SyntaxError" => Error("SyntaxError"),
+            _ if optional => return Ok(Value::UNDEFINED),
+            _ => return Err(exception("ReferenceError", "identifier is not defined")),
+        };
+        Ok(Value::new(Kind::Native(native)))
+    }
+    pub(super) fn append(&mut self, arr: Value, v: Value) -> Exec {
+        let Kind::Array(id) = arr.kind else {
+            return Err(exception("TypeError", "expected array"));
+        };
+        let (Cell::Match(items, ..) | Cell::Array(items)) = self.heap.get_mut(id)? else {
+            return Err(invalid());
+        };
+        self.bytes.push(items, v)
+    }
+    pub(super) fn extend(&mut self, arr: Value, src: Id, start: usize) -> Exec {
+        let end = self.heap.array(src)?.len();
+        self.fuel.consume(end.saturating_sub(start) as u64)?;
+        for i in start..end {
+            let v = *self.heap.array(src)?.get(i).ok_or_else(invalid)?;
+            self.append(
+                arr,
+                if v.kind == Kind::Hole {
+                    Value::UNDEFINED
+                } else {
+                    v
+                },
+            )?;
+        }
+        Ok(())
+    }
+    pub(super) fn iterable(&mut self, v: Value) -> Exec<Id> {
+        if matches!(v.kind, Kind::Host(_)) {
+            return self.host_iterable(v);
+        }
+        if matches!(v.kind, Kind::Map(_) | Kind::Set(_)) {
+            return self.collection_items(v);
+        }
+        if matches!(v.kind, Kind::UrlSearchParams(_)) {
+            return self.url_search_params_entries(v);
+        }
+        if let Kind::Array(id) = v.kind {
+            return Ok(id);
+        }
+        if !v.string() {
+            return Err(exception("TypeError", "value is not iterable"));
+        }
+        let out = self.array()?;
+        let mut offset = 0;
+        while let Some(c) = self
+            .heap
+            .text(v)?
+            .get(offset..)
+            .and_then(|s| s.chars().next())
+        {
+            let item = self.text(c.encode_utf8(&mut [0; 4]))?.tagged(v.label);
+            self.append(out, item)?;
+            offset += c.len_utf8();
+        }
+        out.id().ok_or_else(invalid)
+    }
+    fn property(&mut self, id: Id, key: Value) -> Exec<Option<(usize, Value)>> {
+        let Cell::Object(fields, _) = self.heap.get(id)? else {
+            return Err(invalid());
+        };
+        let name = self.heap.text(key)?;
+        for (i, (k, v)) in fields.iter().enumerate() {
+            let s = self.heap.text(*k)?;
+            self.fuel.consume(1 + name.len().min(s.len()) as u64)?;
+            if name == s {
+                return Ok(Some((i, *v)));
+            }
+        }
+        Ok(None)
+    }
+    pub(super) fn has(&mut self, obj: Value, key: Value) -> Exec<bool> {
+        let key = self.stringify(key)?;
+        match obj.kind {
+            Kind::Object(id) => Ok(self.property(id, key)?.is_some()),
+            Kind::Array(id) => {
+                let name = self.heap.text(key)?;
+                self.fuel.consume(name.len() as u64)?;
+                let exists = matches!(name, "push" | "length")
+                    || index(name)
+                        .and_then(|i| self.heap.array(id).ok()?.get(i))
+                        .is_some_and(|v| v.kind != Kind::Hole);
+                Ok(exists || self.get(obj, key)?.kind != Kind::Undefined)
+            }
+            Kind::Host(_)
+            | Kind::RegExp(_)
+            | Kind::Promise(_)
+            | Kind::Set(_)
+            | Kind::Map(_)
+            | Kind::Date(_)
+            | Kind::Url(_)
+            | Kind::UrlSearchParams(_)
+            | Kind::Function(_)
+            | Kind::Native(_) => Ok(self.get(obj, key)?.kind != Kind::Undefined),
+            _ => Err(exception(
+                "TypeError",
+                "right operand of in must be an object",
+            )),
+        }
+    }
+    pub(super) fn exclude(&mut self, rest: Value, key: Value) -> Exec {
+        let id = rest.id().ok_or_else(invalid)?;
+        let key = self.stringify(key)?;
+        if let Some((i, _)) = self.property(id, key)? {
+            let Cell::Object(fields, _) = self.heap.get_mut(id)? else {
+                return Err(invalid());
+            };
+            self.fuel.consume(fields.len() as u64)?;
+            if i >= fields.len() {
+                return Err(invalid());
+            }
+            fields.remove(i);
+        }
+        Ok(())
+    }
+    pub(super) fn get(&mut self, obj: Value, key: Value) -> Exec<Value> {
+        if obj.nullish() {
+            return Err(exception(
+                "TypeError",
+                "cannot read property of null or undefined",
+            ));
+        }
+        let key = self.stringify(key)?;
+        let name = self.heap.text(key)?;
+        self.fuel.consume(name.len() as u64)?;
+        if obj.kind == Kind::Native(Native::CodeMode) {
+            if name == "define" {
+                return Ok(Value::new(Kind::Native(Native::Define)));
+            }
+            if let Some(obj) = self.session.registry
+                && let Some(id) = obj.id()
+            {
+                return Ok(self.property(id, key)?.map_or(Value::UNDEFINED, |(_, v)| v));
+            }
+            return Ok(Value::UNDEFINED);
+        }
+        if matches!(obj.kind, Kind::Host(_)) {
+            return self.host_get(obj, key);
+        }
+        if let Some(method) = self.builtin_get(obj, key)? {
+            return Ok(method.tagged(key.label));
+        }
+        let name = self.heap.text(key)?;
+        let result = match obj.kind {
+            Kind::Native(Native::Tools | Native::Mcp | Native::Server(_)) => {
+                self.tool_path(obj, key)?
+            }
+            Kind::Native(Native::Promise) | Kind::Promise(_) => Self::promise_method(obj, name),
+            Kind::Object(id) => self.property(id, key)?.map_or(Value::UNDEFINED, |(_, v)| v),
+            Kind::Array(id) => {
+                let items = self.heap.array(id)?;
+                match name {
+                    "length" => Value::number(items.len() as f64),
+                    "push" => Value::new(Kind::Native(Native::Push)),
+                    _ => index(name)
+                        .and_then(|i| items.get(i))
+                        .copied()
+                        .filter(|v| v.kind != Kind::Hole)
+                        .unwrap_or(Value::UNDEFINED),
+                }
+            }
+            Kind::Static(_) | Kind::Text(_) => {
+                let s = self.heap.text(obj)?;
+                self.fuel.consume(s.len() as u64)?;
+                if name == "length" {
+                    Value::number(s.encode_utf16().count() as f64)
+                } else if let Some(i) = index(name)
+                    && let Some(unit) = s.encode_utf16().nth(i)
+                {
+                    let ch = char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER);
+                    self.text(ch.encode_utf8(&mut [0; 4]))?.tagged(obj.label)
+                } else {
+                    Value::UNDEFINED
+                }
+            }
+            Kind::Native(Native::Console) => {
+                let level = match name {
+                    "log" => ConsoleLevel::Log,
+                    "error" => ConsoleLevel::Error,
+                    "warn" => ConsoleLevel::Warn,
+                    "info" => ConsoleLevel::Info,
+                    _ => return Ok(Value::UNDEFINED),
+                };
+                Value::new(Kind::Native(Native::Log(level)))
+            }
+            _ => Value::UNDEFINED,
+        };
+        Ok(result.tagged(key.label))
+    }
+    pub(super) fn set(&mut self, obj: Value, key: Value, value: Value) -> Exec {
+        let key = self.stringify(key)?;
+        let name = self.heap.text(key)?;
+        self.fuel.consume(name.len() as u64)?;
+        if matches!(obj.kind, Kind::RegExp(_))
+            && name == "lastIndex"
+            && self.matching_set(obj, "lastIndex", value)?
+        {
+            return Ok(());
+        }
+        let name = self.heap.text(key)?;
+        match obj.kind {
+            Kind::Object(id) => {
+                let entry = self.property(id, key)?;
+                let Cell::Object(fields, _) = self.heap.get_mut(id)? else {
+                    return Err(invalid());
+                };
+                if let Some((i, _)) = entry {
+                    fields.get_mut(i).ok_or_else(invalid)?.1 = value;
+                    Ok(())
+                } else {
+                    self.bytes.push(fields, (key, value))
+                }
+            }
+            Kind::Array(id) => {
+                let pos = index(name);
+                let length = if name == "length" {
+                    let n = self.number(value)?;
+                    if n != n as u32 as f64 {
+                        return Err(exception("RangeError", "invalid array length"));
+                    }
+                    n as usize
+                } else if let Some(i) = pos {
+                    i + 1
+                } else {
+                    return Err(exception("TypeError", "invalid array property"));
+                };
+                let (Cell::Match(items, ..) | Cell::Array(items)) = self.heap.get_mut(id)? else {
+                    return Err(invalid());
+                };
+                if length > items.len() {
+                    let count = length - items.len();
+                    self.bytes.grow_vec(items, count)?;
+                    self.fuel.consume(count as u64)?;
+                    items.resize(length, Value::new(Kind::Hole));
+                }
+                if let Some(i) = pos {
+                    *items.get_mut(i).ok_or_else(invalid)? = value;
+                } else {
+                    items.truncate(length);
+                }
+                Ok(())
+            }
+            _ => Err(exception(
+                "TypeError",
+                "cannot assign property on this value",
+            )),
+        }
+    }
+    pub(super) fn delete_prop(&mut self, obj: Value, key: Value) -> Exec<bool> {
+        if obj.nullish() {
+            return Err(exception(
+                "TypeError",
+                "cannot delete property of null or undefined",
+            ));
+        }
+        let key = self.stringify(key)?;
+        match obj.kind {
+            Kind::Object(_) => {
+                self.exclude(obj, key)?;
+                Ok(true)
+            }
+            Kind::Array(id) => {
+                let name = self.heap.text(key)?;
+                self.fuel.consume(name.len() as u64)?;
+                let is_template = matches!(
+                    self.heap.get(id)?,
+                    Cell::Match(_, _, meta2) if meta2.kind == Kind::Hole
+                );
+                if matches!(name, "length" | "push") || (is_template && name == "raw") {
+                    return Err(exception("TypeError", "cannot delete property"));
+                }
+                if let Some(i) = index(name) {
+                    if is_template {
+                        return Err(exception("TypeError", "cannot delete property"));
+                    }
+                    let (Cell::Match(items, ..) | Cell::Array(items)) = self.heap.get_mut(id)?
+                    else {
+                        return Err(invalid());
+                    };
+                    if let Some(slot) = items.get_mut(i) {
+                        *slot = Value::new(Kind::Hole);
+                    }
+                }
+                Ok(true)
+            }
+            Kind::Static(_) | Kind::Text(_) => {
+                let name = self.heap.text(key)?;
+                let s = self.heap.text(obj)?;
+                self.fuel.consume(name.len() as u64)?;
+                if name == "length"
+                    || index(name).is_some_and(|i| i < s.encode_utf16().count())
+                {
+                    return Err(exception("TypeError", "cannot delete property"));
+                }
+                Ok(true)
+            }
+            _ => Ok(true),
+        }
+    }
+    pub(super) fn merge(&mut self, to: Value, from: Value) -> Exec {
+        if let Kind::Object(id) = from.kind {
+            let mut i = 0;
+            loop {
+                let Cell::Object(fields, _) = self.heap.get(id)? else {
+                    return Err(invalid());
+                };
+                let Some(&(k, v)) = fields.get(i) else { break };
+                self.fuel.consume(1)?;
+                self.set(to, k, v)?;
+                i += 1;
+            }
+        } else if from.string() || matches!(from.kind, Kind::Array(_)) {
+            let id = self.iterable(from)?;
+            for i in 0..self.heap.array(id)?.len() {
+                self.fuel.consume(1)?;
+                let v = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                if v.kind != Kind::Hole {
+                    self.set(to, Value::number(i as f64), v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn make_error(&mut self, kind: &'static str, message: Value) -> Exec<Value> {
+        let error = Value::new(Kind::Object(
+            self.alloc(Cell::Object(Vec::new(), Some(kind)))?,
+        ));
+        self.set(
+            error,
+            Value::new(Kind::Static("name")),
+            Value::new(Kind::Static(kind)),
+        )?;
+        self.set(error, Value::new(Kind::Static("message")), message)?;
+        Ok(error)
+    }
+    pub(super) fn native(&mut self, n: Native, receiver: Value, args: Id) -> Exec<Value> {
+        let values = self.heap.array(args)?;
+        let first = values.first().copied().unwrap_or(Value::UNDEFINED);
+        let empty = values.is_empty();
+        match n {
+            Native::Define | Native::CodeMode => Err(exception("TypeError", "not callable")),
+            #[cfg(feature = "indirect-eval")]
+            Native::Eval => Err(exception("TypeError", "invalid eval context")),
+            Native::Builtin(name) => self.builtin_call(name, receiver, args),
+            Native::PromiseMethod(method) => self.promise_call(method, receiver, args),
+            Native::PromiseResolve(id) => {
+                self.resolve(id, Reply::ok(first))?;
+                Ok(Value::UNDEFINED)
+            }
+            Native::PromiseReject(id) => {
+                self.resolve(id, Reply::err(first))?;
+                Ok(Value::UNDEFINED)
+            }
+            Native::Tool(path) => self.dispatch_tool(path, first),
+            Native::Tools | Native::Server(_) | Native::Mcp | Native::Promise => {
+                Err(exception("TypeError", "not callable"))
+            }
+            Native::Log(level) => {
+                self.log(level, args)?;
+                Ok(Value::UNDEFINED)
+            }
+            Native::String if empty => Ok(Value::new(Kind::Static(""))),
+            Native::String => self.stringify(first),
+            Native::Boolean => Ok(Value::new(Kind::Bool(self.truthy(first)?)).tagged(first.label)),
+            Native::Number => {
+                Ok(Value::number(if empty { 0. } else { self.number(first)? }).tagged(first.label))
+            }
+            Native::Array => {
+                if values.len() == 1 && matches!(first.kind, Kind::Number(_)) {
+                    let array = self.array()?;
+                    self.set(array, Value::new(Kind::Static("length")), first)?;
+                    Ok(array)
+                } else {
+                    Ok(Value::new(Kind::Array(args)))
+                }
+            }
+            Native::Push => {
+                self.extend(receiver, args, 0)?;
+                let Kind::Array(id) = receiver.kind else {
+                    return Err(exception("TypeError", "expected array"));
+                };
+                Ok(Value::number(self.heap.array(id)?.len() as f64))
+            }
+            Native::Error(kind) => {
+                let message = if first.kind == Kind::Undefined {
+                    Value::new(Kind::Static(""))
+                } else {
+                    self.stringify(first)?
+                };
+                self.make_error(kind, message)
+            }
+            Native::Console => Err(exception("TypeError", "console is not callable")),
+        }
+    }
+}
