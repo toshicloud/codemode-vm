@@ -392,6 +392,9 @@ impl Vm {
             }
             #[cfg(feature = "indirect-eval")]
             Kind::Native(Native::Eval) => {
+                if !self.config.allow_eval {
+                    return Err(exception("ReferenceError", "eval is not defined"));
+                }
                 let v = self
                     .heap
                     .array(args)?

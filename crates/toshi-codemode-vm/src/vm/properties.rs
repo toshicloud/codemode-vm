@@ -62,7 +62,7 @@ pub(super) const GLOBAL_NAMES: &[&str] = &[
 ];
 
 impl Vm {
-    pub(super) fn global(name: &str) -> Option<Value> {
+    pub(super) fn global(&self, name: &str) -> Option<Value> {
         use Native::*;
         let native = match name {
             "undefined" => return Some(Value::UNDEFINED),
@@ -71,7 +71,7 @@ impl Vm {
             "console" => Console,
             "codemode" => CodeMode,
             #[cfg(feature = "indirect-eval")]
-            "eval" => Eval,
+            "eval" if self.config.allow_eval => Eval,
             "JSON" => Builtin("JSON"),
             "Object" => Builtin("Object"),
             "Math" => Builtin("Math"),

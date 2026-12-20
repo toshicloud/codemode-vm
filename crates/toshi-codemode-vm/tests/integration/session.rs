@@ -1,7 +1,11 @@
 use serde_json::json;
 use toshi_codemode_vm::{BaseImage, EffectClass, Label, StepResult, Vm, compile_script};
+#[cfg(any(feature = "snapshots", feature = "indirect-eval"))]
+use toshi_codemode_vm::VmConfig;
+#[cfg(feature = "indirect-eval")]
+use toshi_codemode_vm::CompileOptions;
 #[cfg(feature = "snapshots")]
-use toshi_codemode_vm::{VmConfig, VmError};
+use toshi_codemode_vm::VmError;
 
 fn load(vm: &mut Vm, source: &str) {
     vm.load(compile_script(source, &Default::default()).unwrap());
@@ -182,9 +186,89 @@ fn snapshot_truncation_and_version_are_rejected() {
 #[cfg(feature = "indirect-eval")]
 #[test]
 fn indirect_eval_replays_helper_with_isolated_scope() {
-    let mut vm = BaseImage::default().spawn();
+    let mut vm = BaseImage::new(VmConfig {
+        allow_eval: true,
+        ..VmConfig::default()
+    })
+    .spawn();
     load(&mut vm, "state.sh='x=>[x+1,typeof hidden]'");
     result(&mut vm);
     load(&mut vm, "const hidden=7;return eval(state.sh)(41)");
     assert_eq!(result(&mut vm).value, json!([42, "undefined"]));
+}
+
+#[cfg(feature = "indirect-eval")]
+#[test]
+fn indirect_eval_disabled_by_default_even_with_feature() {
+    let mut vm = BaseImage::default().spawn();
+    load(
+        &mut vm,
+        "return { has: 'eval' in globalThis, kind: typeof eval, keys: Object.keys(globalThis) };",
+    );
+    let out = result(&mut vm);
+    assert_eq!(out.value["has"], json!(false), "{out:?}");
+    assert_eq!(out.value["kind"], json!("undefined"), "{out:?}");
+    assert!(
+        !out.value["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "eval"),
+        "{out:?}"
+    );
+    load(&mut vm, "return eval('1');");
+    let err = drive(&mut vm);
+    assert!(
+        format!("{err:?}").contains("ReferenceError")
+            && format!("{err:?}").contains("eval is not defined"),
+        "{err:?}"
+    );
+}
+
+#[cfg(feature = "indirect-eval")]
+#[test]
+fn indirect_eval_rejects_untrusted_and_secret_sources() {
+    let mut vm = BaseImage::new(VmConfig {
+        allow_eval: true,
+        ..VmConfig::default()
+    })
+    .spawn();
+    load(&mut vm, "return typeof Function;");
+    assert_eq!(result(&mut vm).value, json!("undefined"));
+    for (key, label) in [
+        ("ext", Label::UNTRUSTED_EXTERNAL),
+        ("sec", Label::SECRET),
+    ] {
+        load(&mut vm, &format!("return eval(state.{key});"));
+        vm.set_state_entry(key, json!("1 + 2"), label).unwrap();
+        let err = drive(&mut vm);
+        assert!(
+            format!("{err:?}").contains("eval requires trusted local source"),
+            "{key}: {err:?}"
+        );
+    }
+    load(&mut vm, "return eval(state.ok);");
+    vm.set_state_entry("ok", json!("1 + 2"), Label::TRUSTED_LOCAL)
+        .unwrap();
+    assert_eq!(result(&mut vm).value, json!(3));
+}
+
+#[cfg(feature = "indirect-eval")]
+#[test]
+fn indirect_eval_enforces_compile_options_known_tools() {
+    let mut vm = BaseImage::new(VmConfig {
+        allow_eval: true,
+        ..VmConfig::default()
+    })
+    .spawn();
+    vm.set_compile_options(CompileOptions {
+        known_tools: Some(vec!["read".to_owned()]),
+        ..Default::default()
+    });
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    load(&mut vm, "return eval('() => tools.nope()')();");
+    let err = drive(&mut vm);
+    assert!(format!("{err:?}").contains("SyntaxError"), "{err:?}");
+    load(&mut vm, "return eval('() => typeof tools.read')();");
+    assert_eq!(result(&mut vm).value, json!("function"));
 }
