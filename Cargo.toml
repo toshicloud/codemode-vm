@@ -16,6 +16,7 @@ indexmap = { version = "2", features = ["serde"] }
 oxc_allocator = "0.163.0"
 oxc_ast = "0.163.0"
 oxc_parser = "0.163.0"
+oxc_regular_expression = "0.163.0"
 oxc_semantic = "0.163.0"
 oxc_span = "0.163.0"
 regex = "1.13.2"

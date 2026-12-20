@@ -4,11 +4,11 @@ use std::borrow::Cow;
 
 use thiserror::Error;
 
+use crate::CallId;
 use crate::host::Label;
 
 /// Compile-time diagnostic produced by the `oxc_parser` / `oxc_semantic` frontend.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{message} (line {line}, col {column})")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileError {
     /// Human-readable error message.
     pub message: String,
@@ -19,6 +19,22 @@ pub struct CompileError {
     /// Optional actionable hint (for example suggesting plain objects instead of `class`).
     pub hint: Option<String>,
 }
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (line {}, col {})",
+            self.message, self.line, self.column
+        )?;
+        if let Some(hint) = &self.hint {
+            write!(f, "\nhint: {hint}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CompileError {}
 
 impl CompileError {
     /// Constructs a compile error with optional recovery hint.
@@ -46,6 +62,11 @@ pub struct RuntimeError {
     pub kind: String,
     /// Error message text.
     pub message: String,
+    /// Provenance of the thrown value, error name and message.
+    pub label: Label,
+    /// Originating host call for an uncaught tool rejection, even after rethrow.
+    /// Errors constructed by JavaScript have no call ID.
+    pub call_id: Option<CallId>,
     /// Optional stack frames (`fnName@line:col`).
     pub stack: Vec<String>,
 }
@@ -57,6 +78,8 @@ impl RuntimeError {
         Self {
             kind: kind.into(),
             message: message.into(),
+            label: Label::TRUSTED_LOCAL,
+            call_id: None,
             stack: Vec::new(),
         }
     }

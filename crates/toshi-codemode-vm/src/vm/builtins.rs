@@ -14,7 +14,8 @@ impl Vm {
         let key = std::str::from_utf8(dest).map_err(|_| invalid())?;
         match obj.kind {
             Kind::Array(id) => {
-                if let Cell::Match(_, meta1, meta2) = self.heap.get(id)? {
+                if let Cell::Match(m) = self.heap.get(id)? {
+                    let (meta1, meta2, groups) = (&m.index, &m.input, &m.groups);
                     if meta2.kind == Kind::Hole {
                         if key == "raw" {
                             return Ok(Some(*meta1));
@@ -23,6 +24,7 @@ impl Vm {
                         match key {
                             "index" => return Ok(Some(*meta1)),
                             "input" => return Ok(Some(*meta2)),
+                            "groups" => return Ok(Some(*groups)),
                             _ => {}
                         }
                     }
@@ -75,6 +77,10 @@ impl Vm {
         args: Id,
     ) -> Exec<Value> {
         match method.split('.').next() {
+            Some(
+                "TextEncoder" | "TextDecoder" | "encodeURI" | "decodeURI" | "encodeURIComponent"
+                | "decodeURIComponent" | "atob" | "btoa",
+            ) => self.encoding_call(method, receiver, args),
             Some("Host") => self.host_call(method, receiver, args),
             Some("JSON") => self.json_call(method, receiver, args),
             Some("Math" | "Number" | "Object" | "Reflect") => {
@@ -98,21 +104,29 @@ impl Vm {
             _ => Err(exception("TypeError", "not a function")),
         }
     }
-    pub(super) fn match_metadata(&mut self, array: Value, index: Value, input: Value) -> Exec {
+    pub(super) fn match_metadata(
+        &mut self,
+        array: Value,
+        index: Value,
+        input: Value,
+        groups: Value,
+    ) -> Exec {
         let cell = self.heap.get_mut(array.id().ok_or_else(invalid)?)?;
         let Cell::Array(items) = cell else {
             return Err(invalid());
         };
-        *cell = Cell::Match(std::mem::take(items), index, input);
+        use crate::arena::MatchData;
+        self.bytes.try_alloc(size_of::<MatchData>())?;
+        *cell = Cell::Match(Box::new(MatchData {
+            items: std::mem::take(items),
+            index,
+            input,
+            groups,
+        }));
         Ok(())
     }
     pub(super) fn template_raw(&mut self, array: Value, raw: Value) -> Exec {
-        let cell = self.heap.get_mut(array.id().ok_or_else(invalid)?)?;
-        let Cell::Array(items) = cell else {
-            return Err(invalid());
-        };
-        *cell = Cell::Match(std::mem::take(items), raw, Value::new(Kind::Hole));
-        Ok(())
+        self.match_metadata(array, raw, Value::new(Kind::Hole), Value::UNDEFINED)
     }
 
     fn structured_clone_call(&mut self, args: Id) -> Exec<Value> {
@@ -122,18 +136,78 @@ impl Vm {
             .first()
             .copied()
             .unwrap_or(Value::UNDEFINED);
-        let mut memo: Vec<(Kind, Value)> = Vec::new();
-        let out = self.clone_value(root, &mut memo, 0);
+        let mut memo = Vec::new();
+        let mut work = Vec::new();
+        let result = self.clone_graph(root, &mut memo, &mut work);
         self.bytes
             .release(memo.capacity() * size_of::<(Kind, Value)>());
-        out
+        self.bytes
+            .release(work.capacity() * size_of::<CloneFrame>());
+        result
+    }
+
+    fn clone_graph(
+        &mut self,
+        root: Value,
+        memo: &mut Vec<(Kind, Value)>,
+        work: &mut Vec<CloneFrame>,
+    ) -> Exec<Value> {
+        let result = self.clone_value(root, memo, work)?;
+        // Register each empty container before visiting its children so that
+        // repeated references and cycles always point to the same copy.
+        while let Some(frame) = work.last_mut() {
+            self.fuel.consume(1)?;
+            let CloneFrame {
+                source,
+                dest,
+                index,
+            } = *frame;
+            frame.index += 1;
+            match self.heap.get(source)? {
+                Cell::Array(items) => {
+                    let Some(&v) = items.get(index) else {
+                        work.pop();
+                        continue;
+                    };
+                    let value = self.clone_value(v, memo, work)?;
+                    let Cell::Array(items) = self.heap.get_mut(dest)? else {
+                        return Err(invalid());
+                    };
+                    self.bytes.push(items, value)?;
+                }
+                Cell::Object(fields, _) => {
+                    let Some(&(k, v)) = fields.get(index) else {
+                        work.pop();
+                        continue;
+                    };
+                    let key = self.clone_text(k)?;
+                    let value = self.clone_value(v, memo, work)?;
+                    let Cell::Object(fields, _) = self.heap.get_mut(dest)? else {
+                        return Err(invalid());
+                    };
+                    self.bytes.push(fields, (key, value))?;
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(result)
+    }
+
+    fn clone_text(&mut self, v: Value) -> Exec<Value> {
+        if matches!(v.kind, Kind::Static(_)) {
+            return Ok(v);
+        }
+        let s = self.heap.text(v)?;
+        self.fuel.consume(s.len() as u64)?;
+        let copy = self.bytes.copy(s)?;
+        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(copy))?)).tagged(v.label))
     }
 
     fn clone_value(
         &mut self,
         v: Value,
         memo: &mut Vec<(Kind, Value)>,
-        depth: usize,
+        work: &mut Vec<CloneFrame>,
     ) -> Exec<Value> {
         self.fuel.consume(1)?;
         match v.kind {
@@ -143,32 +217,24 @@ impl Vm {
             | Kind::Number(_)
             | Kind::Static(_)
             | Kind::Hole => return Ok(v),
-            Kind::Text(_) => {
-                let s = self.heap.text(v)?;
-                self.fuel.consume(s.len() as u64)?;
-                let copy = self.bytes.copy(s)?;
-                return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(copy))?)).tagged(v.label));
-            }
+            Kind::Text(_) => return self.clone_text(v),
             Kind::Function(_) | Kind::Native(_) | Kind::Promise(_) | Kind::Host(_) => {
                 return Err(exception("DataCloneError", "value could not be cloned"));
             }
             _ => {}
         }
-        if depth >= self.config.max_call_depth {
-            return Err(VmError::CallDepthExceeded {
-                limit: self.config.max_call_depth,
-            });
+        let limit = self.config.max_call_depth;
+        if work.len() >= limit {
+            return Err(VmError::CallDepthExceeded { limit });
         }
         self.fuel.consume(memo.len() as u64)?;
         if let Some((_, existing)) = memo.iter().find(|(k, _)| *k == v.kind) {
             return Ok(*existing);
         }
-        match v.kind {
+        let cloned = match v.kind {
             Kind::Date(_) => {
                 let tv = self.date_time(v)?;
-                let cloned = self.make_date(tv, v.label)?;
-                self.bytes.push(memo, (v.kind, cloned))?;
-                Ok(cloned)
+                self.make_date(tv, v.label)?
             }
             Kind::Uint8Array(id) => {
                 let len = self.typed_array_bytes(id)?.len();
@@ -176,86 +242,82 @@ impl Vm {
                 let mut data = Vec::new();
                 self.bytes.try_reserve_vec(&mut data, len)?;
                 data.extend_from_slice(self.typed_array_bytes(id)?);
-                let cloned = self.make_uint8_array(data, v.label)?;
-                self.bytes.push(memo, (v.kind, cloned))?;
-                Ok(cloned)
+                self.make_uint8_array(data, self.heap.label(v)?)?
             }
             Kind::RegExp(_) => {
                 let (source, flags, _) = matching::fields(&self.heap, v)?;
-                let src_s = self.heap.text(source)?.to_owned();
-                let flg_s = self.heap.text(flags)?.to_owned();
-                let ns = self.text(&src_s)?.tagged(source.label);
-                let nf = self.text(&flg_s)?.tagged(flags.label);
+                let ns = self.clone_text(source)?;
+                let nf = self.clone_text(flags)?;
                 let arr = self.array()?;
                 self.append(arr, ns)?;
                 self.append(arr, nf)?;
                 self.append(arr, Value::number(0.0))?;
-                let cloned = Value::new(Kind::RegExp(arr.id().ok_or_else(invalid)?)).tagged(v.label);
-                self.bytes.push(memo, (v.kind, cloned))?;
-                Ok(cloned)
+                Value::new(Kind::RegExp(arr.id().ok_or_else(invalid)?)).tagged(v.label)
             }
-            Kind::Array(id) => {
-                let out = self.array()?.tagged(v.label);
-                self.bytes.push(memo, (v.kind, out))?;
-                let len = self.heap.array(id)?.len();
-                for i in 0..len {
-                    self.fuel.consume(1)?;
-                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
-                    let cloned_item = self.clone_value(item, memo, depth + 1)?;
-                    self.append(out, cloned_item)?;
-                }
-                Ok(out)
-            }
-            Kind::Object(id) => {
-                let tag = match self.heap.get(id)? {
-                    Cell::Object(_, tag) => *tag,
+            Kind::Object(source) | Kind::Array(source) | Kind::Map(source) | Kind::Set(source) => {
+                let cell = match self.heap.get(source)? {
+                    Cell::Object(_, tag) => {
+                        if tag.is_some() {
+                            self.bytes.try_alloc(size_of::<crate::arena::ErrorTag>())?;
+                        }
+                        Cell::Object(Vec::new(), tag.clone())
+                    }
+                    Cell::Array(_) => Cell::Array(Vec::new()),
                     _ => return Err(invalid()),
                 };
-                let out_id = self.alloc(Cell::Object(Vec::new(), tag))?;
-                let out = Value::new(Kind::Object(out_id)).tagged(v.label);
-                self.bytes.push(memo, (v.kind, out))?;
-                let len = match self.heap.get(id)? {
-                    Cell::Object(fields, _) => fields.len(),
-                    _ => return Err(invalid()),
+                let dest = self.alloc(cell)?;
+                // Copy structural provenance without tagging unrelated entries.
+                self.heap.join_label(dest, self.heap.label(v)?)?;
+                self.bytes.push(
+                    work,
+                    CloneFrame {
+                        source,
+                        dest,
+                        index: 0,
+                    },
+                )?;
+                let kind = match v.kind {
+                    Kind::Object(_) => Kind::Object(dest),
+                    Kind::Map(_) => Kind::Map(dest),
+                    Kind::Set(_) => Kind::Set(dest),
+                    _ => Kind::Array(dest),
                 };
-                for i in 0..len {
-                    self.fuel.consume(1)?;
-                    let (k, val) = match self.heap.get(id)? {
-                        Cell::Object(fields, _) => *fields.get(i).ok_or_else(invalid)?,
-                        _ => return Err(invalid()),
-                    };
-                    let ck = self.clone_value(k, memo, depth + 1)?;
-                    let cv = self.clone_value(val, memo, depth + 1)?;
-                    let Cell::Object(dest, _) = self.heap.get_mut(out_id)? else {
-                        return Err(invalid());
-                    };
-                    self.bytes.push(dest, (ck, cv))?;
-                }
-                Ok(out)
+                Value::new(kind).tagged(v.label)
             }
-            Kind::Map(id) | Kind::Set(id) => {
-                let is_map = matches!(v.kind, Kind::Map(_));
-                let out_id = self.alloc(Cell::Array(Vec::new()))?;
-                let out = Value::new(if is_map {
-                    Kind::Map(out_id)
-                } else {
-                    Kind::Set(out_id)
-                })
-                .tagged(v.label);
-                self.bytes.push(memo, (v.kind, out))?;
-                let len = self.heap.array(id)?.len();
-                for i in 0..len {
-                    self.fuel.consume(1)?;
-                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
-                    let cloned_item = self.clone_value(item, memo, depth + 1)?;
-                    let Cell::Array(dest) = self.heap.get_mut(out_id)? else {
-                        return Err(invalid());
-                    };
-                    self.bytes.push(dest, cloned_item)?;
-                }
-                Ok(out)
-            }
-            _ => Err(exception("DataCloneError", "value could not be cloned")),
-        }
+            _ => return Err(exception("DataCloneError", "value could not be cloned")),
+        };
+        self.bytes.push(memo, (v.kind, cloned))?;
+        Ok(cloned)
     }
+}
+
+struct CloneFrame {
+    source: Id,
+    dest: Id,
+    index: usize,
+}
+
+#[cfg(test)]
+#[test]
+fn structured_clone_charges_regexp_text() -> Exec {
+    // Construct the backing fields directly to isolate cloning from the
+    // regex engine's separate compilation allowance.
+    let mut vm = Vm::new(VmConfig::default());
+    let fields = vm.array()?;
+    let pattern = vm.text(&"x".repeat(4096))?;
+    vm.append(fields, pattern)?;
+    vm.append(fields, Value::new(Kind::Static("gi")))?;
+    vm.append(fields, Value::number(0.0))?;
+    let regexp = Value::new(Kind::RegExp(fields.id().ok_or_else(invalid)?));
+    let args = vm.array()?;
+    vm.append(args, regexp)?;
+    vm.bytes.try_alloc(vm.bytes.remaining() - 2048)?;
+    assert!(matches!(
+        vm.structured_clone_call(args.id().ok_or_else(invalid)?),
+        Err(VmError::OutOfMemory {
+            requested: 4096,
+            ..
+        })
+    ));
+    Ok(())
 }

@@ -7,6 +7,7 @@ mod object;
 impl Vm {
     pub(super) fn numeric_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let method = match obj.kind {
+            Kind::Number(_) if key == "toString" => "Number.toString",
             Kind::Number(_) if key == "toFixed" => "Number.toFixed",
             Kind::Native(Native::Builtin("Math")) if key == "PI" => {
                 return Ok(Some(Value::number(std::f64::consts::PI)));
@@ -15,6 +16,9 @@ impl Vm {
                 "isNaN" => "Number.isNaN",
                 "isFinite" => "Number.isFinite",
                 "isInteger" => "Number.isInteger",
+                "isSafeInteger" => "Number.isSafeInteger",
+                "MAX_SAFE_INTEGER" => return Ok(Some(Value::number(9007199254740991.))),
+                "MIN_SAFE_INTEGER" => return Ok(Some(Value::number(-9007199254740991.))),
                 "parseInt" => "Number.parseInt",
                 "parseFloat" => "Number.parseFloat",
                 _ => return Ok(None),
@@ -43,6 +47,7 @@ impl Vm {
                 "fromEntries" => "Object.fromEntries",
                 "assign" => "Object.assign",
                 "hasOwn" => "Object.hasOwn",
+                "create" => "Object.create",
                 "getOwnPropertyDescriptor" => "Object.getOwnPropertyDescriptor",
                 "groupBy" => "Object.groupBy",
                 "is" => "Object.is",
@@ -75,11 +80,23 @@ impl Vm {
                 }
             }
             "Math" => Err(exception("TypeError", "Math is not callable")),
-            "Number.isNaN" | "Number.isFinite" | "Number.isInteger" => {
+            "Object.hasOwnProperty" => self.object_call("Object.hasOwn", args, receiver, a),
+            "Number.toString" => self.number_string(receiver, a),
+            "Number.coerceNaN" | "Number.coerceFinite" => {
+                let n = self.number(a)?;
+                let yes = if method == "Number.coerceNaN" {
+                    n.is_nan()
+                } else {
+                    n.is_finite()
+                };
+                Ok(Value::new(Kind::Bool(yes)).tagged(self.heap.label(a)?))
+            }
+            "Number.isNaN" | "Number.isFinite" | "Number.isInteger" | "Number.isSafeInteger" => {
                 let yes = match a.kind {
                     Kind::Number(n) => match method {
                         "Number.isNaN" => n.is_nan(),
                         "Number.isFinite" => n.is_finite(),
+                        "Number.isSafeInteger" => n.fract() == 0. && n.abs() <= 9007199254740991.,
                         _ => n.fract() == 0.,
                     },
                     _ => false,
@@ -173,6 +190,61 @@ impl Vm {
                 Ok(Value::number(n).tagged(a.label))
             }
         }
+    }
+
+    fn number_string(&mut self, receiver: Value, radix: Value) -> Exec<Value> {
+        let Kind::Number(n) = receiver.kind else {
+            return Err(exception("TypeError", "expected number"));
+        };
+        let base = if radix.kind == Kind::Undefined {
+            10
+        } else {
+            self.number(radix)?.trunc() as u32
+        };
+        if !(2..=36).contains(&base) {
+            return Err(exception("RangeError", "invalid radix"));
+        }
+        let label = receiver.label.join(radix.label);
+        if base == 10 || !n.is_finite() || n == 0. {
+            return Ok(self.stringify(receiver)?.tagged(label));
+        }
+        let mut buf = [0u8; 2102];
+        let mut start = 1025;
+        let mut end = start;
+        let base = f64::from(base);
+        let mut whole = n.abs().trunc();
+        loop {
+            self.fuel.consume(1)?;
+            start -= 1;
+            buf[start] =
+                char::from_digit((whole % base) as u32, base as u32).ok_or_else(invalid)? as u8;
+            whole = (whole / base).trunc();
+            if whole < 1. {
+                break;
+            }
+        }
+        if n < 0. {
+            start -= 1;
+            buf[start] = b'-';
+        }
+        let mut fraction = n.abs().fract();
+        if fraction > 0. {
+            buf[end] = b'.';
+            end += 1;
+            let mut tolerance = ((n.abs().next_up() - n.abs()) / 2.).max(f64::from_bits(1));
+            while fraction >= tolerance && end < buf.len() {
+                self.fuel.consume(1)?;
+                fraction *= base;
+                tolerance *= base;
+                buf[end] =
+                    char::from_digit(fraction as u32, base as u32).ok_or_else(invalid)? as u8;
+                end += 1;
+                fraction = fraction.fract();
+            }
+        }
+        Ok(self
+            .text(std::str::from_utf8(&buf[start..end]).map_err(|_| invalid())?)?
+            .tagged(label))
     }
 
     fn format_fixed(&mut self, receiver: Value, digits: Value) -> Exec<Value> {

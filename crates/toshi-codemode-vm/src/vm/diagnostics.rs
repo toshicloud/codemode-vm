@@ -1,0 +1,135 @@
+//! Capture guest call sites without borrowing from the host-call drain budget.
+use super::*;
+use std::fmt::Write;
+
+const STOP_FRAMES: usize = 10;
+const STOP_NAME_BYTES: usize = 96;
+// A bounded resource message plus ten frame strings and their vector slots.
+pub(super) const REPORT_BYTES: usize = 2048;
+
+fn site<'a>(
+    heap: &Arena,
+    chunk: &'a Chunk,
+    frame: &Frame,
+) -> Exec<(&'a str, crate::bytecode::Location)> {
+    let pc = frame.pc.saturating_sub(1);
+    let end = chunk.locations.partition_point(|&(start, _)| start <= pc);
+    let &(_, loc) = chunk.locations[..end].last().ok_or_else(invalid)?;
+    let name = if let Kind::Function(id) = frame.callee.kind {
+        let Cell::Closure { template, .. } = heap.get(id)? else {
+            return Err(invalid());
+        };
+        match chunk
+            .functions
+            .get(*template as usize)
+            .and_then(|f| f.name)
+            .and_then(|i| chunk.pool.get(i as usize))
+        {
+            Some(Constant::Text(name)) => name.as_str(),
+            _ => "<anonymous>",
+        }
+    } else {
+        "<script>"
+    };
+    Ok((name, loc))
+}
+
+fn append_site(
+    bytes: &mut ByteBudget,
+    line: &mut String,
+    name: &str,
+    loc: crate::bytecode::Location,
+) -> Exec {
+    bytes.grow_string(line, name.len().saturating_add(32))?;
+    write!(line, "at {name} ({}:{})", loc.line, loc.column).map_err(|_| invalid())
+}
+
+impl Vm {
+    pub(super) fn capture_frames(&mut self, chunk: &Chunk, stack: &mut Vec<String>) -> Exec {
+        for frame in std::iter::once(&self.frame).chain(self.frames.iter().rev()) {
+            let (name, loc) = site(&self.heap, chunk, frame)?;
+            self.fuel.consume(1 + name.len() as u64)?;
+            let mut line = String::new();
+            append_site(&mut self.bytes, &mut line, name, loc)?;
+            self.bytes.push(stack, line)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn error_stack(
+        &mut self,
+        chunk: Option<&Chunk>,
+        kind: &str,
+        message: Value,
+    ) -> Exec<Value> {
+        let text = self.heap.text(message)?;
+        self.fuel.consume((kind.len() + text.len()) as u64)?;
+        let mut stack = String::new();
+        self.bytes
+            .grow_string(&mut stack, kind.len() + 2 + text.len())?;
+        stack.push_str(kind);
+        if !text.is_empty() {
+            stack.push_str(": ");
+            stack.push_str(text);
+        }
+        // Host rejections arrive between slices, outside a guest call.
+        if let Some(chunk) = chunk {
+            for frame in std::iter::once(&self.frame).chain(self.frames.iter().rev()) {
+                let (name, loc) = site(&self.heap, chunk, frame)?;
+                self.fuel.consume(1 + name.len() as u64)?;
+                self.bytes.grow_string(&mut stack, 5)?;
+                stack.push_str("\n    ");
+                append_site(&mut self.bytes, &mut stack, name, loc)?;
+            }
+        }
+        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(stack))?)).tagged(message.label))
+    }
+
+    pub(super) fn stopped(&mut self, chunk: &Chunk, cause: VmError) -> Exec<FailureReport> {
+        self.bridge.reserved = self
+            .bridge
+            .reserved
+            .checked_sub(REPORT_BYTES)
+            .ok_or_else(invalid)?;
+        self.bytes.release(REPORT_BYTES);
+        let kind = match cause {
+            VmError::DeadlineExceeded => Some("DeadlineExceeded"),
+            VmError::FuelExhausted { .. } => Some("FuelExhausted"),
+            VmError::OutOfMemory { .. } => Some("OutOfMemory"),
+            VmError::CallDepthExceeded { .. } => Some("CallDepthExceeded"),
+            _ => None,
+        };
+        let mut message = String::new();
+        self.bytes.grow_string(&mut message, 160)?;
+        let resource_error = if kind.is_none() {
+            message.push_str("execution stopped");
+            None
+        } else {
+            write!(message, "{cause}").map_err(|_| invalid())?;
+            Some(cause)
+        };
+        let mut error =
+            RuntimeError::new(self.bytes.copy(kind.unwrap_or("ExecutionError"))?, message);
+        // Guest fuel or deadline may already be exhausted. Bound both the
+        // number of frames and bytes per name independently of guest input.
+        let frames = std::iter::once(&self.frame)
+            .chain(self.frames.iter().rev())
+            .take(STOP_FRAMES);
+        self.bytes
+            .grow_vec(&mut error.stack, frames.clone().count())?;
+        for frame in frames {
+            let (name, loc) = site(&self.heap, chunk, frame)?;
+            let name = &name[..name.floor_char_boundary(STOP_NAME_BYTES)];
+            let mut line = String::new();
+            append_site(&mut self.bytes, &mut line, name, loc)?;
+            error.stack.push(line);
+        }
+        Ok(FailureReport {
+            error,
+            resource_error,
+            console: std::mem::take(&mut self.console),
+            drain: DrainReport::default(),
+            fuel_consumed: self.fuel.consumed(),
+        })
+    }
+}

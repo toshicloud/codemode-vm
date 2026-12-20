@@ -29,6 +29,9 @@ impl Vm {
             },
             Kind::Array(_) => match key {
                 "at" => "Array.at",
+                "keys" => "Array.keys",
+                "entries" => "Array.entries",
+                "values" => "Array.values",
                 "includes" => "Array.includes",
                 "indexOf" => "Array.indexOf",
                 "lastIndexOf" => "Array.lastIndexOf",
@@ -79,6 +82,28 @@ impl Vm {
         };
         let len = self.heap.array(id)?.len();
         let result = match method {
+            "Array.keys" | "Array.entries" | "Array.values" => {
+                let out = self.array()?.tagged(receiver.label);
+                for i in 0..len {
+                    self.fuel.consume(1)?;
+                    let value = read_item(*self.heap.array(id)?.get(i).ok_or_else(invalid)?);
+                    let key = Value::number(i as f64).tagged(self.heap.label(value)?);
+                    let entry = match method {
+                        "Array.keys" => key,
+                        "Array.values" => value,
+                        _ => {
+                            let pair = self.array()?;
+                            self.append(pair, key)?;
+                            self.append(pair, value)?;
+                            pair.tagged(key.label)
+                        }
+                    };
+                    self.append(out, entry)?;
+                }
+                self.heap
+                    .join_label(out.id().ok_or_else(invalid)?, self.heap.label(receiver)?)?;
+                out
+            }
             "Array.at" => {
                 let index = relative(self.number(a)?, len);
                 let items = self.heap.array(id)?;
@@ -224,6 +249,8 @@ impl Vm {
                     .get_mut(start..end)
                     .ok_or_else(invalid)?
                     .fill(a);
+                self.heap
+                    .join_label(id, a.label.join(b.label).join(c.label))?;
                 receiver
             }
             "Array.flat" => {
@@ -258,10 +285,7 @@ impl Vm {
     }
 
     fn array_items_mut(&mut self, id: Id) -> Exec<&mut Vec<Value>> {
-        let (Cell::Match(items, ..) | Cell::Array(items)) = self.heap.get_mut(id)? else {
-            return Err(invalid());
-        };
-        Ok(items)
+        self.heap.array_mut(id)
     }
 
     fn array_bound(&mut self, v: Value, len: usize, default: usize) -> Exec<usize> {

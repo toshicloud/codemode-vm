@@ -1,0 +1,123 @@
+use serde_json::json;
+use std::time::Duration;
+use toshi_codemode_vm::{EffectClass, Label, StepResult, Vm, VmConfig, VmError, compile_script};
+
+fn loaded(source: &str, config: VmConfig) -> Vm {
+    let program = compile_script(source, &config.compile).unwrap();
+    let mut vm = Vm::new(config);
+    vm.load(program);
+    vm
+}
+
+fn finish(vm: &mut Vm) -> toshi_codemode_vm::Outcome {
+    loop {
+        match vm.step().unwrap() {
+            StepResult::Yielded => continue,
+            StepResult::Completed(out) => return out,
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn active_time_pauses_for_tool_waits() {
+    let limit = Duration::from_millis(100);
+    let mut vm = loaded(
+        "return await tools.read({})",
+        VmConfig {
+            cpu_budget: Some(limit),
+            ..Default::default()
+        },
+    );
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    let StepResult::Suspended(wait) = vm.step().unwrap() else {
+        panic!("expected wait")
+    };
+    std::thread::sleep(limit + Duration::from_millis(20));
+    vm.resume(wait.to_dispatch[0].id, json!(7), Label::TRUSTED_LOCAL)
+        .unwrap();
+    assert_eq!(finish(&mut vm).value, json!(7));
+    vm.load(compile_script("return 1", &Default::default()).unwrap());
+    vm.set_cpu_budget(Some(Duration::ZERO));
+    assert!(matches!(vm.step(), Err(VmError::DeadlineExceeded)));
+}
+
+#[test]
+fn sparse_positions_resolve_each_call_site() {
+    let mut vm = loaded(
+        "function fail() {\n  throw new Error('test');\n}\nfunction run() {\n  fail();\n}\ntry {\n  run();\n} catch (e) { return e.stack; }",
+        VmConfig::default(),
+    );
+    let out = finish(&mut vm);
+    let stack = out.value.as_str().unwrap();
+    for frame in ["at fail (2:", "at run (5:", "at <script> (8:"] {
+        assert!(stack.contains(frame), "{stack}");
+    }
+}
+
+#[test]
+fn merge_sort_survives_yields_and_preserves_equal_runs() {
+    let mut vm = loaded(
+        r#"
+        const a = [];
+        for (let i=0; i<2000; i++) a.push(1999-i);
+        const b = a.toSorted((x,y) => Math.floor(x/2)-Math.floor(y/2));
+        for (let i=0; i<2000; i+=2) {
+            if (b[i] !== i+1 || b[i+1] !== i) return false;
+        }
+        let sparse = [3,,undefined,1,2];
+        const copy = sparse.toSorted(() => NaN);
+        sparse.sort((x,y) => x-y);
+        return [a[0], b[0], sparse, 4 in sparse, 4 in copy, copy.slice(0,3)];
+    "#,
+        VmConfig {
+            max_fuel: 5_000_000,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        finish(&mut vm).value,
+        json!([1999, 1, [1, 2, 3, null, null], false, true, [3, 1, 2]])
+    );
+}
+
+#[test]
+fn indexed_keys_preserve_order_identity_and_labels() {
+    let mut vm = loaded(
+        r#"
+        const obj={}, map=new Map(), set=new Set();
+        for (let i=0;i<1200;i++) {
+            const k="key"+i;
+            obj[k]=i; map.set(k,i); set.add(k);
+        }
+        obj[secretKey]=8;
+        map.set(secretKey,8);
+        set.add(secretKey);
+        delete obj.key1; map.delete("key1"); set.delete("key1");
+        if (obj.key1199!==1199 || map.get("key1199")!==1199 || !set.has("key1199")) return false;
+        const id={};
+        map.set(id,7); map.set(NaN,1); map.set(-0,2);
+        const result = [obj.key77,map.get("key77"),set.has("key77"),
+            Object.keys(obj)[1],Array.from(map.keys())[1],Array.from(set)[1],
+            map.get(id),map.has({}),map.get(0/0),map.get(+0),set.size];
+        map.clear(); set.clear();
+        return [result,map.has(id),set.has("key77")];
+    "#,
+        VmConfig {
+            max_fuel: 3_000_000,
+            ..Default::default()
+        },
+    );
+    vm.set_global_json("secretKey", json!("key77"), Label::SECRET)
+        .unwrap();
+    let out = finish(&mut vm);
+    assert_eq!(
+        out.value,
+        json!([
+            [8, 8, true, "key2", "key2", "key2", 7, false, 1, 2, 1199],
+            false,
+            false
+        ])
+    );
+    assert!(out.label.is_secret());
+}

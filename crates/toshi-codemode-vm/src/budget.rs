@@ -1,6 +1,7 @@
 //! Daemon-safe heap byte and instruction fuel accounting.
 
 use crate::error::VmError;
+use std::time::{Duration, Instant};
 
 /// Default maximum heap bytes allowed per VM instance (64 MiB).
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
@@ -188,7 +189,11 @@ impl Default for ByteBudget {
 pub struct FuelBudget {
     limit: u64,
     consumed: u64,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
+    next_check: u64,
+    cpu_budget: Option<Duration>,
+    active: Duration,
+    started: Option<Instant>,
 }
 
 impl FuelBudget {
@@ -199,11 +204,52 @@ impl FuelBudget {
             limit,
             consumed: 0,
             deadline: None,
+            next_check: u64::MAX,
+            cpu_budget: None,
+            active: Duration::ZERO,
+            started: None,
         }
     }
 
     pub(crate) fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.deadline = deadline;
+        self.next_check = 0;
+    }
+
+    /// Limit time spent driving execution, excluding time between steps.
+    pub fn set_cpu_budget(&mut self, budget: Option<Duration>) {
+        self.cpu_budget = budget;
+        self.next_check = 0;
+    }
+
+    pub(crate) fn begin_slice(&mut self) {
+        self.started = self.cpu_budget.map(|_| Instant::now());
+    }
+
+    pub(crate) fn end_slice(&mut self) {
+        if let Some(started) = self.started.take() {
+            self.active = self.active.saturating_add(started.elapsed());
+        }
+    }
+
+    pub(crate) fn check_time(&mut self) -> Result<(), VmError> {
+        if self.deadline.is_none() && self.started.is_none() {
+            self.next_check = u64::MAX;
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self.deadline.is_some_and(|t| now >= t)
+            || self
+                .started
+                .zip(self.cpu_budget)
+                .is_some_and(|(start, limit)| {
+                    self.active.saturating_add(now.duration_since(start)) >= limit
+                })
+        {
+            return Err(VmError::DeadlineExceeded);
+        }
+        self.next_check = self.consumed.saturating_add(2048);
+        Ok(())
     }
 
     /// Total fuel ceiling.
@@ -226,11 +272,8 @@ impl FuelBudget {
 
     /// Consumes `cost` fuel units, returning [`VmError::FuelExhausted`] when depleted.
     pub fn consume(&mut self, cost: u64) -> Result<(), VmError> {
-        if self
-            .deadline
-            .is_some_and(|t| std::time::Instant::now() >= t)
-        {
-            return Err(VmError::DeadlineExceeded);
+        if self.consumed.saturating_add(cost) >= self.next_check {
+            self.check_time()?;
         }
         let next = self
             .consumed

@@ -31,6 +31,14 @@ pub(super) const GLOBAL_NAMES: &[&str] = &[
     "URL",
     "URLSearchParams",
     "Uint8Array",
+    "TextEncoder",
+    "TextDecoder",
+    "encodeURI",
+    "decodeURI",
+    "encodeURIComponent",
+    "decodeURIComponent",
+    "atob",
+    "btoa",
     "structuredClone",
     "parseInt",
     "parseFloat",
@@ -47,15 +55,19 @@ pub(super) const GLOBAL_NAMES: &[&str] = &[
     "RangeError",
     "ReferenceError",
     "SyntaxError",
+    "URIError",
+    "AggregateError",
+    "isNaN",
+    "isFinite",
 ];
 
 impl Vm {
-    pub(super) fn global(name: &str, optional: bool) -> Exec<Value> {
+    pub(super) fn global(name: &str) -> Option<Value> {
         use Native::*;
         let native = match name {
-            "undefined" => return Ok(Value::UNDEFINED),
-            "NaN" => return Ok(Value::number(f64::NAN)),
-            "Infinity" => return Ok(Value::number(f64::INFINITY)),
+            "undefined" => return Some(Value::UNDEFINED),
+            "NaN" => return Some(Value::number(f64::NAN)),
+            "Infinity" => return Some(Value::number(f64::INFINITY)),
             "console" => Console,
             "codemode" => CodeMode,
             #[cfg(feature = "indirect-eval")]
@@ -71,6 +83,14 @@ impl Vm {
             "URL" => Builtin("URL"),
             "URLSearchParams" => Builtin("URLSearchParams"),
             "Uint8Array" => Builtin("Uint8Array"),
+            "TextEncoder" => Builtin("TextEncoder"),
+            "TextDecoder" => Builtin("TextDecoder"),
+            "encodeURI" => Builtin("encodeURI"),
+            "decodeURI" => Builtin("decodeURI"),
+            "encodeURIComponent" => Builtin("encodeURIComponent"),
+            "decodeURIComponent" => Builtin("decodeURIComponent"),
+            "atob" => Builtin("atob"),
+            "btoa" => Builtin("btoa"),
             "structuredClone" => Builtin("structuredClone"),
             "parseInt" => Builtin("Number.parseInt"),
             "parseFloat" => Builtin("Number.parseFloat"),
@@ -86,19 +106,44 @@ impl Vm {
             "RangeError" => Error("RangeError"),
             "ReferenceError" => Error("ReferenceError"),
             "SyntaxError" => Error("SyntaxError"),
-            _ if optional => return Ok(Value::UNDEFINED),
-            _ => return Err(exception("ReferenceError", "identifier is not defined")),
+            "URIError" => Error("URIError"),
+            "AggregateError" => Error("AggregateError"),
+            "isNaN" => Builtin("Number.coerceNaN"),
+            "isFinite" => Builtin("Number.coerceFinite"),
+            _ => return None,
         };
-        Ok(Value::new(Kind::Native(native)))
+        Some(Value::new(Kind::Native(native)))
+    }
+
+    pub(super) fn missing_identifier(&mut self, name: &str) -> Exec<Value> {
+        const SUFFIX: &str = " is not defined";
+        let mut message = String::new();
+        // The exception owns this temporary until exception_value moves it into the arena.
+        ByteBudget::new(self.bytes.remaining())
+            .grow_string(&mut message, name.len().min(64 * 4) + SUFFIX.len())?;
+        for c in name.chars().take(64) {
+            self.fuel.consume(1)?;
+            message.push(if c.is_control() || c.is_whitespace() {
+                '?'
+            } else {
+                c
+            });
+        }
+        message.push_str(SUFFIX);
+        Err(exception_owned(
+            "ReferenceError",
+            message,
+            Label::TRUSTED_LOCAL,
+        ))
     }
     pub(super) fn append(&mut self, arr: Value, v: Value) -> Exec {
         let Kind::Array(id) = arr.kind else {
             return Err(exception("TypeError", "expected array"));
         };
-        let (Cell::Match(items, ..) | Cell::Array(items)) = self.heap.get_mut(id)? else {
-            return Err(invalid());
-        };
-        self.bytes.push(items, v)
+        let label = self.heap.label(v)?;
+        let items = self.heap.array_mut(id)?;
+        self.bytes.push(items, v)?;
+        self.heap.join_label(id, label)
     }
     pub(super) fn extend(&mut self, arr: Value, src: Id, start: usize) -> Exec {
         let end = self.heap.array(src)?.len();
@@ -153,28 +198,33 @@ impl Vm {
         let Cell::Object(fields, _) = self.heap.get(id)? else {
             return Err(invalid());
         };
-        let name = self.heap.text(key)?;
-        for (i, (k, v)) in fields.iter().enumerate() {
-            let s = self.heap.text(*k)?;
-            self.fuel.consume(1 + name.len().min(s.len()) as u64)?;
-            if name == s {
-                return Ok(Some((i, *v)));
-            }
-        }
-        Ok(None)
+        let Some(i) = self.find_key(id, super::index::Keys::Fields, fields.len(), key)? else {
+            return Ok(None);
+        };
+        let Cell::Object(fields, _) = self.heap.get(id)? else {
+            return Err(invalid());
+        };
+        let &(k, v) = fields.get(i).ok_or_else(invalid)?;
+        Ok(Some((i, v.tagged(k.label).tagged(key.label))))
     }
-    pub(super) fn has(&mut self, obj: Value, key: Value) -> Exec<bool> {
+    pub(super) fn has(&mut self, obj: Value, key: Value) -> Exec<Value> {
         let key = self.stringify(key)?;
-        match obj.kind {
-            Kind::Object(id) => Ok(self.property(id, key)?.is_some()),
+        let mut label = self.heap.label(obj)?.join(key.label);
+        let exists = match obj.kind {
+            Kind::Object(id) => {
+                let found = self.property(id, key)?;
+                if let Some((_, value)) = found {
+                    label = label.join(self.heap.label(value)?);
+                }
+                found.is_some()
+            }
             Kind::Array(id) => {
                 let name = self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
-                let exists = matches!(name, "push" | "length")
-                    || index(name)
-                        .and_then(|i| self.heap.array(id).ok()?.get(i))
-                        .is_some_and(|v| v.kind != Kind::Hole);
-                Ok(exists || self.get(obj, key)?.kind != Kind::Undefined)
+                let exists = index(name)
+                    .and_then(|i| self.heap.array(id).ok()?.get(i))
+                    .is_some_and(|v| v.kind != Kind::Hole);
+                exists || self.get(obj, key)?.kind != Kind::Undefined
             }
             Kind::Host(_)
             | Kind::RegExp(_)
@@ -186,12 +236,15 @@ impl Vm {
             | Kind::UrlSearchParams(_)
             | Kind::Uint8Array(_)
             | Kind::Function(_)
-            | Kind::Native(_) => Ok(self.get(obj, key)?.kind != Kind::Undefined),
-            _ => Err(exception(
-                "TypeError",
-                "right operand of in must be an object",
-            )),
-        }
+            | Kind::Native(_) => self.get(obj, key)?.kind != Kind::Undefined,
+            _ => {
+                return Err(exception(
+                    "TypeError",
+                    "right operand of in must be an object",
+                ));
+            }
+        };
+        Ok(Value::new(Kind::Bool(exists)).tagged(label))
     }
     pub(super) fn exclude(&mut self, rest: Value, key: Value) -> Exec {
         let id = rest.id().ok_or_else(invalid)?;
@@ -205,6 +258,7 @@ impl Vm {
                 return Err(invalid());
             }
             fields.remove(i);
+            self.invalidate_keys(id)?;
         }
         Ok(())
     }
@@ -219,6 +273,9 @@ impl Vm {
         let name = self.heap.text(key)?;
         self.fuel.consume(name.len() as u64)?;
         if obj.kind == Kind::Native(Native::CodeMode) {
+            if name == "state" {
+                return self.ensure_state();
+            }
             if name == "define" {
                 return Ok(Value::new(Kind::Native(Native::Define)));
             }
@@ -229,11 +286,39 @@ impl Vm {
             }
             return Ok(Value::UNDEFINED);
         }
+        if matches!(obj.kind, Kind::Function(_) | Kind::Native(_))
+            && !matches!(
+                obj.kind,
+                Kind::Native(
+                    Native::Tools
+                        | Native::Mcp
+                        | Native::Server(_)
+                        | Native::Console
+                        | Native::CodeMode
+                        | Native::Builtin("Math" | "JSON" | "Reflect")
+                )
+            )
+        {
+            let method = match name {
+                "call" => Some("Function.call"),
+                "apply" => Some("Function.apply"),
+                "bind" => Some("Function.bind"),
+                _ => None,
+            };
+            if let Some(method) = method {
+                return Ok(Value::new(Kind::Native(Native::Builtin(method)))
+                    .tagged(obj.label.join(key.label)));
+            }
+        }
         if matches!(obj.kind, Kind::Host(_)) {
             return self.host_get(obj, key);
         }
+        let obj = match obj.kind {
+            Kind::Uint8Array(_) | Kind::UrlSearchParams(_) => obj.tagged(self.heap.label(obj)?),
+            _ => obj,
+        };
         if let Some(method) = self.builtin_get(obj, key)? {
-            return Ok(method.tagged(key.label));
+            return Ok(method.tagged(obj.label).tagged(key.label));
         }
         let name = self.heap.text(key)?;
         let result = match obj.kind {
@@ -242,9 +327,12 @@ impl Vm {
             }
             Kind::Native(Native::Promise) | Kind::Promise(_) => Self::promise_method(obj, name),
             Kind::Object(id) => {
+                let own = name == "hasOwnProperty";
                 let is_to_string = name == "toString";
                 if let Some((_, v)) = self.property(id, key)? {
                     v
+                } else if own && !self.heap.null_prototype(id)? {
+                    Value::new(Kind::Native(Native::Builtin("Object.hasOwnProperty")))
                 } else if is_to_string
                     && matches!(self.heap.get(id)?, Cell::Object(_, Some(_)))
                 {
@@ -256,7 +344,7 @@ impl Vm {
             Kind::Array(id) => {
                 let items = self.heap.array(id)?;
                 match name {
-                    "length" => Value::number(items.len() as f64),
+                    "length" => Value::number(items.len() as f64).tagged(self.heap.label(obj)?),
                     "push" => Value::new(Kind::Native(Native::Push)),
                     _ => index(name)
                         .and_then(|i| items.get(i))
@@ -295,12 +383,15 @@ impl Vm {
             }
             _ => Value::UNDEFINED,
         };
-        Ok(result.tagged(key.label))
+        Ok(result.tagged(obj.label).tagged(key.label))
     }
     pub(super) fn set(&mut self, obj: Value, key: Value, value: Value) -> Exec {
         let key = self.stringify(key)?;
         let name = self.heap.text(key)?;
         self.fuel.consume(name.len() as u64)?;
+        if matches!(obj.kind, Kind::Url(_)) {
+            return self.url_set(obj, key, value);
+        }
         if matches!(obj.kind, Kind::RegExp(_))
             && name == "lastIndex"
             && self.matching_set(obj, "lastIndex", value)?
@@ -315,7 +406,9 @@ impl Vm {
                     return Err(invalid());
                 };
                 if let Some((i, _)) = entry {
-                    fields.get_mut(i).ok_or_else(invalid)?.1 = value;
+                    let (stored_key, stored_value) = fields.get_mut(i).ok_or_else(invalid)?;
+                    *stored_key = stored_key.tagged(key.label);
+                    *stored_value = value;
                     Ok(())
                 } else {
                     self.bytes.push(fields, (key, value))
@@ -334,9 +427,7 @@ impl Vm {
                 } else {
                     return Err(exception("TypeError", "invalid array property"));
                 };
-                let (Cell::Match(items, ..) | Cell::Array(items)) = self.heap.get_mut(id)? else {
-                    return Err(invalid());
-                };
+                let items = self.heap.array_mut(id)?;
                 if length > items.len() {
                     let count = length - items.len();
                     self.bytes.grow_vec(items, count)?;
@@ -344,20 +435,22 @@ impl Vm {
                     items.resize(length, Value::new(Kind::Hole));
                 }
                 if let Some(i) = pos {
-                    *items.get_mut(i).ok_or_else(invalid)? = value;
+                    *items.get_mut(i).ok_or_else(invalid)? = value.tagged(key.label);
                 } else {
                     items.truncate(length);
                 }
-                Ok(())
+                self.heap.join_label(id, key.label.join(value.label))
             }
             Kind::Uint8Array(id) => {
                 if let Some(i) = index(name) {
                     let byte = self.coerce_uint8(value)?;
-                    let Cell::Bytes(data) = self.heap.get_mut(id)? else {
+                    let provenance = self.heap.label(value)?.join(key.label).join(obj.label);
+                    let Cell::Bytes { data, label } = self.heap.get_mut(id)? else {
                         return Err(invalid());
                     };
                     if let Some(slot) = data.get_mut(i) {
                         *slot = byte;
+                        *label = label.join(provenance);
                     }
                 }
                 Ok(())
@@ -386,7 +479,7 @@ impl Vm {
                 self.fuel.consume(name.len() as u64)?;
                 let is_template = matches!(
                     self.heap.get(id)?,
-                    Cell::Match(_, _, meta2) if meta2.kind == Kind::Hole
+                    Cell::Match(m) if m.input.kind == Kind::Hole
                 );
                 if matches!(name, "length" | "push") || (is_template && name == "raw") {
                     return Err(exception("TypeError", "cannot delete property"));
@@ -395,10 +488,7 @@ impl Vm {
                     if is_template {
                         return Err(exception("TypeError", "cannot delete property"));
                     }
-                    let (Cell::Match(items, ..) | Cell::Array(items)) = self.heap.get_mut(id)?
-                    else {
-                        return Err(invalid());
-                    };
+                    let items = self.heap.array_mut(id)?;
                     if let Some(slot) = items.get_mut(i) {
                         *slot = Value::new(Kind::Hole);
                     }
@@ -428,7 +518,11 @@ impl Vm {
                 };
                 let Some(&(k, v)) = fields.get(i) else { break };
                 self.fuel.consume(1)?;
-                self.set(to, k, v)?;
+                self.set(
+                    to,
+                    k.tagged(from.label),
+                    v.tagged(from.label).tagged(k.label),
+                )?;
                 i += 1;
             }
         } else if from.string() || matches!(from.kind, Kind::Array(_)) {
@@ -437,15 +531,37 @@ impl Vm {
                 self.fuel.consume(1)?;
                 let v = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                 if v.kind != Kind::Hole {
-                    self.set(to, Value::number(i as f64), v)?;
+                    self.set(
+                        to,
+                        Value::number(i as f64).tagged(from.label),
+                        v.tagged(from.label),
+                    )?;
                 }
             }
         }
         Ok(())
     }
-    pub(super) fn make_error(&mut self, kind: &'static str, message: Value) -> Exec<Value> {
+    pub(super) fn make_error(
+        &mut self,
+        chunk: Option<&Chunk>,
+        kind: &'static str,
+        message: Value,
+    ) -> Exec<Value> {
+        self.make_tagged_error(chunk, kind, message, None)
+    }
+
+    pub(super) fn make_tagged_error(
+        &mut self,
+        chunk: Option<&Chunk>,
+        kind: &'static str,
+        message: Value,
+        call_id: Option<crate::CallId>,
+    ) -> Exec<Value> {
+        use crate::arena::ErrorTag;
+        self.bytes.try_alloc(size_of::<ErrorTag>())?;
+        let tag = Box::new(ErrorTag { class: kind, call_id });
         let error = Value::new(Kind::Object(
-            self.alloc(Cell::Object(Vec::new(), Some(kind)))?,
+            self.alloc(Cell::Object(Vec::new(), Some(tag)))?,
         ));
         self.set(
             error,
@@ -453,9 +569,17 @@ impl Vm {
             Value::new(Kind::Static(kind)),
         )?;
         self.set(error, Value::new(Kind::Static("message")), message)?;
-        Ok(error)
+        let stack = self.error_stack(chunk, kind, message)?;
+        self.set(error, Value::new(Kind::Static("stack")), stack)?;
+        Ok(error.tagged(message.label))
     }
-    pub(super) fn native(&mut self, n: Native, receiver: Value, args: Id) -> Exec<Value> {
+    pub(super) fn native(
+        &mut self,
+        chunk: &Chunk,
+        n: Native,
+        receiver: Value,
+        args: Id,
+    ) -> Exec<Value> {
         let values = self.heap.array(args)?;
         let first = values.first().copied().unwrap_or(Value::UNDEFINED);
         let empty = values.is_empty();
@@ -464,13 +588,13 @@ impl Vm {
             #[cfg(feature = "indirect-eval")]
             Native::Eval => Err(exception("TypeError", "invalid eval context")),
             Native::Builtin(name) => self.builtin_call(name, receiver, args),
-            Native::PromiseMethod(method) => self.promise_call(method, receiver, args),
+            Native::PromiseMethod(method) => self.promise_call(chunk, method, receiver, args),
             Native::PromiseResolve(id) => {
-                self.resolve(id, Reply::ok(first))?;
+                self.resolve_once(id, Reply::ok(first))?;
                 Ok(Value::UNDEFINED)
             }
             Native::PromiseReject(id) => {
-                self.resolve(id, Reply::err(first))?;
+                self.resolve_once(id, Reply::err(first))?;
                 Ok(Value::UNDEFINED)
             }
             Native::Tool(path) => self.dispatch_tool(path, first),
@@ -501,15 +625,30 @@ impl Vm {
                 let Kind::Array(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected array"));
                 };
-                Ok(Value::number(self.heap.array(id)?.len() as f64))
+                Ok(Value::number(self.heap.array(id)?.len() as f64)
+                    .tagged(self.heap.label(receiver)?))
+            }
+            Native::Error("AggregateError") => {
+                let message = values.get(1).copied().unwrap_or(Value::UNDEFINED);
+                let items = self.iterable(first)?;
+                let errors = self.array()?.tagged(first.label);
+                self.extend(errors, items, 0)?;
+                let message = if message.kind == Kind::Undefined {
+                    Value::new(Kind::Static("")).tagged(message.label)
+                } else {
+                    self.stringify(message)?
+                };
+                let err = self.make_error(Some(chunk), "AggregateError", message)?;
+                self.set(err, Value::new(Kind::Static("errors")), errors)?;
+                Ok(err.tagged(self.heap.label(errors)?))
             }
             Native::Error(kind) => {
                 let message = if first.kind == Kind::Undefined {
-                    Value::new(Kind::Static(""))
+                    Value::new(Kind::Static("")).tagged(first.label)
                 } else {
                     self.stringify(first)?
                 };
-                self.make_error(kind, message)
+                self.make_error(Some(chunk), kind, message)
             }
             Native::Console => Err(exception("TypeError", "console is not callable")),
         }

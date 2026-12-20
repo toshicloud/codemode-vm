@@ -264,6 +264,7 @@ impl Walk {
                 } else if matches!(cursor.value.kind, Kind::Url(_)) {
                     cursor.value = vm.url_href_value(cursor.value)?;
                 }
+                cursor.value = self.writer.project(vm, cursor.value)?;
             }
             cursor.emitted = true;
             cursor.save(vm, self.stack)?;

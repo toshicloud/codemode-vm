@@ -365,14 +365,30 @@ fn format_to_string(tv: f64) -> String {
 }
 
 impl Vm {
-    pub(super) fn host_now_ms(&self) -> f64 {
-        if let Some(clock) = self.config.clock_ms {
-            return time_clip(clock());
+    fn host_now_ms(&mut self) -> Exec<f64> {
+        #[cfg(feature = "snapshots")]
+        if let Some(cursor) = &mut self.session.replay_date {
+            let &now = self
+                .session
+                .date_observations
+                .get(*cursor)
+                .ok_or(VmError::Snapshot)?;
+            *cursor += 1;
+            return Ok(now);
         }
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| time_clip(d.as_millis() as f64))
-            .unwrap_or(0.0)
+        let now = if let Some(clock) = self.config.clock_ms {
+            time_clip(clock())
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| time_clip(d.as_millis() as f64))
+                .unwrap_or(0.0)
+        };
+        #[cfg(feature = "snapshots")]
+        if self.config.record_snapshots {
+            self.bytes.push(&mut self.session.date_observations, now)?;
+        }
+        Ok(now)
     }
 
     pub(super) fn make_date(&mut self, tv: f64, label: Label) -> Exec<Value> {
@@ -407,7 +423,7 @@ impl Vm {
     }
 
     pub(super) fn date_call_as_function(&mut self) -> Exec<Value> {
-        let now = self.host_now_ms();
+        let now = self.host_now_ms()?;
         self.text(&format_to_string(now))
     }
 
@@ -453,7 +469,7 @@ impl Vm {
             "Date" => {
                 let argc = self.heap.array(args)?.len();
                 if argc == 0 {
-                    let now = self.host_now_ms();
+                    let now = self.host_now_ms()?;
                     return self.make_date(now, Label::TRUSTED_LOCAL);
                 }
                 if argc == 1 {
@@ -482,7 +498,7 @@ impl Vm {
                 let tv = make_utc(&nums[..count]);
                 self.make_date(tv, label)
             }
-            "Date.now" => Ok(Value::number(self.host_now_ms())),
+            "Date.now" => Ok(Value::number(self.host_now_ms()?)),
             "Date.parse" => {
                 let arg = self
                     .heap

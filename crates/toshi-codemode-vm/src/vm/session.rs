@@ -2,9 +2,40 @@
 //! standalone helper source survive load; never retain an old arena ID.
 use super::*;
 use crate::{EffectClass, compile_script};
+use std::sync::Arc;
 
 /// Return false to veto dispatch before a call enters the nursery.
 pub type LabelPolicy = fn(&str, EffectClass, Label) -> bool;
+
+/// Borrowed dispatch data, before a tool call is registered with the host.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCallPolicyRequest<'a> {
+    pub tool: &'a str,
+    pub effect: EffectClass,
+    pub args: &'a JsonValue,
+    pub args_label: Label,
+    pub has_read_secret: bool,
+}
+
+/// A reusable veto hook. Snapshot replay re-evaluates it, so keep it deterministic.
+#[derive(Clone)]
+pub struct CallPolicy(Arc<dyn Fn(&ToolCallPolicyRequest<'_>) -> bool + Send + Sync>);
+
+impl CallPolicy {
+    pub fn new(f: impl Fn(&ToolCallPolicyRequest<'_>) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub(super) fn allows(&self, request: &ToolCallPolicyRequest<'_>) -> bool {
+        (self.0)(request)
+    }
+}
+
+impl std::fmt::Debug for CallPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CallPolicy")
+    }
+}
 
 /// Immutable realm configuration. Intrinsics are statically compiled Rust
 /// functions shared by all clones; mutable session data is never shared.
@@ -12,21 +43,28 @@ pub type LabelPolicy = fn(&str, EffectClass, Label) -> bool;
 pub struct BaseImage {
     config: VmConfig,
     policy: Option<LabelPolicy>,
+    call_policy: Option<CallPolicy>,
 }
 impl BaseImage {
     pub fn new(config: VmConfig) -> Self {
         Self {
             config,
             policy: None,
+            call_policy: None,
         }
     }
     pub fn with_policy(mut self, policy: LabelPolicy) -> Self {
         self.policy = Some(policy);
         self
     }
+    pub fn with_call_policy(mut self, policy: CallPolicy) -> Self {
+        self.call_policy = Some(policy);
+        self
+    }
     pub fn spawn(&self) -> Vm {
         let mut vm = Vm::new(self.config.clone());
         vm.set_label_policy(self.policy);
+        vm.set_call_policy(self.call_policy.clone());
         vm
     }
 }
@@ -44,9 +82,25 @@ pub(super) struct Stored {
     pub label: Label,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destination {
+    State,
+    Global,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Session {
+    pub bindings: Vec<(Destination, Stored)>,
     pub policy: Option<LabelPolicy>,
+    pub call_policy: Option<CallPolicy>,
+    pub has_read_secret: bool,
+    // Replay must not deny a call made before the first secret reply.
+    #[cfg(feature = "snapshots")]
+    pub secret_at_load: bool,
+    #[cfg(feature = "snapshots")]
+    pub date_observations: Vec<f64>,
+    #[cfg(feature = "snapshots")]
+    pub replay_date: Option<usize>,
     pub state: Option<Value>,
     pub global_this: Option<Value>,
     pub registry: Option<Value>,
@@ -57,6 +111,7 @@ pub(super) struct Session {
     pub opaque: bool,
     pub suspended: bool,
     pub steps: u64,
+    #[cfg(feature = "snapshots")]
     pub events: Vec<snapshot::Event>,
     pub prepared: bool,
     #[cfg(feature = "indirect-eval")]
@@ -68,6 +123,10 @@ impl Session {
             saved: std::mem::take(&mut self.saved),
             helpers: std::mem::take(&mut self.helpers),
             policy: self.policy,
+            call_policy: self.call_policy.clone(),
+            has_read_secret: self.has_read_secret,
+            #[cfg(feature = "snapshots")]
+            secret_at_load: self.has_read_secret,
             ..Default::default()
         };
     }
@@ -92,6 +151,15 @@ impl Vm {
     pub fn set_label_policy(&mut self, policy: Option<LabelPolicy>) {
         self.session.policy = policy;
     }
+    /// Set a per-argument veto in addition to the label policy.
+    pub fn set_call_policy(&mut self, policy: Option<CallPolicy>) {
+        self.session.call_policy = policy;
+    }
+    /// True once a secret has entered this session, even across subsequent loads.
+    #[must_use]
+    pub fn has_read_secret(&self) -> bool {
+        self.session.has_read_secret
+    }
     /// Last committed label for one key. Failed runs never update saved state.
     pub fn state_label(&self, key: &str) -> Option<Label> {
         self.session
@@ -100,7 +168,71 @@ impl Vm {
             .find(|s| s.key == key)
             .map(|s| s.label)
     }
-    fn ensure_state(&mut self) -> Exec<Value> {
+    /// Seed or replace a property of `state` (also `codemode.state`) after
+    /// loading the program and before its first step. Only success commits it.
+    pub fn set_state_entry(
+        &mut self,
+        key: &str,
+        value: JsonValue,
+        label: Label,
+    ) -> Result<(), VmError> {
+        self.bind_json(Destination::State, key, value, label)
+    }
+
+    /// Expose JSON on this run's `globalThis` and as a bare identifier.
+    /// Call after load and before step. Lexical declarations can shadow it.
+    pub fn set_global_json(
+        &mut self,
+        name: &str,
+        value: JsonValue,
+        label: Label,
+    ) -> Result<(), VmError> {
+        if name.is_empty() || properties::GLOBAL_NAMES.contains(&name) {
+            return Err(exception("TypeError", "reserved global name"));
+        }
+        self.bind_json(Destination::Global, name, value, label)
+    }
+
+    fn bind_json(
+        &mut self,
+        destination: Destination,
+        name: &str,
+        input: JsonValue,
+        label: Label,
+    ) -> Exec {
+        if self.session.steps != 0 || self.program.is_none() {
+            return Err(exception(
+                "TypeError",
+                "host bindings require a fresh loaded program",
+            ));
+        }
+        // Hydrate committed state first so a new entry supersedes the saved
+        // value, and globalThis.state always references the same object.
+        if !self.session.prepared {
+            let mut program = self.program.take().ok_or_else(invalid)?;
+            self.prepare(&mut program.chunk)?;
+            self.program = Some(program);
+        }
+        let target = match destination {
+            Destination::State => self.ensure_state()?,
+            Destination::Global => self.ensure_global_this()?,
+        };
+        let key = self.text(name)?;
+        let value = self.import_json(&input, label)?;
+        // Keep the original inputs, not guest mutations, for suspended replay.
+        let entry = Stored {
+            key: self.bytes.copy(name)?,
+            text: self.json_text(value)?,
+            label,
+        };
+        self.bytes.grow_vec(&mut self.session.bindings, 1)?;
+        self.set(target, key, value)?;
+        self.session.bindings.push((destination, entry));
+        self.session.has_read_secret |= label.is_secret();
+        Ok(())
+    }
+
+    pub(super) fn ensure_state(&mut self) -> Exec<Value> {
         if let Some(v) = self.session.state {
             return Ok(v);
         }
@@ -120,7 +252,7 @@ impl Vm {
             let val = match name {
                 "globalThis" => gt,
                 "state" => state,
-                _ => Self::global(name, false)?,
+                _ => Self::global(name).ok_or_else(invalid)?,
             };
             self.set(gt, Value::new(Kind::Static(name)), val)?;
         }
@@ -133,6 +265,12 @@ impl Vm {
         if name == "globalThis" {
             return self.ensure_global_this();
         }
+        if let Some(global) = self.session.global_this {
+            let key = self.text(name)?;
+            if let Some((_, value)) = self.property(global.id().ok_or_else(invalid)?, key)? {
+                return Ok(value);
+            }
+        }
         if let Some(reg) = self.session.registry {
             let key = self.text(name)?;
             let v = self.get(reg, key)?;
@@ -140,7 +278,11 @@ impl Vm {
                 return Ok(v);
             }
         }
-        Self::global(name, optional)
+        match Self::global(name) {
+            Some(value) => Ok(value),
+            None if optional => Ok(Value::UNDEFINED),
+            None => self.missing_identifier(name),
+        }
     }
     fn session_object(&mut self) -> Exec<Value> {
         if let Some(v) = self.session.registry {
@@ -201,6 +343,7 @@ impl Vm {
             let text = self.text(&item.text)?.tagged(item.label);
             let v = self.parse_value(text)?;
             self.set(state, key, v)?;
+            self.session.has_read_secret |= item.label.is_secret();
         }
         Ok(())
     }
@@ -312,11 +455,7 @@ impl Vm {
             return Err(exception("TypeError", "expected helper name"));
         }
         let name = self.heap.text(key)?;
-        if name.is_empty()
-            || name == "define"
-            || name == "state"
-            || Self::global(name, false).is_ok()
-        {
+        if name.is_empty() || name == "define" || name == "state" || Self::global(name).is_some() {
             return Err(exception("TypeError", "reserved helper name"));
         }
         let Cell::Closure { template, .. } = self.heap.get(id)? else {
@@ -362,7 +501,7 @@ impl Vm {
         let expression = self.expression(&text);
         self.bytes.release(text.capacity());
         let pc = chunk.link(expression?, &mut self.bytes)?;
-        self.bytes.push(&mut self.frames, self.frame)?;
+        self.save_frame()?;
         self.frame = Frame {
             pc,
             base: self.stack.len(),

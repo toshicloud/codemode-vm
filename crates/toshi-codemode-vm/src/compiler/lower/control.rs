@@ -8,7 +8,7 @@ impl Compiler<'_> {
                 && f.body.is_some()
             {
                 self.at(f.span);
-                self.function(f, false)?;
+                self.function(f, false, None)?;
                 let id =
                     f.id.as_ref()
                         .ok_or_else(|| self.error("missing function name"))?;
@@ -45,7 +45,11 @@ impl Compiler<'_> {
         }
         for item in &d.declarations {
             if let Some(init) = &item.init {
-                self.expr(init)?;
+                let name = match &item.id {
+                    BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                    _ => None,
+                };
+                self.initializer(init, name)?;
             } else if d.kind == VariableDeclarationKind::Var {
                 continue;
             } else {

@@ -1,5 +1,5 @@
 [graph]
-all-features = false
+all-features = true
 no-default-features = false
 
 [licenses]
@@ -10,7 +10,7 @@ allow = [
 ]
 confidence-threshold = 0.8
 exceptions = [
-    { crate = "minicbor@2.3.1", allow = ["BlueOak-1.0.0"] },
+    { crate = "minicbor", allow = ["BlueOak-1.0.0"] },
 ]
 
 [bans]

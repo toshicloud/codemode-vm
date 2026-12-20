@@ -98,6 +98,32 @@ fn lookaround_keeps_context_and_captures() -> Result<(), VmError> {
 
 #[cfg(feature = "lookaround-regex")]
 #[test]
+fn unbounded_repeats_and_delegates_have_limits() {
+    let mut pattern = "(?=a)a?".to_owned();
+    for _ in 0..11 {
+        pattern = format!("(?:{pattern})*");
+    }
+    for source in [pattern, "(?=a)".repeat(129)] {
+        assert!(
+            matches!(
+                RegexEngine::default().compile_budgeted(
+                    &source,
+                    "",
+                    &mut ByteBudget::default(),
+                    &mut FuelBudget::default()
+                ),
+                Err(VmError::Exception {
+                    kind: "RangeError",
+                    ..
+                })
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[cfg(feature = "lookaround-regex")]
+#[test]
 fn nested_counted_assertions_have_a_combined_limit() {
     assert!(matches!(
         RegexEngine::default().compile_budgeted(
@@ -139,7 +165,10 @@ fn js_empty_and_nested_character_classes_normalize_and_preserve_source() -> Resu
     let any = engine.compile_budgeted(r"a[^]*?b", "", &mut bytes, &mut fuel)?;
     assert_eq!(any.source(), r"a[^]*?b");
     assert_eq!(bytes.used(), any.charged_bytes());
-    assert_eq!(any.search_at("a\n\r\tb", 0, &mut bytes, &mut fuel)?, Some(0..5));
+    assert_eq!(
+        any.search_at("a\n\r\tb", 0, &mut bytes, &mut fuel)?,
+        Some(0..5)
+    );
     bytes.release(any.charged_bytes());
 
     let never = engine.compile_budgeted(r"[]", "", &mut bytes, &mut fuel)?;

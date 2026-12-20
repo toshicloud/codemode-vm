@@ -2,7 +2,7 @@
 use crate::{ConsoleLevel, Label};
 pub(crate) type Id = u32;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash)]
 pub(crate) enum Native {
     Console,
     CodeMode,

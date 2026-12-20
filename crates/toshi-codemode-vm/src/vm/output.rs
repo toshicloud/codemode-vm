@@ -68,7 +68,7 @@ impl Vm {
         loop {
             self.fuel.consume(1)?;
             if let Some(v) = next.take() {
-                label = label.join(v.label);
+                label = label.join(self.heap.label(v)?);
                 match v.kind {
                     Kind::Object(id) | Kind::Array(id) => {
                         // serde_json owns the returned tree and drops it recursively. Bound
@@ -100,6 +100,12 @@ impl Vm {
                                 output,
                             },
                         )?;
+                    }
+                    Kind::Host(id) => {
+                        let (projection, provenance) = self.host_projection(id)?;
+                        self.charge_projection(&projection, stack.len())?;
+                        label = label.join(provenance);
+                        result = Some(projection);
                     }
                     Kind::Date(_) => {
                         result = Some(match self.date_iso_string(v)? {
@@ -171,7 +177,8 @@ impl Vm {
                 return Ok((result.ok_or_else(invalid)?, label));
             };
             match (self.heap.get(parent.id)?, &mut parent.output) {
-                (Cell::Array(items) | Cell::Match(items, ..), JsonValue::Array(out)) => {
+                (Cell::Array(_) | Cell::Match(_), JsonValue::Array(out)) => {
+                    let items = self.heap.array(parent.id)?;
                     if let Some(value) = result.take() {
                         self.bytes.push(out, value)?;
                         parent.index += 1;
@@ -210,11 +217,50 @@ impl Vm {
         }
     }
 
+    // The host owns the projection until it crosses the result boundary.
+    // Charge its tree just as for values built by the ordinary output walk.
+    fn charge_projection(&mut self, value: &JsonValue, depth: usize) -> Exec {
+        self.fuel.consume(1)?;
+        let limit = self.config.max_call_depth.min(128);
+        match value {
+            JsonValue::Array(_) | JsonValue::Object(_) if depth >= limit => {
+                return Err(VmError::CallDepthExceeded { limit });
+            }
+            JsonValue::Array(items) => {
+                self.bytes
+                    .try_alloc(items.capacity().saturating_mul(size_of::<JsonValue>()))?;
+                for item in items {
+                    self.charge_projection(item, depth + 1)?;
+                }
+            }
+            JsonValue::Object(fields) => {
+                for (key, item) in fields {
+                    self.fuel.consume(key.len() as u64)?;
+                    self.bytes
+                        .try_alloc(2 * size_of::<(String, JsonValue)>() + key.capacity())?;
+                    self.charge_projection(item, depth + 1)?;
+                }
+            }
+            JsonValue::String(text) => {
+                self.fuel.consume(text.len() as u64)?;
+                self.bytes.try_alloc(text.capacity())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn complete(&mut self, chunk: &Chunk, v: Value) -> Exec<StepResult> {
         let (value, label) = match self.json(v) {
             Ok(pair) => pair,
-            Err(VmError::Exception { kind, message, .. }) => {
-                let error = RuntimeError::new(self.bytes.copy(kind)?, self.bytes.copy(&message)?);
+            Err(VmError::Exception {
+                kind,
+                message,
+                label,
+            }) => {
+                let mut error =
+                    RuntimeError::new(self.bytes.copy(kind)?, self.bytes.copy(&message)?);
+                error.label = label;
                 return self.report(chunk, error);
             }
             Err(e) => return Err(e),
@@ -246,39 +292,25 @@ impl Vm {
         let name = self.heap.text(kind)?;
         let text = self.heap.text(s)?;
         self.fuel.consume((name.len() + text.len()) as u64)?;
-        let error = RuntimeError::new(self.bytes.copy(name)?, self.bytes.copy(text)?);
+        let mut error = RuntimeError::new(self.bytes.copy(name)?, self.bytes.copy(text)?);
+        if let Kind::Object(id) = v.kind
+            && let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+        {
+            error.call_id = tag.call_id;
+        }
+        error.label = self
+            .heap
+            .label(v)?
+            .join(kind.label)
+            .join(msg.label)
+            .join(s.label);
         self.report(chunk, error)
     }
     fn report(&mut self, chunk: &Chunk, mut error: RuntimeError) -> Exec<StepResult> {
-        use std::fmt::Write;
-        for f in std::iter::once(&self.frame).chain(self.frames.iter().rev()) {
-            self.fuel.consume(1)?;
-            let pc = f.pc.saturating_sub(1) as usize;
-            let loc = chunk.locations.get(pc).ok_or_else(invalid)?;
-            let name = if let Kind::Function(id) = f.callee.kind {
-                let Cell::Closure { template, .. } = self.heap.get(id)? else {
-                    return Err(invalid());
-                };
-                match chunk
-                    .functions
-                    .get(*template as usize)
-                    .and_then(|f| f.name)
-                    .and_then(|i| chunk.pool.get(i as usize))
-                {
-                    Some(Constant::Text(name)) => name.as_str(),
-                    _ => "<anonymous>",
-                }
-            } else {
-                "<script>"
-            };
-            let mut line = String::new();
-            self.fuel.consume(name.len() as u64)?;
-            self.bytes.grow_string(&mut line, name.len() + 32)?;
-            write!(line, "at {name} ({}:{})", loc.line, loc.column).map_err(|_| invalid())?;
-            self.bytes.push(&mut error.stack, line)?;
-        }
+        self.capture_frames(chunk, &mut error.stack)?;
         Ok(StepResult::Failed(FailureReport {
             error,
+            resource_error: None,
             console: std::mem::take(&mut self.console),
             drain: DrainReport::default(),
             fuel_consumed: self.fuel.consumed(),
@@ -302,7 +334,8 @@ fn format_rust_regex(
     } else {
         raw_source
     };
-    let normalized = crate::regex_engine::normalize_js_pattern(raw_body, Some(bytes))?;
+    let normalized =
+        crate::regex_engine::normalize_js_pattern(raw_body, raw_flags.contains('u'), Some(bytes))?;
     let body = normalized.as_ref();
     let has_i = raw_flags.contains('i');
     let has_m = raw_flags.contains('m');

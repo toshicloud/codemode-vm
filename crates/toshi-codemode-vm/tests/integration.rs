@@ -514,6 +514,8 @@ mod arrays;
 mod callbacks;
 #[path = "integration/collections.rs"]
 mod collections;
+#[path = "integration/ifc.rs"]
+mod ifc;
 #[path = "integration/json.rs"]
 mod json;
 #[path = "integration/matching.rs"]
@@ -533,3 +535,9 @@ mod control;
 mod corpus_compile;
 #[path = "integration/date_url.rs"]
 mod date_url;
+#[path = "integration/performance.rs"]
+mod performance;
+#[path = "integration/diagnostics.rs"]
+mod diagnostics;
+#[path = "integration/policy.rs"]
+mod policy;

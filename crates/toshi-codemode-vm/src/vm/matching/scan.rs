@@ -7,6 +7,7 @@ pub(super) struct Scan {
     pub(super) global: bool,
     update: Option<Value>,
     repeat: bool,
+    sticky: bool,
     cursor: Option<usize>,
     counted: usize,
     units: usize,
@@ -17,16 +18,21 @@ impl Scan {
         let mut input = input.tagged(pattern.label);
         let mut cursor = Some(0);
         let mut update = None;
+        let mut sticky = false;
         let all = matches!(method, "String.matchAll" | "String.replaceAll");
         let exec = matches!(method, "RegExp.test" | "RegExp.exec");
         let (literal, global) = if matches!(pattern.kind, Kind::RegExp(_)) || exec {
             let (source, flags, last) = fields(&vm.heap, pattern)?;
-            let global = vm.compile_match(source, flags)?.global;
+            let parsed = vm.compile_match(source, flags)?;
+            let global = parsed.global;
+            sticky = parsed.sticky && method != "String.split";
             input = input.tagged(source.label).tagged(flags.label);
             if all && !global {
                 return Err(exception("TypeError", "global regular expression required"));
             }
-            if global && (exec || method == "String.matchAll") {
+            let single =
+                exec || (sticky && !global && matches!(method, "String.match" | "String.replace"));
+            if (global || sticky) && (single || method == "String.matchAll") {
                 let offset = vm.number(last)? as usize;
                 input = input.tagged(last.label);
                 if offset > 0 {
@@ -42,7 +48,7 @@ impl Scan {
                         }
                     }
                 }
-                if exec {
+                if single {
                     update = Some(pattern)
                 }
             } else if global
@@ -65,6 +71,7 @@ impl Scan {
             literal,
             global,
             repeat,
+            sticky,
             cursor,
             update,
             counted: 0,
@@ -87,7 +94,8 @@ impl Scan {
     pub(super) fn next(&mut self, vm: &mut Vm) -> Exec<Option<RegexMatch>> {
         vm.fuel.consume(1)?;
         let text = vm.heap.text(self.input)?;
-        let hit = match (self.cursor.take(), self.literal) {
+        let cursor = self.cursor.take();
+        let mut hit = match (cursor, self.literal) {
             (None, _) => None,
             (Some(start), Some(literal)) => {
                 let needle = vm.heap.text(literal)?;
@@ -101,13 +109,19 @@ impl Scan {
                     captures: Vec::new(),
                 })
             }
-            (Some(start), None) => vm.match_cache.0.as_ref().ok_or_else(invalid)?.exec_at(
-                text,
-                start,
-                &mut vm.bytes,
-                &mut vm.fuel,
-            )?,
+            (Some(start), None) => {
+                vm.match_cache
+                    .current()?
+                    .exec_at(text, start, &mut vm.bytes, &mut vm.fuel)?
+            }
         };
+        if self.sticky
+            && let Some(found) = &hit
+            && Some(found.start) != cursor
+        {
+            vm.bytes.release(found.charged_bytes());
+            hit = None;
+        }
         if let Some(found) = &hit
             && self.repeat
         {

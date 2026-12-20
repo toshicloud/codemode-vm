@@ -1,9 +1,10 @@
 //! Pure-Rust `URL` and `URLSearchParams` builtins with zero external crates.
 //! Enforces `ByteBudget`, `FuelBudget`, and `Label` provenance on all operations.
 use super::*;
+mod setters;
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
-// URL backing array: [protocol, hostname, port, host, pathname, hash, origin, raw_search, params].
+// URL backing array: [protocol, hostname, port, host, pathname, hash, origin, raw_search, params, has_authority].
 const U_PROTO: usize = 0;
 const U_HOSTNAME: usize = 1;
 const U_PORT: usize = 2;
@@ -13,6 +14,7 @@ const U_HASH: usize = 5;
 const U_ORIGIN: usize = 6;
 const U_RAW_SEARCH: usize = 7;
 const U_PARAMS: usize = 8;
+const U_AUTH: usize = 9;
 // URLSearchParams backing array: [owner_url, k0, v0, k1, v1, ...].
 
 fn default_port(s: &str) -> Option<&'static str> {
@@ -29,7 +31,7 @@ fn is_special(s: &str) -> bool {
 fn is_origin(s: &str) -> bool {
     matches!(s, "http" | "https" | "ws" | "wss" | "ftp")
 }
-fn hex_val(b: u8) -> Option<u8> {
+pub(super) fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -37,7 +39,7 @@ fn hex_val(b: u8) -> Option<u8> {
         _ => None,
     }
 }
-fn push_pct(out: &mut String, b: u8) {
+pub(super) fn push_pct(out: &mut String, b: u8) {
     out.push('%');
     out.push(char::from(HEX[(b >> 4) as usize]));
     out.push(char::from(HEX[(b & 15) as usize]));
@@ -83,9 +85,43 @@ fn form_decode(input: &str, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Ex
             i += 1;
         }
     }
-    let decoded = String::from_utf8_lossy(&buf).into_owned();
-    bytes.release(buf.capacity());
-    Ok(decoded)
+    // Transfer the existing charge to valid UTF-8. Invalid octets can expand
+    // to a three-byte replacement character, so budget that output separately.
+    match String::from_utf8(buf) {
+        Ok(decoded) => Ok(decoded),
+        Err(error) => {
+            let buf = error.into_bytes();
+            let mut out = String::new();
+            for chunk in buf.utf8_chunks() {
+                let replacement = if chunk.invalid().is_empty() {
+                    ""
+                } else {
+                    "�"
+                };
+                bytes.grow_string(&mut out, chunk.valid().len() + replacement.len())?;
+                out.push_str(chunk.valid());
+                out.push_str(replacement);
+            }
+            bytes.release(buf.capacity());
+            Ok(out)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn url_form_decode_cannot_underflow_budget() -> Exec {
+    let mut budget = ByteBudget::new(1024);
+    let mut fuel = FuelBudget::new(1024);
+    budget.try_alloc(64)?;
+    for (input, expected) in [("a+b%20c", "a b c"), ("%E2%9C%93", "✓"), ("%FF", "�")] {
+        let decoded = form_decode(input, &mut budget, &mut fuel)?;
+        assert_eq!(decoded, expected);
+        assert_eq!(budget.used(), 64 + decoded.capacity());
+        budget.release(decoded.capacity());
+        assert_eq!(budget.used(), 64);
+    }
+    Ok(())
 }
 
 fn clean_input(input: &str, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Exec<String> {
@@ -102,12 +138,16 @@ fn clean_input(input: &str, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Ex
     Ok(out)
 }
 
-fn split_scheme(s: &str) -> Option<(String, &str)> {
+fn split_scheme(s: &str) -> Option<(&str, &str)> {
     let b = s.as_bytes();
     if !b.first().is_some_and(u8::is_ascii_alphabetic) { return None; }
     for (i, &c) in b.iter().enumerate().skip(1) {
-        if c == b':' { return Some((s[..i].to_ascii_lowercase(), &s[i + 1..])); }
-        if !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')) { return None; }
+        if c == b':' {
+            return Some((&s[..i], &s[i + 1..]));
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')) {
+            return None;
+        }
     }
     None
 }
@@ -139,7 +179,7 @@ fn remove_dots(path: &str, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Exe
     Ok(out)
 }
 
-fn parse_authority(auth: &str, scheme: &str) -> Option<(String, String, String)> {
+fn parse_authority<'a>(auth: &'a str, scheme: &str) -> Option<(&'a str, &'a str)> {
     let hp = auth.rsplit_once('@').map_or(auth, |(_, r)| r);
     let (h_raw, p_raw) = if hp.starts_with('[') {
         let end = hp.find(']')?;
@@ -152,106 +192,241 @@ fn parse_authority(auth: &str, scheme: &str) -> Option<(String, String, String)>
     if !h_raw.starts_with('[') && h_raw.bytes().any(|b| matches!(b, b' ' | b'<' | b'>' | b'?' | b'#' | b'/' | b'\\' | b'@')) {
         return None;
     }
-    let hostname = h_raw.to_ascii_lowercase();
     let port = if p_raw.is_empty() {
-        String::new()
+        ""
     } else if p_raw.bytes().all(|b| b.is_ascii_digit()) {
-        let norm = p_raw.parse::<u16>().ok()?.to_string();
-        if default_port(scheme) == Some(norm.as_str()) { String::new() } else { norm }
+        p_raw.parse::<u16>().ok()?;
+        let digits = p_raw.trim_start_matches('0');
+        let norm = if digits.is_empty() { "0" } else { digits };
+        if default_port(scheme) == Some(norm) {
+            ""
+        } else {
+            norm
+        }
     } else {
         return None;
     };
-    let host = if port.is_empty() { hostname.clone() } else { format!("{hostname}:{port}") };
-    Some((hostname, port, host))
+    Some((h_raw, port))
 }
 
-fn encode_opt(prefix: char, raw: Option<&str>, keep: fn(u8) -> bool, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Exec<String> {
-    match raw {
-        Some(s) if !s.is_empty() => Ok(format!("{prefix}{}", encode_bytes(s, false, keep, bytes, fuel)?)),
-        _ => Ok(String::new()),
+fn join(parts: &[&str], bytes: &mut ByteBudget) -> Exec<String> {
+    let mut out = String::new();
+    for part in parts {
+        bytes.grow_string(&mut out, part.len())?;
+        out.push_str(part);
     }
+    Ok(out)
+}
+
+fn normalize_slashes(input: &str, bytes: &mut ByteBudget) -> Exec<String> {
+    let mut out = String::new();
+    bytes.try_reserve_string(&mut out, input.len())?;
+    for c in input.chars() {
+        out.push(if c == '\\' { '/' } else { c });
+    }
+    Ok(out)
+}
+
+fn encode_opt(
+    prefix: char,
+    raw: Option<&str>,
+    keep: fn(u8) -> bool,
+    bytes: &mut ByteBudget,
+    fuel: &mut FuelBudget,
+) -> Exec<String> {
+    let Some(s) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(String::new());
+    };
+    let mut out = encode_bytes(s, false, keep, bytes, fuel)?;
+    bytes.grow_string(&mut out, 1)?;
+    out.insert(0, prefix);
+    Ok(out)
 }
 
 struct ParsedUrl {
-    protocol: String, hostname: String, port: String, host: String,
-    pathname: String, search: String, hash: String, origin: String, has_auth: bool,
+    protocol: String,
+    hostname: String,
+    port: String,
+    host: String,
+    pathname: String,
+    search: String,
+    hash: String,
+    origin: String,
+    has_auth: bool,
 }
 
-fn parse_abs(input: &str, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Exec<Option<ParsedUrl>> {
+impl ParsedUrl {
+    fn capacity(&self) -> usize {
+        [
+            &self.protocol,
+            &self.hostname,
+            &self.port,
+            &self.host,
+            &self.pathname,
+            &self.hash,
+            &self.origin,
+            &self.search,
+        ]
+        .iter()
+        .map(|s| s.capacity())
+        .sum()
+    }
+}
+
+// Scratch storage is scoped to the parser. Charge only the buffers that
+// escape into the caller, including when parsing a base for a relative URL.
+fn parse_abs(
+    input: &str,
+    budget: &mut ByteBudget,
+    fuel: &mut FuelBudget,
+) -> Exec<Option<ParsedUrl>> {
+    let bytes = &mut ByteBudget::new(budget.remaining());
     let cleaned = clean_input(input, bytes, fuel)?;
     let Some((scheme, after)) = split_scheme(&cleaned) else {
-        bytes.release(cleaned.capacity());
         return Ok(None);
     };
-    let special = is_special(&scheme);
-    let owned = if special { after.replace('\\', "/") } else { after.to_owned() };
-    let res = if let Some(after_sl) = owned.strip_prefix("//") {
-        let end = after_sl.find(['/', '?', '#']).unwrap_or(after_sl.len());
-        let Some((hostname, port, host)) = parse_authority(&after_sl[..end], &scheme) else {
-            bytes.release(cleaned.capacity());
+    let mut protocol = join(&[scheme, ":"], bytes)?;
+    protocol.make_ascii_lowercase();
+    let scheme = protocol.trim_end_matches(':');
+    let special = is_special(scheme);
+    let normalized;
+    let after = if special && after.contains('\\') {
+        normalized = normalize_slashes(after, bytes)?;
+        normalized.as_str()
+    } else {
+        after
+    };
+    let mut hostname = String::new();
+    let mut port = String::new();
+    let mut host = String::new();
+    let authority = after.strip_prefix("//");
+    let rest = if let Some(tail) = authority {
+        let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        let Some((name, digits)) = parse_authority(&tail[..end], scheme) else {
             return Ok(None);
         };
-        let (bh, raw_h) = after_sl[end..].split_once('#').map_or((&after_sl[end..], None), |(b, h)| (b, Some(h)));
-        let (raw_p, raw_q) = bh.split_once('?').map_or((bh, None), |(p, q)| (p, Some(q)));
-        let norm_p = remove_dots(if raw_p.is_empty() && special { "/" } else { raw_p }, bytes, fuel)?;
-        let pathname = encode_bytes(&norm_p, false, keep_path, bytes, fuel)?;
-        bytes.release(norm_p.capacity());
-        let protocol = format!("{scheme}:");
-        let origin = if is_origin(&scheme) { format!("{protocol}//{host}") } else { String::from("null") };
-        Some(ParsedUrl {
-            protocol, hostname, port, host, pathname,
-            search: encode_opt('?', raw_q, keep_query, bytes, fuel)?,
-            hash: encode_opt('#', raw_h, keep_hash, bytes, fuel)?,
-            origin, has_auth: true,
-        })
+        hostname = bytes.copy(name)?;
+        hostname.make_ascii_lowercase();
+        port = bytes.copy(digits)?;
+        host = join(
+            &[&hostname, if port.is_empty() { "" } else { ":" }, &port],
+            bytes,
+        )?;
+        &tail[end..]
     } else if special && scheme != "file" {
-        None
+        return Ok(None);
     } else {
-        let (bh, raw_h) = owned.split_once('#').map_or((owned.as_str(), None), |(b, h)| (b, Some(h)));
-        let (raw_p, raw_q) = bh.split_once('?').map_or((bh, None), |(p, q)| (p, Some(q)));
-        Some(ParsedUrl {
-            protocol: format!("{scheme}:"),
-            hostname: String::new(), port: String::new(), host: String::new(),
-            pathname: encode_bytes(raw_p, false, keep_path, bytes, fuel)?,
-            search: encode_opt('?', raw_q, keep_query, bytes, fuel)?,
-            hash: encode_opt('#', raw_h, keep_hash, bytes, fuel)?,
-            origin: String::from("null"), has_auth: false,
-        })
+        after
     };
-    bytes.release(cleaned.capacity());
-    Ok(res)
+    let (bh, hash) = rest
+        .split_once('#')
+        .map_or((rest, None), |(b, h)| (b, Some(h)));
+    let (path, query) = bh.split_once('?').map_or((bh, None), |(p, q)| (p, Some(q)));
+    let pathname = if authority.is_some() {
+        let norm = remove_dots(
+            if path.is_empty() && special {
+                "/"
+            } else {
+                path
+            },
+            bytes,
+            fuel,
+        )?;
+        let encoded = encode_bytes(&norm, false, keep_path, bytes, fuel)?;
+        bytes.release(norm.capacity());
+        encoded
+    } else {
+        encode_bytes(path, false, keep_path, bytes, fuel)?
+    };
+    let origin = if is_origin(scheme) {
+        join(&[&protocol, "//", &host], bytes)?
+    } else {
+        bytes.copy("null")?
+    };
+    let url = ParsedUrl {
+        protocol,
+        hostname,
+        port,
+        host,
+        pathname,
+        origin,
+        has_auth: authority.is_some(),
+        search: encode_opt('?', query, keep_query, bytes, fuel)?,
+        hash: encode_opt('#', hash, keep_hash, bytes, fuel)?,
+    };
+    budget.try_alloc(url.capacity())?;
+    Ok(Some(url))
 }
 
-fn parse_url(input: &str, base: Option<&str>, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Exec<Option<ParsedUrl>> {
-    if let Some(abs) = parse_abs(input, bytes, fuel)? { return Ok(Some(abs)); }
-    let Some(base_str) = base else { return Ok(None); };
-    let Some(b) = parse_abs(base_str, bytes, fuel)? else { return Ok(None); };
+fn resolve_relative(
+    input: &str,
+    base: &ParsedUrl,
+    bytes: &mut ByteBudget,
+    fuel: &mut FuelBudget,
+) -> Exec<String> {
     let cleaned = clean_input(input, bytes, fuel)?;
-    let rel = if is_special(b.protocol.trim_end_matches(':')) { cleaned.replace('\\', "/") } else { cleaned.clone() };
-    bytes.release(cleaned.capacity());
-    let auth = if b.has_auth { "//" } else { "" };
-    let combined = if rel.is_empty() {
-        format!("{}{auth}{}{}{}", b.protocol, b.host, b.pathname, b.search)
-    } else if rel.starts_with("//") {
-        format!("{}{rel}", b.protocol)
-    } else if rel.starts_with('/') {
-        format!("{}{auth}{}{rel}", b.protocol, b.host)
-    } else if rel.starts_with('?') {
-        format!("{}{auth}{}{}{rel}", b.protocol, b.host, b.pathname)
-    } else if rel.starts_with('#') {
-        format!("{}{auth}{}{}{}{rel}", b.protocol, b.host, b.pathname, b.search)
+    let normalized;
+    let rel = if is_special(base.protocol.trim_end_matches(':')) && cleaned.contains('\\') {
+        normalized = normalize_slashes(&cleaned, bytes)?;
+        normalized.as_str()
     } else {
-        let dir = b.pathname.rfind('/').map_or("/", |i| &b.pathname[..=i]);
-        format!("{}{auth}{}{dir}{rel}", b.protocol, b.host)
+        &cleaned
     };
-    parse_abs(&combined, bytes, fuel)
+    if rel.starts_with("//") {
+        return join(&[&base.protocol, rel], bytes);
+    }
+    let auth = if base.has_auth { "//" } else { "" };
+    let (path, search) = if rel.is_empty() || rel.starts_with('#') {
+        (base.pathname.as_str(), base.search.as_str())
+    } else if rel.starts_with('/') {
+        ("", "")
+    } else if rel.starts_with('?') {
+        (base.pathname.as_str(), "")
+    } else {
+        (
+            base.pathname
+                .rfind('/')
+                .map_or("/", |i| &base.pathname[..=i]),
+            "",
+        )
+    };
+    join(
+        &[&base.protocol, auth, &base.host, path, search, rel],
+        bytes,
+    )
 }
 
+fn parse_url(
+    input: &str,
+    base: Option<&str>,
+    bytes: &mut ByteBudget,
+    fuel: &mut FuelBudget,
+) -> Exec<Option<ParsedUrl>> {
+    if let Some(abs) = parse_abs(input, bytes, fuel)? {
+        return Ok(Some(abs));
+    }
+    let Some(base_str) = base else {
+        return Ok(None);
+    };
+    let combined = {
+        let mut scratch = ByteBudget::new(bytes.remaining());
+        let Some(base) = parse_abs(base_str, &mut scratch, fuel)? else {
+            return Ok(None);
+        };
+        resolve_relative(input, &base, &mut scratch, fuel)?
+    };
+    bytes.try_alloc(combined.capacity())?;
+    let result = parse_abs(&combined, bytes, fuel);
+    bytes.release(combined.capacity());
+    result
+}
 impl Vm {
     fn parse_query_pairs(&mut self, query: &str, out: Id, label: Label) -> Exec {
         for part in query.strip_prefix('?').unwrap_or(query).split('&') {
             self.fuel.consume(1)?;
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             let (rk, rv) = part.split_once('=').unwrap_or((part, ""));
             let k = form_decode(rk, &mut self.bytes, &mut self.fuel)?;
             let v = form_decode(rv, &mut self.bytes, &mut self.fuel)?;
@@ -262,7 +437,10 @@ impl Vm {
         Ok(())
     }
     fn push_pair(&mut self, id: Id, key: Value, val: Value) -> Exec {
-        let Cell::Array(items) = self.heap.get_mut(id)? else { return Err(invalid()); };
+        self.heap.join_label(id, key.label.join(val.label))?;
+        let Cell::Array(items) = self.heap.get_mut(id)? else {
+            return Err(invalid());
+        };
         self.bytes.grow_vec(items, 2)?;
         items.push(key);
         items.push(val);
@@ -283,7 +461,8 @@ impl Vm {
     }
     pub(super) fn serialize_params(&mut self, pid: Id, base_label: Label) -> Exec<Value> {
         let len = self.heap.array(pid)?.len();
-        let (mut out, mut label) = (String::new(), base_label);
+        let params = Value::new(Kind::UrlSearchParams(pid)).tagged(base_label);
+        let (mut out, mut label) = (String::new(), self.heap.label(params)?);
         for i in (1..len).step_by(2) {
             self.fuel.consume(1)?;
             let k = *self.heap.array(pid)?.get(i).ok_or_else(invalid)?;
@@ -316,14 +495,21 @@ impl Vm {
         let Kind::Url(id) = obj.kind else { return Err(exception("TypeError", "expected URL")); };
         let search = self.url_search_value(id, obj.label)?;
         let s = self.heap.array(id)?;
-        let (proto, host, path, hash, origin) = (
-            *s.get(U_PROTO).ok_or_else(invalid)?, *s.get(U_HOST).ok_or_else(invalid)?,
-            *s.get(U_PATH).ok_or_else(invalid)?, *s.get(U_HASH).ok_or_else(invalid)?,
-            *s.get(U_ORIGIN).ok_or_else(invalid)?,
+        let (proto, host, path, hash, authority) = (
+            *s.get(U_PROTO).ok_or_else(invalid)?,
+            *s.get(U_HOST).ok_or_else(invalid)?,
+            *s.get(U_PATH).ok_or_else(invalid)?,
+            *s.get(U_HASH).ok_or_else(invalid)?,
+            *s.get(U_AUTH).ok_or_else(invalid)?,
         );
-        let auth = self.heap.text(origin)? != "null" || self.heap.text(proto)? == "file:";
-        let label = obj.label.join(proto.label).join(host.label).join(path.label)
-            .join(search.label).join(hash.label);
+        let auth = authority.kind == Kind::Bool(true) || self.heap.text(proto)? == "file:";
+        let label = obj
+            .label
+            .join(proto.label)
+            .join(host.label)
+            .join(path.label)
+            .join(search.label)
+            .join(hash.label);
         let mut out = String::new();
         for p in [self.heap.text(proto)?, if auth { "//" } else { "" },
             self.heap.text(host)?, self.heap.text(path)?, self.heap.text(search)?, self.heap.text(hash)?]
@@ -346,6 +532,7 @@ impl Vm {
     }
     fn params_view(&mut self, obj: Value, mode: u8) -> Exec<Value> {
         let Kind::UrlSearchParams(id) = obj.kind else { return Err(exception("TypeError", "expected URLSearchParams")); };
+        let obj = obj.tagged(self.heap.label(obj)?);
         let out = self.array()?.tagged(obj.label);
         for i in (1..self.heap.array(id)?.len()).step_by(2) {
             self.fuel.consume(1)?;
@@ -354,7 +541,7 @@ impl Vm {
             let item = match mode {
                 0 => k,
                 1 => v,
-                2 => { let p = self.array()?; self.append(p, k)?; self.append(p, v)?; p }
+                2 => { let p = self.array()?; self.append(p, k)?; self.append(p, v)?; p.tagged(obj.label) }
                 _ => { let a = self.array()?; self.append(a, v)?; self.append(a, k)?; self.append(a, obj)?; a }
             };
             self.append(out, item)?;
@@ -367,7 +554,11 @@ impl Vm {
             Kind::Native(Native::Builtin("URL")) if key == "canParse" => b("URL.canParse"),
             Kind::Url(id) => {
                 let s = self.heap.array(id)?;
-                let slot = |i: usize| Ok(Some(s.get(i).copied().ok_or_else(invalid)?.tagged(obj.label)));
+                let slot = |i: usize| {
+                    Ok(Some(
+                        s.get(i).copied().ok_or_else(invalid)?.tagged(obj.label),
+                    ))
+                };
                 match key {
                     "constructor" => b("URL"), "protocol" => slot(U_PROTO),
                     "hostname" => slot(U_HOSTNAME), "port" => slot(U_PORT),
@@ -401,14 +592,18 @@ impl Vm {
             "URL" | "URL.canParse" => {
                 let iv = self.stringify(a)?;
                 let mut label = iv.label;
-                let base_owned = if b.kind != Kind::Undefined {
+                let base = if b.kind != Kind::Undefined {
                     let bv = self.stringify(b)?;
                     label = label.join(bv.label);
-                    Some(self.heap.text(bv)?.to_owned())
-                } else { None };
-                let input_s = self.heap.text(iv)?.to_owned();
-                let parsed = parse_url(&input_s, base_owned.as_deref(), &mut self.bytes, &mut self.fuel)?;
+                    Some(self.heap.text(bv)?)
+                } else {
+                    None
+                };
+                let parsed = parse_url(self.heap.text(iv)?, base, &mut self.bytes, &mut self.fuel)?;
                 if method == "URL.canParse" {
+                    if let Some(u) = &parsed {
+                        self.bytes.release(u.capacity());
+                    }
                     return Ok(Value::new(Kind::Bool(parsed.is_some())).tagged(label));
                 }
                 let Some(u) = parsed else { return Err(exception("TypeError", "Invalid URL")); };
@@ -417,12 +612,17 @@ impl Vm {
                 let pid = self.make_params(uval)?;
                 self.parse_query_pairs(&u.search, pid, label)?;
                 let mut slots = Vec::new();
-                self.bytes.grow_vec(&mut slots, 9)?;
-                for part in [&u.protocol, &u.hostname, &u.port, &u.host, &u.pathname, &u.hash, &u.origin, &u.search] {
-                    slots.push(self.text(part)?.tagged(label));
+                self.bytes.grow_vec(&mut slots, 10)?;
+                for part in [
+                    u.protocol, u.hostname, u.port, u.host, u.pathname, u.hash, u.origin, u.search,
+                ] {
+                    slots.push(Value::new(Kind::Text(self.alloc(Cell::Text(part))?)).tagged(label));
                 }
                 slots.push(Value::new(Kind::UrlSearchParams(pid)).tagged(label));
-                let Cell::Array(dest) = self.heap.get_mut(uid)? else { return Err(invalid()); };
+                slots.push(Value::new(Kind::Bool(u.has_auth)));
+                let Cell::Array(dest) = self.heap.get_mut(uid)? else {
+                    return Err(invalid());
+                };
                 *dest = slots;
                 Ok(uval)
             }
@@ -434,7 +634,7 @@ impl Vm {
     }
     fn new_search_params(&mut self, init: Value) -> Exec<Value> {
         let pid = self.make_params(Value::UNDEFINED)?;
-        let out = Value::new(Kind::UrlSearchParams(pid)).tagged(init.label);
+        let out = Value::new(Kind::UrlSearchParams(pid)).tagged(self.heap.label(init)?);
         match init.kind {
             Kind::Undefined | Kind::Null => {}
             Kind::UrlSearchParams(src) => {
@@ -478,8 +678,10 @@ impl Vm {
             }
             _ => {
                 let s = self.stringify(init)?;
-                let text = self.heap.text(s)?.to_owned();
-                self.parse_query_pairs(&text, pid, s.label)?;
+                let text = self.bytes.copy(self.heap.text(s)?)?;
+                let result = self.parse_query_pairs(&text, pid, s.label);
+                self.bytes.release(text.capacity());
+                result?;
             }
         }
         Ok(out)
@@ -488,7 +690,7 @@ impl Vm {
         let Kind::UrlSearchParams(id) = receiver.kind else {
             return Err(exception("TypeError", "expected URLSearchParams"));
         };
-        let label = receiver.label;
+        let label = self.heap.label(receiver)?;
         match method {
             "URLSearchParams.keys" => self.params_view(receiver, 0),
             "URLSearchParams.values" => self.params_view(receiver, 1),
@@ -506,7 +708,7 @@ impl Vm {
                     if self.heap.text(k)? != self.heap.text(key)? { continue; }
                     let v = *self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
                     if let Some(arr) = out {
-                        self.append(arr, v)?;
+                        self.append(arr, v.tagged(rl))?;
                     } else if method == "URLSearchParams.get" {
                         return Ok(v.tagged(rl));
                     } else if fv.is_none() || self.heap.text(v)? == self.heap.text(fv.ok_or_else(invalid)?)? {
@@ -528,17 +730,21 @@ impl Vm {
                 let is_set = method == "URLSearchParams.set";
                 let v = if is_set { self.stringify(b)? } else { Value::UNDEFINED };
                 let fv = if !is_set && b.kind != Kind::Undefined {
-                    let bs = self.stringify(b)?;
-                    Some(self.heap.text(bs)?.to_owned())
-                } else { None };
-                let name = self.heap.text(k)?.to_owned();
+                    Some(self.stringify(b)?)
+                } else {
+                    None
+                };
+                self.heap.join_label(id, k.label.join(b.label).join(v.label))?;
                 let (mut found, mut i) = (false, 1);
                 while i < self.heap.array(id)?.len() {
                     self.fuel.consume(1)?;
                     let ck = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     let cv = *self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
-                    let mk = self.heap.text(ck)? == name;
-                    let mv = fv.as_deref().is_none_or(|f| self.heap.text(cv).ok() == Some(f));
+                    let mk = self.heap.text(ck)? == self.heap.text(k)?;
+                    let mv = match fv {
+                        Some(f) => self.heap.text(cv)? == self.heap.text(f)?,
+                        None => true,
+                    };
                     if mk && (is_set || mv) {
                         let Cell::Array(items) = self.heap.get_mut(id)? else { return Err(invalid()); };
                         if is_set && !found {
@@ -548,9 +754,13 @@ impl Vm {
                         } else {
                             items.drain(i..i + 2);
                         }
-                    } else { i += 2; }
+                    } else {
+                        i += 2;
+                    }
                 }
-                if is_set && !found { self.push_pair(id, k, v)?; }
+                if is_set && !found {
+                    self.push_pair(id, k, v)?;
+                }
                 self.mark_url_dirty(id)?;
                 Ok(Value::UNDEFINED)
             }

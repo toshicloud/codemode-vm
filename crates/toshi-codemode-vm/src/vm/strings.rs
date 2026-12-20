@@ -72,8 +72,13 @@ fn range_error() -> VmError {
 impl Vm {
     pub(super) fn strings_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         if obj.kind == Kind::Native(Native::String) {
-            return Ok((key == "raw")
-                .then_some(Value::new(Kind::Native(Native::Builtin("String.raw")))));
+            let name = match key {
+                "raw" => "String.raw",
+                "fromCharCode" => "String.fromCharCode",
+                "fromCodePoint" => "String.fromCodePoint",
+                _ => return Ok(None),
+            };
+            return Ok(Some(Value::new(Kind::Native(Native::Builtin(name)))));
         }
         if !obj.string() {
             return Ok(None);
@@ -165,6 +170,42 @@ impl Vm {
         receiver: Value,
         args: Id,
     ) -> Exec<Value> {
+        if matches!(method, "String.fromCharCode" | "String.fromCodePoint") {
+            let count = self.heap.array(args)?.len();
+            let mut text = String::new();
+            self.bytes.grow_string(&mut text, count.saturating_mul(4))?;
+            let mut label = Label::TRUSTED_LOCAL;
+            let mut high: Option<u32> = None;
+            for i in 0..count {
+                self.fuel.consume(1)?;
+                let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                label = label.join(self.heap.label(item)?);
+                let n = self.number(item)?;
+                let mut code = if method == "String.fromCharCode" {
+                    n.trunc().rem_euclid(65536.) as u32
+                } else if n.fract() == 0. && (0.0..=1114111.0).contains(&n) {
+                    n as u32
+                } else {
+                    return Err(exception("RangeError", "invalid code point"));
+                };
+                if let Some(h) = high.take() {
+                    if (0xdc00..=0xdfff).contains(&code) {
+                        code = 0x10000 + ((h - 0xd800) << 10) + code - 0xdc00;
+                    } else {
+                        text.push(char::REPLACEMENT_CHARACTER);
+                    }
+                }
+                if (0xd800..=0xdbff).contains(&code) {
+                    high = Some(code);
+                } else {
+                    text.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+            }
+            if high.is_some() {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+            return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(text))?)).tagged(label));
+        }
         if method == "String.raw" {
             return self.string_raw(args);
         }

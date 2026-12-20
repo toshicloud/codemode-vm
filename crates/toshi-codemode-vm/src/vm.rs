@@ -21,15 +21,18 @@ mod builtins;
 mod callbacks;
 mod collections;
 mod date;
+mod encoding;
 mod import;
+pub(crate) mod index;
 mod json;
 mod matching;
 mod numeric;
 mod objects;
 mod session;
+#[cfg(feature = "snapshots")]
 mod snapshot;
 use session::Session;
-pub use session::{BaseImage, LabelPolicy, StateEntry};
+pub use session::{BaseImage, CallPolicy, LabelPolicy, StateEntry, ToolCallPolicyRequest};
 pub(crate) mod promises;
 mod strings;
 pub(crate) mod tasks;
@@ -38,6 +41,7 @@ mod url;
 use tasks::Reply;
 mod coerce;
 mod control;
+mod diagnostics;
 mod output;
 mod properties;
 use control::{Flow, Frame, Handler};
@@ -55,30 +59,42 @@ pub const DEFAULT_MAX_CONSOLE_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone)]
 pub struct VmConfig {
     pub max_heap_bytes: usize,
+    /// Maximum source bytes in one regular expression.
+    pub max_pattern_bytes: usize,
+    /// Per-regex limit for each of the compiled program and DFA cache.
+    pub regex_size_limit: usize,
     pub max_fuel: u64,
+    /// Elapsed time in active execution slices, excluding host waits.
+    pub cpu_budget: Option<std::time::Duration>,
     pub max_call_depth: usize,
     pub max_console_bytes: usize,
     pub rng_seed: u64,
     pub clock_ms: Option<fn() -> f64>,
     pub compile: CompileOptions,
+    /// Retain the reply journal needed to snapshot suspended runs (effective when the `snapshots` feature is enabled).
+    pub record_snapshots: bool,
 }
 
 impl Default for VmConfig {
     fn default() -> Self {
         Self {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            max_pattern_bytes: crate::regex_engine::DEFAULT_MAX_PATTERN_BYTES,
+            regex_size_limit: crate::regex_engine::DEFAULT_REGEX_SIZE_LIMIT,
             max_fuel: DEFAULT_MAX_FUEL,
+            cpu_budget: None,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_console_bytes: DEFAULT_MAX_CONSOLE_BYTES,
             rng_seed: 0x544f_5348_495f_564d,
             clock_ms: None,
             compile: CompileOptions::default(),
+            record_snapshots: true,
         }
     }
 }
 
 /// Severity level for a captured `console.*` message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConsoleLevel {
     Log,
     Info,
@@ -109,6 +125,8 @@ pub struct Outcome {
 #[derive(Debug, Clone)]
 pub struct FailureReport {
     pub error: RuntimeError,
+    /// Original resource limit and counters when execution stopped during host calls.
+    pub resource_error: Option<VmError>,
     pub console: Vec<ConsoleEntry>,
     pub drain: DrainReport,
     pub fuel_consumed: u64,
@@ -135,6 +153,7 @@ pub struct Vm {
     bridge: bridge::Bridge,
     match_cache: matching::MatchCache,
     random_state: u64,
+    key_seed: std::collections::hash_map::RandomState,
     bytes: ByteBudget,
     fuel: FuelBudget,
     nursery: CallNursery,
@@ -142,6 +161,7 @@ pub struct Vm {
     console: Vec<ConsoleEntry>,
     program: Option<Program>,
     heap: Arena,
+    text_constants: Vec<Option<Id>>,
     stack: Vec<Value>,
     frames: Vec<Frame>,
     handlers: Vec<Handler>,
@@ -152,22 +172,25 @@ pub struct Vm {
 impl Vm {
     /// Creates a fresh VM with the given resource limits.
     #[must_use]
-    pub fn new(config: VmConfig) -> Self {
+    pub fn new(mut config: VmConfig) -> Self {
+        config.compile.max_heap_bytes = config.compile.max_heap_bytes.min(config.max_heap_bytes);
         let bytes = ByteBudget::new(config.max_heap_bytes);
         let fuel = FuelBudget::new(config.max_fuel);
         Self {
             session: Session::default(),
             random_state: config.rng_seed,
+            key_seed: Default::default(),
             match_cache: Default::default(),
+            regex: RegexEngine::new(config.max_pattern_bytes, config.regex_size_limit),
             config,
             bridge: bridge::Bridge::default(),
             bytes,
             fuel,
             nursery: CallNursery::new(),
-            regex: RegexEngine::default(),
             console: Vec::new(),
             program: None,
             heap: Arena::default(),
+            text_constants: Vec::new(),
             stack: Vec::new(),
             frames: Vec::new(),
             handlers: Vec::new(),
@@ -214,7 +237,7 @@ impl Vm {
     pub fn load(&mut self, program: Program) {
         self.session.begin();
         self.heap = Arena::default();
-        self.match_cache = Default::default();
+        self.match_cache.clear(&mut self.bytes);
         self.random_state = self.config.rng_seed;
         self.nursery = CallNursery::new();
         self.nursery.set_quiesce_ms(self.bridge.quiesce);
@@ -223,6 +246,7 @@ impl Vm {
             quiesce: self.bridge.quiesce,
             ..Default::default()
         };
+        self.text_constants = Vec::new();
         self.stack = Vec::new();
         self.frames = Vec::new();
         self.handlers = Vec::new();
@@ -230,6 +254,7 @@ impl Vm {
         self.console = Vec::new();
         self.console_bytes = 0;
         self.fuel = FuelBudget::new(self.config.max_fuel);
+        self.fuel.set_cpu_budget(self.config.cpu_budget);
         self.bytes = ByteBudget::new(self.config.max_heap_bytes);
         self.program = Some(program);
     }
@@ -241,6 +266,11 @@ impl Vm {
         self.fuel.set_deadline(deadline);
     }
 
+    /// Change the active execution time limit for the current run.
+    pub fn set_cpu_budget(&mut self, limit: Option<std::time::Duration>) {
+        self.fuel.set_cpu_budget(limit);
+    }
+
     /// Drive one cooperative slice. Resource errors cannot be caught by JS.
     pub fn step(&mut self) -> Exec<StepResult> {
         let mut program = self.program.take().ok_or_else(|| {
@@ -249,31 +279,16 @@ impl Vm {
         let result = if self.bridge.pending.is_some() {
             self.finish()
         } else {
-            match self
-                .prepare(&mut program.chunk)
+            self.fuel.begin_slice();
+            let slice = self.fuel.check_time()
+                .and_then(|_| self.prepare(&mut program.chunk))
                 .and_then(|_| self.run_slice(&mut program.chunk))
-            {
+                .and_then(|step| self.fuel.check_time().map(|()| step));
+            self.fuel.end_slice();
+            match slice {
                 Ok(step) => self.shutdown(step),
                 Err(error) if self.bridge.reserved > 0 => {
-                    self.bytes.release(self.bridge.reserved);
-                    let kind = match error {
-                        VmError::DeadlineExceeded => "DeadlineExceeded",
-                        VmError::FuelExhausted { .. } => "FuelExhausted",
-                        VmError::OutOfMemory { .. } => "OutOfMemory",
-                        VmError::CallDepthExceeded { .. } => "CallDepthExceeded",
-                        _ => "ExecutionError",
-                    };
-                    let report = FailureReport {
-                        error: RuntimeError::new(
-                            self.bytes.copy(kind)?,
-                            self.bytes.copy("execution stopped")?,
-                        ),
-                        console: std::mem::take(&mut self.console),
-                        drain: DrainReport::default(),
-                        fuel_consumed: self.fuel.consumed(),
-                    };
-                    self.bytes
-                        .try_alloc(self.bridge.reserved.saturating_sub(kind.len() + 17))?;
+                    let report = self.stopped(&program.chunk, error)?;
                     self.shutdown(StepResult::Failed(report))
                 }
                 Err(error) => Err(error),
@@ -287,6 +302,7 @@ impl Vm {
     }
 
     fn run_slice(&mut self, chunk: &mut Chunk) -> Exec<StepResult> {
+        self.fuel.check_time()?;
         let start = self.fuel.consumed();
         loop {
             self.fuel.consume(1)?;
@@ -302,7 +318,7 @@ impl Vm {
                         message,
                         label,
                     }) => {
-                        let v = self.exception_value(kind, message, label)?;
+                        let v = self.exception_value(chunk, kind, message, label)?;
                         if let Some(r) = self.unwind(chunk, Flow::Throw(v))? {
                             return Ok(r);
                         }
@@ -320,6 +336,11 @@ impl Vm {
                 }
                 continue;
             }
+            if let Some(out) = self.frame.executor {
+                self.stack.truncate(self.frame.base);
+                self.restore_caller(Value::new(Kind::Promise(out)))?;
+                continue;
+            }
             if let Some((out, prior)) = self.frame.callback {
                 let result = self.pop()?;
                 self.finish_callback(out, prior, Reply::ok(result))?;
@@ -332,6 +353,7 @@ impl Vm {
                 self.frame.pc = self.frame.pc.checked_add(1).ok_or_else(invalid)?;
                 op
             };
+            self.ensure_bytes(chunk, op)?;
             let flow = match self.execute(chunk, op) {
                 Ok(flow) => flow,
                 Err(VmError::Exception {
@@ -339,7 +361,7 @@ impl Vm {
                     message,
                     label,
                 }) => {
-                    let value = self.exception_value(kind, message, label)?;
+                    let value = self.exception_value(chunk, kind, message, label)?;
                     Flow::Throw(value)
                 }
                 Err(e) => return Err(e),
@@ -357,15 +379,21 @@ impl Vm {
 
     pub(super) fn exception_value(
         &mut self,
+        chunk: &Chunk,
         kind: &'static str,
         message: Cow<'static, str>,
         label: Label,
     ) -> Exec<Value> {
         let msg = match message {
             Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
-            Cow::Owned(s) => self.text(&s)?.tagged(label),
+            Cow::Owned(s) => {
+                self.fuel.consume(s.len() as u64)?;
+                self.bytes.try_alloc(s.capacity())?;
+                Value::new(Kind::Text(self.alloc(Cell::Text(s))?)).tagged(label)
+            }
         };
-        self.make_error(kind, msg).map(|v| v.tagged(label))
+        self.make_error(Some(chunk), kind, msg)
+            .map(|v| v.tagged(label))
     }
 
     fn push(&mut self, v: Value) -> Exec {
@@ -401,7 +429,7 @@ impl Vm {
         match op {
             Constant(i) => {
                 let v = match chunk.pool.get(i as usize).ok_or_else(invalid)? {
-                    crate::bytecode::Constant::Text(s) => self.text(s)?,
+                    crate::bytecode::Constant::Text(s) => self.intern_text(i as usize, s)?,
                     crate::bytecode::Constant::Number(n) => Value::number(*n),
                 };
                 self.push(v)?;

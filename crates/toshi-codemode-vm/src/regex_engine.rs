@@ -28,10 +28,11 @@ pub struct RegexFlags {
     pub multiline: bool,
     pub dot_all: bool,
     pub unicode: bool,
+    pub sticky: bool,
 }
 
 impl RegexFlags {
-    /// Parses a JS flags string (`g`, `i`, `m`, `s`, `u`).
+    /// Parses a JS flags string (`g`, `i`, `m`, `s`, `u`, `y`).
     pub fn parse(raw: &str) -> Result<Self, VmError> {
         let mut flags = Self::default();
         for ch in raw.chars() {
@@ -41,6 +42,7 @@ impl RegexFlags {
                 'm' if !flags.multiline => flags.multiline = true,
                 's' if !flags.dot_all => flags.dot_all = true,
                 'u' if !flags.unicode => flags.unicode = true,
+                'y' if !flags.sticky => flags.sticky = true,
                 other => {
                     return Err(VmError::Regex(format!(
                         "invalid or duplicate regex flag `{other}`"
@@ -124,7 +126,7 @@ impl RegexEngine {
             )));
         }
         let flags = RegexFlags::parse(flags_raw)?;
-        let normalized = normalize_js_pattern(pattern, None)?;
+        let normalized = normalize_js_pattern(pattern, flags.unicode, None)?;
         let inner = self
             .linear(normalized.as_ref(), flags)
             .map_err(|err| VmError::Regex(err.to_string()))?;

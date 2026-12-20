@@ -56,7 +56,7 @@ struct Suspended {
 pub(crate) struct Tasks {
     pub(super) idle: bool,
     pub(super) waiting: Vec<Reaction>,
-    ready: Vec<(Reaction, Reply)>,
+    pub(super) ready: Vec<(Reaction, Reply)>,
     head: usize,
     suspended: Vec<Option<Suspended>>,
     pub(super) rejections: Vec<Id>,
@@ -119,9 +119,8 @@ impl Vm {
     pub(super) fn enqueue(&mut self, r: Reaction, reply: Reply) -> Exec {
         self.bytes.push(&mut self.heap.tasks.ready, (r, reply))
     }
-    fn restore_caller(&mut self, v: Value) -> Exec {
+    pub(super) fn restore_caller(&mut self, v: Value) -> Exec {
         if let Some(caller) = self.frames.pop() {
-            self.stack.truncate(self.frame.base);
             self.frame = caller;
             self.push(v)?;
         } else {
@@ -133,7 +132,8 @@ impl Vm {
     pub(super) fn pause(&mut self) -> Exec {
         let v = self.pop()?;
         let source = self.as_promise(v)?;
-        let mut frame = self.frame;
+        let mut frame = std::mem::take(&mut self.frame);
+        let output = frame.output;
         let mut operands = Vec::new();
         let mut handlers = Vec::new();
         let base = frame.base;
@@ -169,20 +169,18 @@ impl Vm {
             slots.len() - 1
         };
         self.subscribe(source, Action::Resume(index))?;
-        if let Some(out) = frame.output {
+        if let Some(out) = output {
             self.link(out, source)?;
         }
-        self.restore_caller(
-            frame
-                .output
-                .map_or(Value::UNDEFINED, |id| Value::new(Kind::Promise(id))),
-        )
+        self.restore_caller(output.map_or(Value::UNDEFINED, |id| Value::new(Kind::Promise(id))))
     }
     pub(super) fn finish_async(&mut self, out: Id, reply: Reply) -> Exec {
         self.resolve(out, reply)?;
+        self.stack.truncate(self.frame.base);
         self.restore_caller(Value::new(Kind::Promise(out)))
     }
     pub(super) fn finish_callback(&mut self, out: Id, prior: Option<Reply>, reply: Reply) -> Exec {
+        self.stack.truncate(self.frame.base);
         self.frame = Frame::default();
         self.heap.tasks.idle = true;
         if !reply.rejected
@@ -285,7 +283,7 @@ impl Vm {
                             label,
                         } = e
                         {
-                            let reason = self.exception_value(kind, message, label)?;
+                            let reason = self.exception_value(chunk, kind, message, label)?;
                             self.finish_callback(out, None, Reply::err(reason))?;
                         } else {
                             return Err(e);

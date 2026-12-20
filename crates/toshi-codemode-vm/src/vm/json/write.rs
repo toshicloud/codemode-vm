@@ -173,6 +173,19 @@ impl Writer {
         )
     }
 
+    // Feed the projection back into the regular JSON walk so nested fields,
+    // replacers, spacing and escaping follow the same rules as JS values.
+    pub fn project(&mut self, vm: &mut Vm, value: Value) -> Exec<Value> {
+        let value = if let Kind::Host(id) = value.kind {
+            let (projection, label) = vm.host_projection(id)?;
+            vm.import_json(&projection, value.label.join(label))?
+        } else {
+            value
+        };
+        self.result = self.result.tagged(vm.heap.label(value)?);
+        Ok(value)
+    }
+
     pub fn value(&mut self, vm: &mut Vm, v: Value) -> Exec {
         match v.kind {
             Kind::Static(_) | Kind::Text(_) => self.quote(vm, v),

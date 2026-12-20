@@ -1,7 +1,7 @@
 use serde_json::json;
-use toshi_codemode_vm::{
-    BaseImage, EffectClass, Label, StepResult, Vm, VmConfig, VmError, compile_script,
-};
+use toshi_codemode_vm::{BaseImage, EffectClass, Label, StepResult, Vm, compile_script};
+#[cfg(feature = "snapshots")]
+use toshi_codemode_vm::{VmConfig, VmError};
 
 fn load(vm: &mut Vm, source: &str) {
     vm.load(compile_script(source, &Default::default()).unwrap());
@@ -71,6 +71,52 @@ fn policy_veto_is_before_registration() {
     assert_eq!(out.drain.entries.len(), 1);
 }
 
+#[cfg(feature = "snapshots")]
+#[test]
+fn detailed_rejections_survive_replay() {
+    let mut vm = Vm::new(VmConfig::default());
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    load(
+        &mut vm,
+        "try { await tools.read() } catch(e) { return [e.kind,e.meter,e.step,await tools.read()] }",
+    );
+    let StepResult::Suspended(w) = drive(&mut vm) else {
+        panic!()
+    };
+    vm.reject_with_detail(
+        w.to_dispatch[0].id,
+        "limit",
+        "full",
+        Some("bytes"),
+        Some("fetch"),
+    )
+    .unwrap();
+    let StepResult::Suspended(w) = drive(&mut vm) else {
+        panic!()
+    };
+    let mut restored = Vm::restore(&vm.snapshot().unwrap(), VmConfig::default()).unwrap();
+    restored
+        .resume(w.to_dispatch[0].id, json!(1), Label::TRUSTED_LOCAL)
+        .unwrap();
+    assert_eq!(
+        result(&mut restored).value,
+        json!(["limit", "bytes", "fetch", 1])
+    );
+}
+
+#[test]
+fn shorthand_helpers_reload_as_standalone_functions() {
+    let mut vm = Vm::new(Default::default());
+    load(
+        &mut vm,
+        "const o={foo(x){return x+1},async bar(x){return x+2}}; codemode.define('foo',o.foo); codemode.define('bar',o.bar)",
+    );
+    result(&mut vm);
+    load(&mut vm, "return [foo(1),await bar(1)]");
+    assert_eq!(result(&mut vm).value, json!([2, 3]));
+}
+
+#[cfg(feature = "snapshots")]
 #[test]
 fn idle_snapshot_preserves_helper_source_and_state() {
     let mut vm = Vm::new(VmConfig::default());
@@ -86,6 +132,7 @@ fn idle_snapshot_preserves_helper_source_and_state() {
     assert_eq!(result(&mut other).value, json!([10, 14]));
 }
 
+#[cfg(feature = "snapshots")]
 #[test]
 fn suspended_snapshot_restores_continuation_without_redispatch() {
     let mut vm = Vm::new(VmConfig::default());
@@ -118,6 +165,7 @@ fn suspended_snapshot_restores_continuation_without_redispatch() {
     assert_eq!(out.value, json!(42));
     assert_eq!(out.console.len(), 1);
 }
+#[cfg(feature = "snapshots")]
 #[test]
 fn snapshot_truncation_and_version_are_rejected() {
     let mut bytes = BaseImage::default().spawn().snapshot().unwrap();

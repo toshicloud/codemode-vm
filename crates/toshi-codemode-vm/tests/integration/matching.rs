@@ -18,6 +18,45 @@ fn run(src: &str) -> Value {
 }
 
 #[test]
+fn sticky_cursor_and_named_groups() {
+    assert_eq!(
+        run(r#"
+        const r = /(?<name>[a-z]+)(?<suffix>\d+)?/y;
+        const miss = r.test("!abc");
+        r.lastIndex = 1;
+        const m = r.exec("!abc");
+        const end = r.lastIndex;
+        const failed = r.exec("!abc");
+        return [r.sticky, miss, end, failed, r.lastIndex, m.groups.name,
+                Object.hasOwn(m.groups,"suffix"), m.groups.suffix, m.index, m.input];
+    "#),
+        json!([true, false, 4, null, 0, "abc", true, null, 1, "!abc"])
+    );
+    assert_eq!(
+        run(r#"return 'abc'.replace(/(?<a>b)/, '$<a>:$<missing>')"#),
+        json!("ab:c")
+    );
+    assert_eq!(
+        run(r#"return 'abc'.replace(/(?<a>b)/, (s,x,i,v,g)=>g.a+i+v)"#),
+        json!("ab1abcc")
+    );
+}
+
+#[test]
+fn named_groups_and_bound_args_survive_collection() {
+    assert_eq!(
+        run(r#"
+        const groups = /(?<key>[a-z]+)/.exec('abc');
+        function sum(a,b) { return this.n+a.k+b }
+        const add = sum.bind({n:1}, {k:2});
+        for (let i=0; i<5000; i++) { const junk=[i, i+1]; }
+        return [groups.groups.key, add(3)]
+    "#),
+        json!(["abc", 6])
+    );
+}
+
+#[test]
 fn regexp_state_and_utf16_positions() {
     assert_eq!(
         run(
@@ -359,7 +398,7 @@ fn regex_syntax_errors_surface_reason_and_preserve_taint() {
     let msgs = run(r#"
         const out = [];
         try { new RegExp("foo[bar"); } catch (e) { out.push([e.name, e.message]); }
-        try { new RegExp("abc", "y"); } catch (e) { out.push([e.name, e.message]); }
+        try { new RegExp("abc", "yy"); } catch (e) { out.push([e.name, e.message]); }
         return out;
     "#);
     let arr = msgs.as_array().expect("array");

@@ -3,7 +3,7 @@
 //! This also permits nested native algorithms and async mapper functions.
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) struct Driver {
     name: &'static str,
     source: Value,
@@ -13,12 +13,23 @@ pub(super) struct Driver {
     index: usize,
     end: usize,
     current: Value,
+    // Preserve the decisions made by earlier callbacks, including a final
+    // miss or an empty filtered result, across suspension and short circuits.
+    label: Label,
     waiting: bool,
     plan: Value,
-    cursor: usize,
+    merge: Merge,
 }
+#[derive(Debug, Default)]
+struct Merge {
+    width: usize,
+    start: usize,
+    left: usize,
+    right: usize,
+}
+
 impl Driver {
-    pub(super) fn trace(self, heap: &mut Arena) -> Exec {
+    pub(super) fn trace(&self, heap: &mut Arena) -> Exec {
         for v in [
             self.source,
             self.output,
@@ -61,10 +72,21 @@ impl Vm {
             }
             "Array.from" if b.kind != Kind::Undefined => true,
             "Object.groupBy" => true,
-            "Array.map" | "Array.filter" | "Array.find" | "Array.findIndex"
-            | "Array.findLast" | "Array.findLastIndex" | "Array.forEach" | "Array.flatMap"
-            | "Array.reduce" | "Array.reduceRight" | "Array.every" | "Array.some"
-            | "Map.forEach" | "Set.forEach" | "URLSearchParams.forEach" => false,
+            "Array.map"
+            | "Array.filter"
+            | "Array.find"
+            | "Array.findIndex"
+            | "Array.findLast"
+            | "Array.findLastIndex"
+            | "Array.forEach"
+            | "Array.flatMap"
+            | "Array.reduce"
+            | "Array.reduceRight"
+            | "Array.every"
+            | "Array.some"
+            | "Map.forEach"
+            | "Set.forEach"
+            | "URLSearchParams.forEach" => false,
             "Array.sort" | "Array.toSorted" if a.kind != Kind::Undefined => false,
             _ => return Ok(false),
         };
@@ -81,9 +103,10 @@ impl Vm {
             index: 0,
             end: 0,
             current: Value::UNDEFINED,
+            label: Label::TRUSTED_LOCAL,
             waiting: false,
             plan: Value::UNDEFINED,
-            cursor: 0,
+            merge: Merge::default(),
         };
         match method {
             "JSON.parse" | "JSON.stringify" => {
@@ -121,24 +144,43 @@ impl Vm {
             "Array.sort" | "Array.toSorted" => {
                 let to_sorted = method == "Array.toSorted";
                 d.this = Value::UNDEFINED;
-                d.plan = if to_sorted { Value::UNDEFINED } else { receiver };
+                d.plan = if to_sorted {
+                    Value::UNDEFINED
+                } else {
+                    receiver
+                };
                 let Kind::Array(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected array"));
                 };
-                let copy = self.array()?.tagged(receiver.label);
-                for i in 0..self.heap.array(id)?.len() {
-                    self.fuel.consume(1)?;
-                    let value = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
-                    let value = if to_sorted && value.kind == Kind::Hole {
-                        Value::UNDEFINED
-                    } else {
-                        value
-                    };
-                    self.append(copy, value)?;
+                d.source = self.array()?.tagged(self.heap.label(receiver)?);
+                d.output = self.array()?;
+                // Snapshot both buffers with the same stable undefined/hole tail.
+                // Neither the comparator nor subsequent swaps touch that tail.
+                for rank in 0..3 {
+                    for i in 0..self.heap.array(id)?.len() {
+                        self.fuel.consume(1)?;
+                        let value = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                        let bucket = match value.kind {
+                            Kind::Undefined => 1,
+                            Kind::Hole => 2,
+                            _ => 0,
+                        };
+                        if rank == bucket {
+                            let value = if to_sorted && bucket == 2 {
+                                Value::UNDEFINED.tagged(value.label)
+                            } else {
+                                value
+                            };
+                            self.append(d.source, value)?;
+                            self.append(d.output, value)?;
+                        }
+                    }
+                    if rank == 0 {
+                        d.end = self.heap.array(d.source.id().ok_or_else(invalid)?)?.len();
+                    }
                 }
-                d.source = copy;
-                d.index = 1;
-                d.cursor = 1;
+                d.merge.width = 1;
+                d.merge.right = 1;
             }
             _ => {}
         }
@@ -146,24 +188,33 @@ impl Vm {
             let Kind::Array(src) = d.source.kind else {
                 return Err(exception("TypeError", "expected array"));
             };
-            d.end = self.heap.array(src)?.len();
+            if d.merge.width == 0 {
+                d.end = self.heap.array(src)?.len();
+            }
+            if method.starts_with("Array.") {
+                d.label = self
+                    .heap
+                    .label(d.source)?
+                    .join(d.output.label)
+                    .join(callback.label);
+            }
         }
-        self.bytes.push(&mut self.frames, self.frame)?;
+        let pc = self.frame.pc;
+        self.bytes.try_alloc(size_of::<Driver>())?;
+        self.save_frame()?;
         self.frame = Frame {
-            driver: Some(d),
+            driver: Some(Box::new(d)),
             base: self.stack.len(),
-            pc: self.frame.pc,
+            pc,
             ..Default::default()
         };
         Ok(true)
     }
-    fn request_callback(&mut self, chunk: &Chunk, mut d: Driver, args: Value) -> Exec<Flow> {
+    fn request_callback(&mut self, d: &mut Driver, args: Value) -> Exec<Flow> {
         d.waiting = true;
-        self.frame.driver = Some(d);
         self.push(d.this)?;
         self.push(d.callback)?;
         self.push(args)?;
-        self.call(chunk)?;
         Ok(Flow::Normal)
     }
     fn callback_args(&mut self, items: &[Value]) -> Exec<Value> {
@@ -175,6 +226,17 @@ impl Vm {
     }
     pub(super) fn tick(&mut self, chunk: &Chunk) -> Exec<Flow> {
         let mut d = self.frame.driver.take().ok_or_else(invalid)?;
+        let flow = self.tick_driver(&mut d);
+        let invoke = d.waiting;
+        // Restore ownership even on errors. Unwind releases the charge once.
+        self.frame.driver = Some(d);
+        let flow = flow?;
+        if invoke {
+            self.call(chunk)?;
+        }
+        Ok(flow)
+    }
+    fn tick_driver(&mut self, d: &mut Driver) -> Exec<Flow> {
         let answer = if d.waiting {
             d.waiting = false;
             Some(self.pop()?)
@@ -186,19 +248,32 @@ impl Vm {
                 Ok(result) => Ok(Flow::Return(result)),
                 Err((holder, args)) => {
                     d.this = holder;
-                    self.request_callback(chunk, d, args)
+                    self.request_callback(d, args)
                 }
             };
         }
         if matches!(d.name, "Array.sort" | "Array.toSorted") {
-            return self.sort_tick(chunk, d, answer);
+            return self.sort_tick(d, answer);
         }
         if let Some(result) = answer {
+            if d.name.starts_with("Array.") {
+                d.label = d.label.join(self.heap.label(result)?);
+            }
             match d.name {
-                "Array.map" | "Array.flatMap" | "Array.from" | "String.replace"
-                | "String.replaceAll" => self.append(d.output, result)?,
-                "Array.filter" if self.truthy(result)? => self.append(d.output, d.current)?,
-                "Array.reduce" | "Array.reduceRight" => d.output = result,
+                "Array.map" | "Array.from" => {
+                    let label = self
+                        .heap
+                        .label(d.current)?
+                        .join(d.source.label)
+                        .join(d.callback.label);
+                    self.append(d.output, result.tagged(label))?;
+                }
+                "Array.flatMap" => self.append(d.output, result.tagged(d.label))?,
+                "String.replace" | "String.replaceAll" => self.append(d.output, result)?,
+                "Array.filter" if self.truthy(result)? => {
+                    self.append(d.output, d.current.tagged(d.label))?
+                }
+                "Array.reduce" | "Array.reduceRight" => d.output = result.tagged(d.label),
                 "Object.groupBy" => {
                     let key = self.stringify(result)?;
                     let existing = self.get(d.output, key)?;
@@ -212,29 +287,36 @@ impl Vm {
                     self.append(group, d.current)?;
                 }
                 "Array.find" | "Array.findLast" if self.truthy(result)? => {
-                    return Ok(Flow::Return(d.current));
+                    return Ok(Flow::Return(d.current.tagged(d.label)));
                 }
                 "Array.findIndex" if self.truthy(result)? => {
-                    return Ok(Flow::Return(Value::number((d.index - 1) as f64)));
+                    return Ok(Flow::Return(
+                        Value::number((d.index - 1) as f64).tagged(d.label),
+                    ));
                 }
                 "Array.findLastIndex" if self.truthy(result)? => {
-                    return Ok(Flow::Return(Value::number((d.end - d.index) as f64)));
+                    return Ok(Flow::Return(
+                        Value::number((d.end - d.index) as f64).tagged(d.label),
+                    ));
                 }
                 "Array.every" if !self.truthy(result)? => {
-                    return Ok(Flow::Return(
-                        Value::new(Kind::Bool(false)).tagged(result.label),
-                    ));
+                    return Ok(Flow::Return(Value::new(Kind::Bool(false)).tagged(d.label)));
                 }
                 "Array.some" if self.truthy(result)? => {
-                    return Ok(Flow::Return(
-                        Value::new(Kind::Bool(true)).tagged(result.label),
-                    ));
+                    return Ok(Flow::Return(Value::new(Kind::Bool(true)).tagged(d.label)));
                 }
                 _ => {}
             }
         }
         if d.index >= d.end {
             let result = match d.name {
+                // The aggregate stays on the backing array for length and
+                // serialization; selection by index uses just that entry.
+                "Array.map" | "Array.from" => {
+                    self.heap
+                        .join_label(d.output.id().ok_or_else(invalid)?, d.label)?;
+                    return Ok(Flow::Return(d.output.tagged(d.source.label)));
+                }
                 "Array.flatMap" => self.array_flat(d.output, 1)?,
                 "Array.findIndex" | "Array.findLastIndex" => Value::number(-1.),
                 "Array.every" | "Array.some" => Value::new(Kind::Bool(d.name == "Array.every")),
@@ -244,7 +326,7 @@ impl Vm {
                 "String.replace" | "String.replaceAll" => self.matching_finish(d.plan, d.output)?,
                 _ => d.output,
             };
-            return Ok(Flow::Return(result));
+            return Ok(Flow::Return(result.tagged(d.label)));
         }
         let index = if matches!(
             d.name,
@@ -261,6 +343,10 @@ impl Vm {
             .get(index)
             .copied()
             .unwrap_or(Value::new(Kind::Hole));
+        let v = v.tagged(d.source.label);
+        if d.name.starts_with("Array.") {
+            d.label = d.label.join(self.heap.label(v)?);
+        }
         if v.kind == Kind::Hole
             && !matches!(
                 d.name,
@@ -270,7 +356,6 @@ impl Vm {
             if d.name == "Array.map" {
                 self.append(d.output, v)?;
             }
-            self.frame.driver = Some(d);
             return Ok(Flow::Normal);
         }
         d.current = if v.kind == Kind::Hole {
@@ -282,7 +367,6 @@ impl Vm {
         let args = match d.name {
             "Array.reduce" | "Array.reduceRight" if d.output.kind == Kind::Hole => {
                 d.output = v;
-                self.frame.driver = Some(d);
                 return Ok(Flow::Normal);
             }
             "Array.reduce" | "Array.reduceRight" => {
@@ -296,65 +380,65 @@ impl Vm {
             "Array.from" | "Object.groupBy" => self.callback_args(&[d.current, i])?,
             _ => self.callback_args(&[d.current, i, d.source])?,
         };
-        self.request_callback(chunk, d, args)
+        self.request_callback(d, args)
     }
-    // Stable insertion sort on a snapshot. Mutations from the comparator
-    // cannot invalidate indices; each comparison passes through the scheduler.
-    fn sort_tick(&mut self, chunk: &Chunk, mut d: Driver, answer: Option<Value>) -> Exec<Flow> {
+    // Each tick emits one element or starts one comparison. Both runs and
+    // both buffers remain rooted while the callback is executing.
+    fn sort_tick(&mut self, d: &mut Driver, answer: Option<Value>) -> Exec<Flow> {
         let id = d.source.id().ok_or_else(invalid)?;
-        if d.index >= d.end {
-            if d.name == "Array.toSorted" {
-                return Ok(Flow::Return(d.source));
-            }
-            let dest = d.plan.id().ok_or_else(invalid)?;
-            for i in 0..d.end {
+        let m = &mut d.merge;
+        if m.width >= d.end {
+            let Some(dest) = d.plan.id() else {
+                return Ok(Flow::Return(d.source.tagged(d.label)));
+            };
+            for i in 0..self.heap.array(id)?.len() {
                 self.fuel.consume(1)?;
                 let value = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
-                if i >= self.heap.array(dest)?.len() {
-                    self.append(d.plan, value)?;
+                if let Some(slot) = self.heap.array_mut(dest)?.get_mut(i) {
+                    *slot = value.tagged(d.label);
                 } else {
-                    let (Cell::Array(items) | Cell::Match(items, ..)) = self.heap.get_mut(dest)?
-                    else {
-                        return Err(invalid());
-                    };
-                    *items.get_mut(i).ok_or_else(invalid)? = value;
+                    self.append(d.plan, value.tagged(d.label))?;
                 }
             }
-            return Ok(Flow::Return(d.plan));
+            self.heap.join_label(dest, d.label)?;
+            return Ok(Flow::Return(d.plan.tagged(d.label)));
         }
-        let swap = if let Some(v) = answer {
+        let mid = (m.start + m.width).min(d.end);
+        let end = (mid + m.width).min(d.end);
+        let right = if let Some(v) = answer {
+            d.label = d.label.join(self.heap.label(v)?);
             self.number(v)? > 0.
-        } else if d.cursor == 0 {
+        } else if m.left == mid {
+            true
+        } else if m.right >= end {
             false
         } else {
             let items = self.heap.array(id)?;
-            let lhs = *items.get(d.cursor - 1).ok_or_else(invalid)?;
-            let rhs = *items.get(d.cursor).ok_or_else(invalid)?;
-            let rank = |v: Value| match v.kind {
-                Kind::Hole => 2,
-                Kind::Undefined => 1,
-                _ => 0,
-            };
-            if rank(lhs) == 0 && rank(rhs) == 0 {
-                let args = self.callback_args(&[lhs, rhs])?;
-                return self.request_callback(chunk, d, args);
-            }
-            rank(lhs) > rank(rhs)
+            let lhs = *items.get(m.left).ok_or_else(invalid)?;
+            let rhs = *items.get(m.right).ok_or_else(invalid)?;
+            let args = self.callback_args(&[lhs, rhs])?;
+            return self.request_callback(d, args);
         };
-        if swap {
-            let Cell::Array(items) = self.heap.get_mut(id)? else {
-                return Err(invalid());
-            };
-            if d.cursor == 0 || d.cursor >= items.len() {
-                return Err(invalid());
+        let cursor = if right { &mut m.right } else { &mut m.left };
+        let value = *self.heap.array(id)?.get(*cursor).ok_or_else(invalid)?;
+        *cursor += 1;
+        let dest = d.output.id().ok_or_else(invalid)?;
+        *self
+            .heap
+            .array_mut(dest)?
+            .get_mut(d.index)
+            .ok_or_else(invalid)? = value;
+        d.index += 1;
+        if d.index == end {
+            if end == d.end {
+                std::mem::swap(&mut d.source, &mut d.output);
+                m.width *= 2;
+                d.index = 0;
             }
-            items.swap(d.cursor - 1, d.cursor);
-            d.cursor -= 1;
-        } else {
-            d.index += 1;
-            d.cursor = d.index;
+            m.start = d.index;
+            m.left = m.start;
+            m.right = m.start + m.width;
         }
-        self.frame.driver = Some(d);
         Ok(Flow::Normal)
     }
 }
