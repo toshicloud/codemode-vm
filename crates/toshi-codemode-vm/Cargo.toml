@@ -11,7 +11,13 @@ keywords = ["javascript", "vm", "sandbox", "oxc", "agent"]
 categories = ["compilers", "development-tools", "wasm"]
 publish = true
 
+[features]
+indirect-eval = []
+lookaround-regex = ["dep:fancy-regex"]
+
 [dependencies]
+minicbor = "=2.3.1"
+fancy-regex = { version = "0.21", optional = true, default-features = false, features = ["std", "unicode", "perf"] }
 indexmap.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
@@ -22,6 +28,7 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zmij_ecma = "1"
 
 [lints]
 workspace = true

@@ -1,0 +1,528 @@
+//! Synchronous Array builtins. Preserve holes except when reading through an iterator.
+use super::*;
+
+fn read_item(value: Value) -> Value {
+    if value.kind == Kind::Hole {
+        Value::UNDEFINED
+    } else {
+        value
+    }
+}
+
+fn relative(n: f64, len: usize) -> Option<usize> {
+    let n = n.trunc();
+    if n < 0. {
+        len.checked_sub((-n) as usize)
+    } else {
+        Some(n as usize)
+    }
+}
+
+impl Vm {
+    pub(super) fn arrays_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
+        let name = match obj.kind {
+            Kind::Native(Native::Array) => match key {
+                "from" => "Array.from",
+                "of" => "Array.of",
+                "isArray" => "Array.isArray",
+                _ => return Ok(None),
+            },
+            Kind::Array(_) => match key {
+                "at" => "Array.at",
+                "includes" => "Array.includes",
+                "indexOf" => "Array.indexOf",
+                "lastIndexOf" => "Array.lastIndexOf",
+                "slice" => "Array.slice",
+                "splice" => "Array.splice",
+                "concat" => "Array.concat",
+                "join" => "Array.join",
+                "pop" => "Array.pop",
+                "shift" => "Array.shift",
+                "unshift" => "Array.unshift",
+                "reverse" => "Array.reverse",
+                "toReversed" => "Array.toReversed",
+                "toSorted" => "Array.toSorted",
+                "toSpliced" => "Array.toSpliced",
+                "with" => "Array.with",
+                "copyWithin" => "Array.copyWithin",
+                "fill" => "Array.fill",
+                "sort" => "Array.sort",
+                "flat" => "Array.flat",
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(Value::new(Kind::Native(Native::Builtin(name)))))
+    }
+
+    pub(super) fn arrays_call(
+        &mut self,
+        method: &'static str,
+        receiver: Value,
+        args: Id,
+    ) -> Exec<Value> {
+        let values = self.heap.array(args)?;
+        let argc = values.len();
+        let arg = |i: usize| values.get(i).copied().unwrap_or(Value::UNDEFINED);
+        let (a, b, c) = (arg(0), arg(1), arg(2));
+        match method {
+            "Array.of" => return Ok(Value::new(Kind::Array(args))),
+            "Array.isArray" => {
+                return Ok(Value::new(Kind::Bool(matches!(a.kind, Kind::Array(_)))).tagged(a.label));
+            }
+            "Array.from" if b.kind == Kind::Undefined => return self.array_from(a),
+            "Array.from" => return Err(exception("TypeError", "expected mapping function")),
+            _ => {}
+        }
+        let Kind::Array(id) = receiver.kind else {
+            return Err(exception("TypeError", "expected array"));
+        };
+        let len = self.heap.array(id)?.len();
+        let result = match method {
+            "Array.at" => {
+                let index = relative(self.number(a)?, len);
+                let items = self.heap.array(id)?;
+                read_item(
+                    index
+                        .and_then(|i| items.get(i))
+                        .copied()
+                        .unwrap_or(Value::UNDEFINED),
+                )
+                .tagged(a.label)
+            }
+            "Array.includes" | "Array.indexOf" | "Array.lastIndexOf" => {
+                self.array_search(id, method, a, if argc > 1 { Some(b) } else { None })?
+            }
+            "Array.slice" => {
+                let start = self.array_bound(a, len, 0)?;
+                let end = self.array_bound(b, len, len)?;
+                let out = self.array()?;
+                self.array_copy(out, id, start..end)?;
+                out.tagged(a.label.join(b.label))
+            }
+            "Array.splice" => {
+                let start = self.array_bound(a, len, 0)?;
+                let count = match argc {
+                    0 => 0,
+                    1 => len - start,
+                    _ => (self.number(b)? as usize).min(len - start),
+                };
+                let removed = self.array()?;
+                self.array_copy(removed, id, start..start + count)?;
+                self.array_replace(receiver, args, 2, start, count)?;
+                removed.tagged(a.label.join(b.label))
+            }
+            "Array.concat" => {
+                let out = self.array()?;
+                self.array_copy(out, id, 0..len)?;
+                self.fuel.consume(argc as u64)?;
+                for i in 0..argc {
+                    let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    if let Kind::Array(src) = v.kind {
+                        self.array_copy(out, src, 0..self.heap.array(src)?.len())?;
+                    } else {
+                        self.append(out, v)?;
+                    }
+                }
+                out
+            }
+            "Array.pop" | "Array.shift" => {
+                let items = self.array_items_mut(id)?;
+                if method == "Array.pop" {
+                    read_item(items.pop().unwrap_or(Value::UNDEFINED))
+                } else if items.is_empty() {
+                    Value::UNDEFINED
+                } else {
+                    self.fuel.consume(len as u64)?;
+                    read_item(self.array_items_mut(id)?.remove(0))
+                }
+            }
+            "Array.unshift" => {
+                self.array_replace(receiver, args, 0, 0, 0)?;
+                Value::number(self.heap.array(id)?.len() as f64)
+            }
+            "Array.reverse" => {
+                self.fuel.consume(len as u64)?;
+                self.array_items_mut(id)?.reverse();
+                receiver
+            }
+            "Array.toReversed" => {
+                let out = self.array()?;
+                self.fuel.consume(len as u64)?;
+                for i in (0..len).rev() {
+                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    self.append(out, read_item(item))?;
+                }
+                out
+            }
+            "Array.toSpliced" => {
+                let start = self.array_bound(a, len, 0)?;
+                let count = match argc {
+                    0 => 0,
+                    1 => len - start,
+                    _ => {
+                        let d = self.number(b)?.trunc();
+                        if d.is_nan() || d <= 0. {
+                            0
+                        } else {
+                            (d as usize).min(len - start)
+                        }
+                    }
+                };
+                let out = self.array()?;
+                self.fuel.consume((len + argc) as u64)?;
+                for i in 0..start {
+                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    self.append(out, read_item(item))?;
+                }
+                for i in 2..argc {
+                    let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    self.append(out, item)?;
+                }
+                for i in (start + count)..len {
+                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    self.append(out, read_item(item))?;
+                }
+                out.tagged(a.label.join(b.label))
+            }
+            "Array.with" => {
+                let n = self.number(a)?.trunc();
+                let n = if n.is_nan() { 0. } else { n };
+                let actual = if n < 0. { len as f64 + n } else { n };
+                if actual < 0. || actual >= len as f64 {
+                    return Err(exception("RangeError", "invalid index"));
+                }
+                let target = actual as usize;
+                let out = self.array()?;
+                self.fuel.consume(len as u64)?;
+                for i in 0..len {
+                    let item = if i == target {
+                        b
+                    } else {
+                        read_item(*self.heap.array(id)?.get(i).ok_or_else(invalid)?)
+                    };
+                    self.append(out, item)?;
+                }
+                out.tagged(a.label)
+            }
+            "Array.copyWithin" => {
+                let to = self.array_bound(a, len, 0)?;
+                let from = self.array_bound(b, len, 0)?;
+                let end = self.array_bound(c, len, len)?;
+                let count = end.saturating_sub(from).min(len.saturating_sub(to));
+                self.fuel.consume(count as u64)?;
+                if count > 0 && from != to {
+                    self.array_items_mut(id)?.copy_within(from..from + count, to);
+                }
+                receiver.tagged(a.label.join(b.label).join(c.label))
+            }
+            "Array.fill" => {
+                let start = self.array_bound(b, len, 0)?;
+                let end = self.array_bound(c, len, len)?.max(start);
+                self.fuel.consume((end - start) as u64)?;
+                self.array_items_mut(id)?
+                    .get_mut(start..end)
+                    .ok_or_else(invalid)?
+                    .fill(a);
+                receiver
+            }
+            "Array.flat" => {
+                let depth = if a.kind == Kind::Undefined {
+                    1
+                } else {
+                    self.number(a)? as usize
+                };
+                self.array_flat(receiver, depth)?.tagged(a.label)
+            }
+            "Array.join" => self.array_join(id, a)?,
+            "Array.sort" if a.kind == Kind::Undefined => {
+                self.array_sort(id)?;
+                receiver
+            }
+            "Array.toSorted" if a.kind == Kind::Undefined => {
+                let out = self.array()?;
+                self.fuel.consume(len as u64)?;
+                for i in 0..len {
+                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    self.append(out, read_item(item))?;
+                }
+                self.array_sort(out.id().ok_or_else(invalid)?)?;
+                out
+            }
+            "Array.sort" | "Array.toSorted" => {
+                return Err(exception("TypeError", "expected comparator function"));
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(result.tagged(receiver.label))
+    }
+
+    fn array_items_mut(&mut self, id: Id) -> Exec<&mut Vec<Value>> {
+        let (Cell::Match(items, ..) | Cell::Array(items)) = self.heap.get_mut(id)? else {
+            return Err(invalid());
+        };
+        Ok(items)
+    }
+
+    fn array_bound(&mut self, v: Value, len: usize, default: usize) -> Exec<usize> {
+        if v.kind == Kind::Undefined {
+            return Ok(default);
+        }
+        Ok(relative(self.number(v)?, len).unwrap_or(0).min(len))
+    }
+
+    fn array_copy(&mut self, out: Value, src: Id, range: std::ops::Range<usize>) -> Exec {
+        self.fuel.consume(range.len() as u64)?;
+        for i in range {
+            let item = *self.heap.array(src)?.get(i).ok_or_else(invalid)?;
+            self.append(out, item)?;
+        }
+        Ok(())
+    }
+
+    // Drain once and rotate the appended arguments into position, not one shift per item.
+    fn array_replace(
+        &mut self,
+        arr: Value,
+        args: Id,
+        skip: usize,
+        start: usize,
+        count: usize,
+    ) -> Exec {
+        let id = arr.id().ok_or_else(invalid)?;
+        let insert = self.heap.array(args)?.len().saturating_sub(skip);
+        if count == 0 && insert == 0 {
+            return Ok(());
+        }
+        let len = self.heap.array(id)?.len();
+        self.fuel.consume((len - start) as u64)?;
+        self.array_items_mut(id)?.drain(start..start + count);
+        self.extend(arr, args, skip)?;
+        let tail = self
+            .array_items_mut(id)?
+            .get_mut(start..)
+            .ok_or_else(invalid)?;
+        tail.rotate_right(insert);
+        Ok(())
+    }
+
+    pub(super) fn array_from(&mut self, src: Value) -> Exec<Value> {
+        if matches!(src.kind, Kind::Map(_) | Kind::Set(_)) {
+            return Ok(Value::new(Kind::Array(self.collection_items(src)?)).tagged(src.label));
+        }
+        if src.nullish() {
+            return Err(exception("TypeError", "cannot convert null or undefined"));
+        }
+        if src.string() {
+            return Ok(Value::new(Kind::Array(self.iterable(src)?)).tagged(src.label));
+        }
+        let out = self.array()?.tagged(src.label);
+        if let Kind::Array(id) = src.kind {
+            self.extend(out, id, 0)?;
+        } else {
+            let length = self.get(src, Value::new(Kind::Static("length")))?;
+            let len = self.number(length)? as usize;
+            if len > u32::MAX as usize {
+                return Err(exception("RangeError", "invalid array length"));
+            }
+            self.fuel.consume(len as u64)?;
+            for i in 0..len {
+                let v = self.get(src, Value::number(i as f64))?;
+                self.append(out, v)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn array_search(
+        &mut self,
+        id: Id,
+        method: &str,
+        needle: Value,
+        from: Option<Value>,
+    ) -> Exec<Value> {
+        let len = self.heap.array(id)?.len();
+        let backwards = method == "Array.lastIndexOf";
+        let includes = method == "Array.includes";
+        let mut label = needle.label;
+        let mut cursor = if backwards { len } else { 0 };
+        if len != 0
+            && let Some(v) = from
+        {
+            label = label.join(v.label);
+            let start = relative(self.number(v)?, len);
+            cursor = if backwards {
+                start.map_or(0, |i| i.saturating_add(1).min(len))
+            } else {
+                start.unwrap_or(0)
+            };
+        }
+        let mut found = None;
+        while if backwards { cursor > 0 } else { cursor < len } {
+            self.fuel.consume(1)?;
+            let i = if backwards {
+                cursor -= 1;
+                cursor
+            } else {
+                cursor += 1;
+                cursor - 1
+            };
+            let v = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+            if !includes && v.kind == Kind::Hole {
+                continue;
+            }
+            label = label.join(v.label);
+            if self.equal(read_item(v), needle, false)?
+                || (includes
+                    && matches!((v.kind,needle.kind),(Kind::Number(x),Kind::Number(y)) if x.is_nan() && y.is_nan()))
+            {
+                found = Some(i);
+                break;
+            }
+        }
+        let result = if includes {
+            Value::new(Kind::Bool(found.is_some()))
+        } else {
+            Value::number(found.map_or(-1., |i| i as f64))
+        };
+        Ok(result.tagged(label))
+    }
+    pub(super) fn array_flat(&mut self, arr: Value, depth: usize) -> Exec<Value> {
+        let Kind::Array(root) = arr.kind else {
+            return Err(exception("TypeError", "expected array"));
+        };
+        let out = self.array()?.tagged(arr.label);
+        let mut stack = Vec::new();
+        self.bytes.push(&mut stack, (root, 0usize))?;
+        while let Some((id, i)) = stack.pop() {
+            self.fuel.consume(1)?;
+            let Some(&v) = self.heap.array(id)?.get(i) else {
+                continue;
+            };
+            self.bytes.push(&mut stack, (id, i + 1))?;
+            if let Kind::Array(child) = v.kind
+                && stack.len() <= depth
+            {
+                if stack.len() >= self.config.max_call_depth {
+                    return Err(VmError::CallDepthExceeded {
+                        limit: self.config.max_call_depth,
+                    });
+                }
+                self.bytes.push(&mut stack, (child, 0))?;
+            } else if v.kind != Kind::Hole {
+                self.append(out, v)?;
+            }
+        }
+        self.bytes
+            .release(stack.capacity() * size_of::<(Id, usize)>());
+        Ok(out)
+    }
+
+    fn array_join(&mut self, root: Id, sep: Value) -> Exec<Value> {
+        if sep.kind == Kind::Undefined {
+            return self.stringify(Value::new(Kind::Array(root)));
+        }
+        let sep = self.stringify(sep)?;
+        let mut label = sep.label;
+        let mut out = String::new();
+        let mut stack = Vec::new();
+        self.bytes.push(&mut stack, (root, 0usize))?;
+        while let Some((id, i)) = stack.pop() {
+            self.fuel.consume(1)?;
+            let Some(&v) = self.heap.array(id)?.get(i) else {
+                continue;
+            };
+            if i != 0 {
+                let s = if id == root {
+                    self.heap.text(sep)?
+                } else {
+                    ","
+                };
+                self.fuel.consume(s.len() as u64)?;
+                self.bytes.grow_string(&mut out, s.len())?;
+                out.push_str(s);
+            }
+            self.bytes.push(&mut stack, (id, i + 1))?;
+            label = label.join(v.label);
+            if let Kind::Array(child) = v.kind {
+                self.fuel.consume(stack.len() as u64)?;
+                if stack.iter().any(|(parent, _)| *parent == child) {
+                    continue;
+                }
+                if stack.len() >= self.config.max_call_depth {
+                    return Err(VmError::CallDepthExceeded {
+                        limit: self.config.max_call_depth,
+                    });
+                }
+                self.bytes.push(&mut stack, (child, 0))?;
+            } else if !v.nullish() && v.kind != Kind::Hole {
+                let text = self.stringify(v)?;
+                let s = self.heap.text(text)?;
+                self.fuel.consume(s.len() as u64)?;
+                self.bytes.grow_string(&mut out, s.len())?;
+                out.push_str(s);
+            }
+        }
+        self.bytes
+            .release(stack.capacity() * size_of::<(Id, usize)>());
+        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+    }
+
+    // Bottom-up stable merge: each comparison can fail on fuel exhaustion.
+    // Cache string keys once, and order undefined before absent properties.
+    fn array_sort(&mut self, id: Id) -> Exec {
+        let len = self.heap.array(id)?.len();
+        if len < 2 {
+            return Ok(());
+        }
+        self.fuel.consume(len as u64)?;
+        let mut entries = Vec::new();
+        let mut merged = Vec::new();
+        self.bytes.grow_vec(&mut entries, len)?;
+        self.bytes.grow_vec(&mut merged, len)?;
+        for i in 0..len {
+            let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+            let key = match item.kind {
+                Kind::Hole | Kind::Undefined => item,
+                _ => self.stringify(item)?,
+            };
+            entries.push((item, key));
+        }
+        let mut width = 1;
+        while width < len {
+            self.fuel.consume(len as u64)?;
+            merged.clear();
+            for run in entries.chunks(width * 2) {
+                let (mut left, mut right) = run.split_at(width.min(run.len()));
+                while let (Some((_, a)), Some((_, b))) = (left.first(), right.first()) {
+                    let take_left = match (a.kind, b.kind) {
+                        (_, Kind::Hole) => true,
+                        (Kind::Hole, _) => false,
+                        (_, Kind::Undefined) => true,
+                        (Kind::Undefined, _) => false,
+                        _ => {
+                            let (s, t) = (self.heap.text(*a)?, self.heap.text(*b)?);
+                            self.fuel.consume(s.len().min(t.len()) as u64)?;
+                            s.encode_utf16().le(t.encode_utf16())
+                        }
+                    };
+                    let side = if take_left { &mut left } else { &mut right };
+                    let (first, rest) = side.split_first().ok_or_else(invalid)?;
+                    merged.push(*first);
+                    *side = rest;
+                }
+                merged.extend_from_slice(left);
+                merged.extend_from_slice(right);
+            }
+            std::mem::swap(&mut entries, &mut merged);
+            width *= 2;
+        }
+        self.fuel.consume(len as u64)?;
+        for (slot, (v, _)) in self.array_items_mut(id)?.iter_mut().zip(&entries) {
+            *slot = *v;
+        }
+        self.bytes
+            .release((entries.capacity() + merged.capacity()) * size_of::<(Value, Value)>());
+        Ok(())
+    }
+}

@@ -1,0 +1,172 @@
+use super::*;
+
+// Only canonical decimal array indices precede ordinary string keys.
+fn index(name: &str) -> Option<u32> {
+    if name.starts_with('+') || (name.len() > 1 && name.starts_with('0')) {
+        return None;
+    }
+    name.parse().ok().filter(|&n| n != u32::MAX)
+}
+
+impl Vm {
+    pub(super) fn object_call(
+        &mut self,
+        method: &str,
+        args: Id,
+        a: Value,
+        b: Value,
+    ) -> Exec<Value> {
+        if method == "Object.is" {
+            let same = match (a.kind, b.kind) {
+                (Kind::Number(x), Kind::Number(y)) => {
+                    x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+                }
+                _ if a.string() && b.string() => {
+                    let x = self.heap.text(a)?;
+                    let y = self.heap.text(b)?;
+                    self.fuel.consume(x.len().min(y.len()) as u64)?;
+                    x == y
+                }
+                _ => a.kind == b.kind,
+            };
+            return Ok(Value::new(Kind::Bool(same)).tagged(a.label.join(b.label)));
+        }
+        if a.nullish() {
+            return Err(exception("TypeError", "expected non-null object"));
+        }
+        match method {
+            "Object.hasOwn" => {
+                let key = self.stringify(b)?;
+                let name = self.heap.text(key)?;
+                self.fuel.consume(name.len() as u64)?;
+                let yes = match a.kind {
+                    Kind::Array(_) if name != "length" && index(name).is_none() => false,
+                    Kind::Static(_) | Kind::Text(_) => {
+                        let s = self.heap.text(a)?;
+                        self.fuel.consume(s.len() as u64)?;
+                        name == "length"
+                            || index(name)
+                                .is_some_and(|i| s.encode_utf16().nth(i as usize).is_some())
+                    }
+                    Kind::Number(_) | Kind::Bool(_) => false,
+                    _ => self.has(a, key)?,
+                };
+                Ok(Value::new(Kind::Bool(yes)).tagged(a.label.join(key.label)))
+            }
+            "Object.fromEntries" => {
+                let Kind::Array(id) = a.kind else {
+                    if a.string() && self.heap.text(a)?.is_empty() {
+                        return self.object();
+                    }
+                    return Err(exception("TypeError", "expected iterable of entries"));
+                };
+                let out = self.object()?;
+                for i in 0..self.heap.array(id)?.len() {
+                    self.fuel.consume(1)?;
+                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    if !matches!(
+                        item.kind,
+                        Kind::Object(_) | Kind::Array(_) | Kind::Function(_) | Kind::Native(_)
+                    ) {
+                        return Err(exception("TypeError", "entry must be an object"));
+                    }
+                    let key = self.get(item, Value::new(Kind::Static("0")))?;
+                    let value = self.get(item, Value::new(Kind::Static("1")))?;
+                    self.set(out, key, value)?;
+                }
+                Ok(out)
+            }
+            "Object.assign" => {
+                for i in 1..self.heap.array(args)?.len() {
+                    self.fuel.consume(1)?;
+                    let src = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    self.for_own(src, |vm, key, value| vm.set(a, key, value))?;
+                }
+                Ok(a)
+            }
+            "Object.keys" | "Object.values" | "Object.entries" => {
+                let out = self.array()?;
+                self.for_own(a, |vm, key, value| {
+                    let item = match method {
+                        "Object.keys" => key,
+                        "Object.values" => value,
+                        _ => {
+                            let pair = vm.array()?;
+                            vm.append(pair, key)?;
+                            vm.append(pair, value)?;
+                            pair
+                        }
+                    };
+                    vm.append(out, item)
+                })?;
+                Ok(out)
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    fn for_own(
+        &mut self,
+        src: Value,
+        mut visit: impl FnMut(&mut Vm, Value, Value) -> Exec,
+    ) -> Exec {
+        match src.kind {
+            Kind::Object(id) => {
+                let Cell::Object(fields, _) = self.heap.get(id)? else {
+                    return Err(invalid());
+                };
+                let mut ordered = Vec::new();
+                for (pos, &(key, value)) in fields.iter().enumerate() {
+                    let name = self.heap.text(key)?;
+                    self.fuel.consume(1 + name.len() as u64)?;
+                    self.bytes.push(
+                        &mut ordered,
+                        (index(name).unwrap_or(u32::MAX), pos, key, value),
+                    )?;
+                }
+                // Position breaks ties so the in-place sort preserves insertion order.
+                let len = ordered.len() as u64;
+                self.fuel
+                    .consume(len.saturating_mul(u64::from(len.max(1).ilog2())))?;
+                ordered.sort_unstable_by_key(|&(index, pos, ..)| (index, pos));
+                for (_, _, key, value) in ordered {
+                    self.fuel.consume(1)?;
+                    visit(self, key, value)?;
+                }
+            }
+            Kind::Array(id) => {
+                for i in 0..self.heap.array(id)?.len() {
+                    self.fuel.consume(1)?;
+                    let v = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    if v.kind != Kind::Hole {
+                        let key = self.stringify(Value::number(i as f64))?;
+                        visit(self, key, v)?;
+                    }
+                }
+            }
+            Kind::Static(_) | Kind::Text(_) => {
+                let mut offset = 0;
+                let mut i = 0usize;
+                while let Some(c) = self
+                    .heap
+                    .text(src)?
+                    .get(offset..)
+                    .and_then(|s| s.chars().next())
+                {
+                    offset += c.len_utf8();
+                    for &unit in c.encode_utf16(&mut [0; 2]).iter() {
+                        self.fuel.consume(1)?;
+                        let ch =
+                            char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER);
+                        let v = self.text(ch.encode_utf8(&mut [0; 4]))?.tagged(src.label);
+                        let key = self.stringify(Value::number(i as f64))?;
+                        visit(self, key, v)?;
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

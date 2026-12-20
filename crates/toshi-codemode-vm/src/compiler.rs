@@ -1,13 +1,16 @@
 //! `oxc_parser` + `oxc_semantic` JS/TS frontend and subset validator.
 
+use crate::bytecode::Chunk;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, Expression, Statement};
+use oxc_ast::ast::{Expression, Statement};
 use oxc_ast::ast_kind::AstKind;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
 use crate::error::{CompileError, VmError};
+
+mod lower;
 
 /// Default maximum source script size (64 KiB).
 pub const DEFAULT_MAX_SCRIPT_BYTES: usize = 64 * 1024;
@@ -37,7 +40,7 @@ impl Default for CompileOptions {
     }
 }
 
-/// A parsed, semantically validated program ready for VM lowering and execution.
+/// A parsed, semantically validated program with owned executable bytecode.
 #[derive(Debug, Clone)]
 pub struct Program {
     /// Original user source code.
@@ -50,31 +53,81 @@ pub struct Program {
     pub statement_count: usize,
     /// Compilation options used to produce this program.
     pub options: CompileOptions,
+    pub(crate) chunk: Chunk,
 }
 
 /// Parses and validates a JavaScript or erasable TypeScript script via `oxc_parser` and `oxc_semantic`.
 pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program, VmError> {
-    if source.len() > options.max_script_bytes {
+    let max = options
+        .max_script_bytes
+        .min((u32::MAX as usize).saturating_sub(128));
+    if source.len() > max {
         return Err(VmError::ScriptTooLarge {
             size: source.len(),
-            max: options.max_script_bytes,
+            max,
         });
     }
 
+    // Oxc walks syntax recursively, including flat left-associative expression
+    // chains. Bound syntactic nesting depth and non-string structural complexity
+    // *before* parsing, independently of the JS call-depth limit. Do not rely
+    // on the embedding thread's stack.
+    let SyntaxStats {
+        max_depth,
+        max_chain,
+        complexity,
+    } = scan_syntax(source);
+    if max_depth > MAX_SYNTAX_DEPTH {
+        return Err(CompileError::new(
+            "source exceeds syntax nesting limit",
+            1,
+            1,
+            Some("split the script into smaller functions or scripts".into()),
+        )
+        .into());
+    }
+    if max_chain > MAX_SYNTAX_CHAIN || complexity > MAX_SYNTAX_COMPLEXITY {
+        return Err(CompileError::new(
+            "source exceeds syntax complexity limit",
+            1,
+            1,
+            Some("split the script into smaller functions or scripts".into()),
+        )
+        .into());
+    }
+    // An ordinary short script needs no auxiliary thread. Reserve a
+    // separate, bounded compiler stack only for larger syntax trees.
+    if complexity <= LARGE_SYNTAX_COMPLEXITY {
+        return compile_inner(source, options);
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, || compile_inner(source, options))
+            .map_err(|_| VmError::OutOfMemory {
+                requested: 64 * 1024 * 1024,
+                used: 0,
+                limit: 64 * 1024 * 1024,
+            })?
+            .join()
+            .map_err(|_| CompileError::new("frontend failed to process script", 1, 1, None))?
+    })
+}
+
+fn compile_inner(source: &str, options: &CompileOptions) -> Result<Program, VmError> {
     let (wrapped, line_offset) = if options.implicit_async_body {
         let mut buf = String::new();
         let total = ASYNC_WRAP_PREFIX.len() + source.len() + ASYNC_WRAP_SUFFIX.len();
-        buf.try_reserve_exact(total).map_err(|_| VmError::OutOfMemory {
-            requested: total,
-            used: 0,
-            limit: options.max_script_bytes,
-        })?;
+        crate::ByteBudget::new(total).try_reserve_string(&mut buf, total)?;
         buf.push_str(ASYNC_WRAP_PREFIX);
         buf.push_str(source);
         buf.push_str(ASYNC_WRAP_SUFFIX);
         (buf, 1usize)
     } else {
-        (source.to_owned(), 0usize)
+        (
+            crate::ByteBudget::new(options.max_script_bytes).copy(source)?,
+            0usize,
+        )
     };
 
     let allocator = Allocator::default();
@@ -86,7 +139,10 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
 
     let parsed = Parser::new(&allocator, &wrapped, source_type).parse();
     if let Some(diag) = parsed.diagnostics.first() {
-        let offset = diag.labels.first().map_or(0, |label| label.offset() as usize);
+        let offset = diag
+            .labels
+            .first()
+            .map_or(0, |label| label.offset() as usize);
         let (line, column) = offset_to_line_col(&wrapped, offset, line_offset);
         return Err(CompileError::new(diag.message.to_string(), line, column, None).into());
     }
@@ -96,7 +152,10 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
         .with_check_syntax_error(true)
         .build(&parsed.program);
     if let Some(diag) = semantic_ret.diagnostics.first() {
-        let offset = diag.labels.first().map_or(0, |label| label.offset() as usize);
+        let offset = diag
+            .labels
+            .first()
+            .map_or(0, |label| label.offset() as usize);
         let (line, column) = offset_to_line_col(&wrapped, offset, line_offset);
         return Err(CompileError::new(diag.message.to_string(), line, column, None).into());
     }
@@ -109,7 +168,8 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
             AstKind::AwaitExpression(_) => uses_await = true,
             AstKind::ReturnStatement(_) => has_return = true,
             AstKind::WithStatement(stmt) => {
-                let (line, col) = offset_to_line_col(&wrapped, stmt.span.start as usize, line_offset);
+                let (line, col) =
+                    offset_to_line_col(&wrapped, stmt.span.start as usize, line_offset);
                 return Err(CompileError::new(
                     "`with` statements are not supported in strict Code Mode",
                     line,
@@ -119,11 +179,19 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
                 .into());
             }
             AstKind::DebuggerStatement(stmt) => {
-                let (line, col) = offset_to_line_col(&wrapped, stmt.span.start as usize, line_offset);
-                return Err(CompileError::new("`debugger` statements are not supported", line, col, None).into());
+                let (line, col) =
+                    offset_to_line_col(&wrapped, stmt.span.start as usize, line_offset);
+                return Err(CompileError::new(
+                    "`debugger` statements are not supported",
+                    line,
+                    col,
+                    None,
+                )
+                .into());
             }
             AstKind::Class(class) => {
-                let (line, col) = offset_to_line_col(&wrapped, class.span.start as usize, line_offset);
+                let (line, col) =
+                    offset_to_line_col(&wrapped, class.span.start as usize, line_offset);
                 return Err(CompileError::new(
                     "`class` declarations/expressions are outside the Code Mode subset",
                     line,
@@ -133,7 +201,8 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
                 .into());
             }
             AstKind::Function(func) if func.generator => {
-                let (line, col) = offset_to_line_col(&wrapped, func.span.start as usize, line_offset);
+                let (line, col) =
+                    offset_to_line_col(&wrapped, func.span.start as usize, line_offset);
                 return Err(CompileError::new(
                     "generator functions (`function*`) are outside the Code Mode subset",
                     line,
@@ -143,7 +212,8 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
                 .into());
             }
             AstKind::TSEnumDeclaration(decl) => {
-                let (line, col) = offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
+                let (line, col) =
+                    offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
                 return Err(CompileError::new(
                     "non-erasable TypeScript `enum` is not supported",
                     line,
@@ -153,7 +223,8 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
                 .into());
             }
             AstKind::TSNamespaceDeclaration(decl) => {
-                let (line, col) = offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
+                let (line, col) =
+                    offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
                 return Err(CompileError::new(
                     "non-erasable TypeScript `namespace` is not supported",
                     line,
@@ -163,7 +234,8 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
                 .into());
             }
             AstKind::TSExternalModuleDeclaration(decl) => {
-                let (line, col) = offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
+                let (line, col) =
+                    offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
                 return Err(CompileError::new(
                     "non-erasable TypeScript `module` declaration is not supported",
                     line,
@@ -173,15 +245,26 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
                 .into());
             }
             AstKind::Decorator(dec) => {
-                let (line, col) = offset_to_line_col(&wrapped, dec.span.start as usize, line_offset);
-                return Err(CompileError::new("decorators are not supported", line, col, None).into());
+                let (line, col) =
+                    offset_to_line_col(&wrapped, dec.span.start as usize, line_offset);
+                return Err(
+                    CompileError::new("decorators are not supported", line, col, None).into(),
+                );
             }
             AstKind::BigIntLiteral(lit) => {
-                let (line, col) = offset_to_line_col(&wrapped, lit.span.start as usize, line_offset);
-                return Err(CompileError::new("`BigInt` literals are outside the Code Mode subset", line, col, None).into());
+                let (line, col) =
+                    offset_to_line_col(&wrapped, lit.span.start as usize, line_offset);
+                return Err(CompileError::new(
+                    "`BigInt` literals are outside the Code Mode subset",
+                    line,
+                    col,
+                    None,
+                )
+                .into());
             }
             AstKind::ImportDeclaration(decl) => {
-                let (line, col) = offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
+                let (line, col) =
+                    offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
                 return Err(CompileError::new(
                     "`import` statements are not supported in inline scripts",
                     line,
@@ -191,22 +274,44 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
                 .into());
             }
             AstKind::ExportNamedDeclaration(decl) => {
-                let (line, col) = offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
-                return Err(CompileError::new("`export` declarations are not supported in inline scripts", line, col, None).into());
+                let (line, col) =
+                    offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
+                return Err(CompileError::new(
+                    "`export` declarations are not supported in inline scripts",
+                    line,
+                    col,
+                    None,
+                )
+                .into());
             }
             AstKind::ExportDefaultDeclaration(decl) => {
-                let (line, col) = offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
-                return Err(CompileError::new("`export default` is not supported in inline scripts", line, col, None).into());
+                let (line, col) =
+                    offset_to_line_col(&wrapped, decl.span.start as usize, line_offset);
+                return Err(CompileError::new(
+                    "`export default` is not supported in inline scripts",
+                    line,
+                    col,
+                    None,
+                )
+                .into());
             }
             AstKind::ForOfStatement(stmt) if stmt.r#await => {
-                let (line, col) = offset_to_line_col(&wrapped, stmt.span.start as usize, line_offset);
-                return Err(CompileError::new("`for await..of` is outside the Code Mode subset", line, col, None).into());
+                let (line, col) =
+                    offset_to_line_col(&wrapped, stmt.span.start as usize, line_offset);
+                return Err(CompileError::new(
+                    "`for await..of` is outside the Code Mode subset",
+                    line,
+                    col,
+                    None,
+                )
+                .into());
             }
             AstKind::NewExpression(new_expr) => {
                 if let Expression::Identifier(ident) = &new_expr.callee
                     && ident.name == "Function"
                 {
-                    let (line, col) = offset_to_line_col(&wrapped, new_expr.span.start as usize, line_offset);
+                    let (line, col) =
+                        offset_to_line_col(&wrapped, new_expr.span.start as usize, line_offset);
                     return Err(CompileError::new(
                         "`new Function(...)` is not allowed",
                         line,
@@ -222,7 +327,9 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
 
     let statement_count = if options.implicit_async_body {
         match parsed.program.body.first() {
-            Some(Statement::FunctionDeclaration(func)) => func.body.as_ref().map_or(0, |b| b.statements.len()),
+            Some(Statement::FunctionDeclaration(func)) => {
+                func.body.as_ref().map_or(0, |b| b.statements.len())
+            }
             Some(Statement::ExportDefaultDeclaration(_)) => 0,
             _ => parsed.program.body.len(),
         }
@@ -231,19 +338,57 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
             .program
             .body
             .iter()
-            .filter(|stmt| !matches!(stmt, Statement::EmptyStatement(_) | Statement::TSTypeAliasDeclaration(_) | Statement::TSInterfaceDeclaration(_)))
-            .filter(|stmt| !matches!(stmt, Statement::ExportNamedDeclaration(_) | Statement::ImportDeclaration(_)))
+            .filter(|stmt| {
+                !matches!(
+                    stmt,
+                    Statement::EmptyStatement(_)
+                        | Statement::TSTypeAliasDeclaration(_)
+                        | Statement::TSInterfaceDeclaration(_)
+                )
+            })
+            .filter(|stmt| {
+                !matches!(
+                    stmt,
+                    Statement::ExportNamedDeclaration(_) | Statement::ImportDeclaration(_)
+                )
+            })
             .filter(|stmt| !matches!(stmt, Statement::VariableDeclaration(v) if v.declare))
             .filter(|stmt| !matches!(stmt, Statement::FunctionDeclaration(f) if f.declare))
-            .filter(|stmt| !matches!(stmt, Statement::TSNamespaceDeclaration(_) | Statement::TSExternalModuleDeclaration(_)))
+            .filter(|stmt| {
+                !matches!(
+                    stmt,
+                    Statement::TSNamespaceDeclaration(_)
+                        | Statement::TSExternalModuleDeclaration(_)
+                )
+            })
             .count()
     };
 
-    // Keep Declaration import exercised cleanly for future lowering passes.
-    let _ = std::marker::PhantomData::<Declaration<'_>>;
-
+    let (scope, body) = if options.implicit_async_body {
+        let [Statement::FunctionDeclaration(func)] = parsed.program.body.as_slice() else {
+            return Err(CompileError::new("invalid script body", 1, 1, None).into());
+        };
+        let body = func
+            .body
+            .as_ref()
+            .ok_or_else(|| CompileError::new("missing body", 1, 1, None))?;
+        (func.scope_id.get(), body.statements.as_slice())
+    } else {
+        (
+            parsed.program.scope_id.get(),
+            parsed.program.body.as_slice(),
+        )
+    };
+    let chunk = lower::compile(
+        semantic_ret.semantic.scoping(),
+        scope,
+        body,
+        &wrapped,
+        line_offset,
+    )?;
     Ok(Program {
-        source: source.to_owned(),
+        chunk,
+        source: crate::ByteBudget::new(options.max_script_bytes).copy(source)?,
         uses_top_level_await: uses_await,
         has_return,
         statement_count,
@@ -253,7 +398,7 @@ pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program,
 
 fn offset_to_line_col(source: &str, byte_offset: usize, line_offset: usize) -> (usize, usize) {
     let clamped = byte_offset.min(source.len());
-    let prefix = &source[..clamped];
+    let prefix = source.get(..clamped).unwrap_or_default();
     let raw_line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let line = raw_line.saturating_sub(line_offset).max(1);
     let col = match prefix.rfind('\n') {
@@ -261,4 +406,300 @@ fn offset_to_line_col(source: &str, byte_offset: usize, line_offset: usize) -> (
         None => clamped + 1,
     };
     (line, col)
+}
+/// Maximum nested `(`, `[`, `{`, template `${`, and regex `(` depth allowed
+/// before invoking `oxc_parser`.
+const MAX_SYNTAX_DEPTH: usize = 256;
+
+/// Maximum unbroken expression-operator chain length allowed per nesting frame.
+const MAX_SYNTAX_CHAIN: usize = 256;
+
+/// Maximum non-string, non-comment structural token count allowed before
+/// invoking `oxc_parser`.
+const MAX_SYNTAX_COMPLEXITY: usize = 32_768;
+
+/// Non-string structural token count above which compilation runs on a
+/// dedicated 64 MiB stack thread.
+const LARGE_SYNTAX_COMPLEXITY: usize = 128;
+
+#[derive(Debug, Clone, Copy)]
+struct SyntaxStats {
+    max_depth: usize,
+    max_chain: usize,
+    complexity: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delim {
+    Paren,
+    Bracket,
+    Brace,
+    TemplateExpr,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    delim: Delim,
+    chain_ops: usize,
+}
+
+fn is_unary_keyword(word: &[u8]) -> bool {
+    matches!(word, b"typeof" | b"void" | b"await" | b"delete")
+}
+
+fn is_ident_start_or_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn keyword_allows_regex(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"return"
+            | b"throw"
+            | b"case"
+            | b"delete"
+            | b"void"
+            | b"typeof"
+            | b"yield"
+            | b"await"
+            | b"in"
+            | b"instanceof"
+            | b"new"
+            | b"of"
+            | b"do"
+            | b"else"
+    )
+}
+
+fn skip_template_text(bytes: &[u8], i: &mut usize) -> bool {
+    while let Some(&b) = bytes.get(*i) {
+        *i += 1;
+        match b {
+            b'\\' => {
+                if *i < bytes.len() {
+                    *i += 1;
+                }
+            }
+            b'`' => return false,
+            b'$' if bytes.get(*i) == Some(&b'{') => {
+                *i += 1;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Linear-time JS/TS lexical pre-scanner that skips comments, string/template
+/// literal text, and regex interiors while bounding syntactic nesting depth and
+/// non-string structural complexity.
+fn scan_regex(bytes: &[u8], mut j: usize, base_depth: usize) -> Option<(usize, usize)> {
+    let mut in_class = false;
+    let mut re_depth = 0usize;
+    let mut max_re = 0usize;
+    while let Some(&c) = bytes.get(j) {
+        j += 1;
+        match c {
+            b'\\' => {
+                let &next = bytes.get(j)?;
+                if next == b'\n' || next == b'\r' {
+                    return None;
+                }
+                j += 1;
+            }
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'(' if !in_class => {
+                re_depth += 1;
+                max_re = max_re.max(re_depth);
+                if base_depth + max_re > MAX_SYNTAX_DEPTH {
+                    return Some((j, max_re));
+                }
+            }
+            b')' if !in_class => re_depth = re_depth.saturating_sub(1),
+            b'/' if !in_class => {
+                while bytes.get(j).is_some_and(|&f| is_ident_start_or_cont(f) && f < 0x80) {
+                    j += 1;
+                }
+                return Some((j, max_re));
+            }
+            b'\n' | b'\r' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn scan_syntax(source: &str) -> SyntaxStats {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut complexity = 0usize;
+    let mut max_depth = 0usize;
+    let mut max_chain = 0usize;
+    let mut top_chain = 0usize;
+    let mut unary_run = 0usize;
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut regex_allowed = true;
+    let mut prev_was_dot = false;
+    let mut prev_was_op = false;
+
+    let bump_chain = |stack: &mut [Frame], top_chain: &mut usize, max_chain: &mut usize| {
+        let slot = stack.last_mut().map_or(top_chain, |f| &mut f.chain_ops);
+        *slot += 1;
+        *max_chain = (*max_chain).max(*slot);
+    };
+    let reset_chain = |stack: &mut [Frame], top_chain: &mut usize| {
+        let slot = stack.last_mut().map_or(top_chain, |f| &mut f.chain_ops);
+        *slot = 0;
+    };
+
+    while max_depth <= MAX_SYNTAX_DEPTH
+        && max_chain <= MAX_SYNTAX_CHAIN
+        && complexity <= MAX_SYNTAX_COMPLEXITY
+    {
+        let Some(&b) = bytes.get(i) else { break };
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment: // ...
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while let Some(&c) = bytes.get(i) {
+                i += 1;
+                if c == b'\n' || c == b'\r' {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Block comment: /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let was_dot = prev_was_dot;
+        let was_op = prev_was_op;
+        let allow_re = regex_allowed;
+        prev_was_dot = false;
+        prev_was_op = false;
+        regex_allowed = false;
+
+        if b == b'\'' || b == b'"' {
+            i += 1;
+            while let Some(&c) = bytes.get(i) {
+                i += 1;
+                if c == b'\\' {
+                    let crlf = bytes.get(i) == Some(&b'\r') && bytes.get(i + 1) == Some(&b'\n');
+                    i = (i + if crlf { 2 } else { 1 }).min(bytes.len());
+                } else if c == b || c == b'\n' || c == b'\r' {
+                    break;
+                }
+            }
+            complexity += 1;
+            unary_run = 0;
+        } else if b == b'`' {
+            i += 1;
+            complexity += 1;
+            unary_run = 0;
+            if skip_template_text(bytes, &mut i) {
+                stack.push(Frame { delim: Delim::TemplateExpr, chain_ops: 0 });
+                max_depth = max_depth.max(stack.len());
+                regex_allowed = true;
+            }
+        } else if b == b'/' && allow_re && let Some((end, re_depth)) = scan_regex(bytes, i + 1, stack.len()) {
+            max_depth = max_depth.max(stack.len() + re_depth);
+            i = end;
+            complexity += 1;
+            unary_run = 0;
+        } else if is_ident_start_or_cont(b) {
+            let start = i;
+            i += 1;
+            while bytes.get(i).is_some_and(|&c| is_ident_start_or_cont(c)) {
+                i += 1;
+            }
+            let word = bytes.get(start..i).unwrap_or_default();
+            complexity += 1;
+            unary_run = if !was_dot && is_unary_keyword(word) { unary_run + 1 } else { 0 };
+            max_depth = max_depth.max(stack.len() + unary_run);
+            regex_allowed = !was_dot && keyword_allows_regex(word);
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            let delim = match b { b'(' => Delim::Paren, b'[' => Delim::Bracket, _ => Delim::Brace };
+            i += 1;
+            if matches!(b, b'(' | b'[') && !allow_re {
+                bump_chain(&mut stack, &mut top_chain, &mut max_chain);
+            }
+            stack.push(Frame { delim, chain_ops: 0 });
+            max_depth = max_depth.max(stack.len() + unary_run);
+            complexity += 1;
+            unary_run = 0;
+            regex_allowed = true;
+        } else if matches!(b, b')' | b']' | b'}') {
+            i += 1;
+            complexity += 1;
+            unary_run = 0;
+            let resume = if b == b'}' && stack.last().map(|f| f.delim) == Some(Delim::TemplateExpr) {
+                stack.pop();
+                true
+            } else {
+                let want = match b { b')' => Delim::Paren, b']' => Delim::Bracket, _ => Delim::Brace };
+                if stack.last().map(|f| f.delim) == Some(want) {
+                    stack.pop();
+                }
+                if b == b'}' {
+                    reset_chain(&mut stack, &mut top_chain);
+                }
+                false
+            };
+            if resume && skip_template_text(bytes, &mut i) {
+                stack.push(Frame { delim: Delim::TemplateExpr, chain_ops: 0 });
+                max_depth = max_depth.max(stack.len());
+                regex_allowed = true;
+            } else {
+                regex_allowed = !resume && b == b'}';
+            }
+        } else if (b == b'+' || b == b'-') && bytes.get(i + 1) == Some(&b) {
+            i += 2;
+            complexity += 1;
+            unary_run = 0;
+        } else {
+            i += 1;
+            if b.is_ascii_punctuation() {
+                complexity += 1;
+                if matches!(b, b';' | b',') {
+                    unary_run = 0;
+                    reset_chain(&mut stack, &mut top_chain);
+                } else if matches!(b, b'!' | b'~' | b'+' | b'-') && allow_re {
+                    unary_run += 1;
+                    max_depth = max_depth.max(stack.len() + unary_run);
+                } else {
+                    unary_run = 0;
+                    if !was_op {
+                        bump_chain(&mut stack, &mut top_chain, &mut max_chain);
+                    }
+                    prev_was_op = b != b'.';
+                }
+                prev_was_dot = b == b'.';
+                regex_allowed = b != b'.';
+            } else {
+                prev_was_dot = was_dot;
+                prev_was_op = was_op;
+                regex_allowed = allow_re;
+            }
+        }
+    }
+
+    SyntaxStats {
+        max_depth,
+        max_chain,
+        complexity,
+    }
 }

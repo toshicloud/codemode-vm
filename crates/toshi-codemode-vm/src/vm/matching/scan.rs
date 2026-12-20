@@ -1,0 +1,137 @@
+//! Search using byte offsets; expose UTF-16 indices without rescanning prefixes.
+use super::*;
+
+pub(super) struct Scan {
+    pub(super) input: Value,
+    pub(super) literal: Option<Value>,
+    pub(super) global: bool,
+    update: Option<Value>,
+    repeat: bool,
+    cursor: Option<usize>,
+    counted: usize,
+    units: usize,
+}
+
+impl Scan {
+    pub(super) fn new(vm: &mut Vm, method: &str, input: Value, pattern: Value) -> Exec<Self> {
+        let mut input = input.tagged(pattern.label);
+        let mut cursor = Some(0);
+        let mut update = None;
+        let all = matches!(method, "String.matchAll" | "String.replaceAll");
+        let exec = matches!(method, "RegExp.test" | "RegExp.exec");
+        let (literal, global) = if matches!(pattern.kind, Kind::RegExp(_)) || exec {
+            let (source, flags, last) = fields(&vm.heap, pattern)?;
+            let global = vm.compile_match(source, flags)?.global;
+            input = input.tagged(source.label).tagged(flags.label);
+            if all && !global {
+                return Err(exception("TypeError", "global regular expression required"));
+            }
+            if global && (exec || method == "String.matchAll") {
+                let offset = vm.number(last)? as usize;
+                input = input.tagged(last.label);
+                if offset > 0 {
+                    let text = vm.heap.text(input)?;
+                    vm.fuel.consume(text.len() as u64)?;
+                    let mut pos = 0;
+                    cursor = None;
+                    for (i, c) in text.char_indices() {
+                        pos += c.len_utf16();
+                        if pos >= offset {
+                            cursor = Some(if pos == offset { i + c.len_utf8() } else { i });
+                            break;
+                        }
+                    }
+                }
+                if exec {
+                    update = Some(pattern)
+                }
+            } else if global
+                && matches!(
+                    method,
+                    "String.match" | "String.replace" | "String.replaceAll"
+                )
+            {
+                vm.matching_set(pattern, "lastIndex", Value::number(0.))?;
+            }
+            (None, global)
+        } else {
+            let text = vm.stringify(pattern)?;
+            input = input.tagged(text.label);
+            (Some(text), all)
+        };
+        let repeat = method == "String.split" || (global && !exec && method != "String.search");
+        Ok(Self {
+            input,
+            literal,
+            global,
+            repeat,
+            cursor,
+            update,
+            counted: 0,
+            units: 0,
+        })
+    }
+
+    pub(super) fn index(&mut self, vm: &mut Vm, byte: usize) -> Exec<Value> {
+        let part = vm
+            .heap
+            .text(self.input)?
+            .get(self.counted..byte)
+            .ok_or_else(invalid)?;
+        vm.fuel.consume(part.len() as u64)?;
+        self.units += part.encode_utf16().count();
+        self.counted = byte;
+        Ok(Value::number(self.units as f64).tagged(self.input.label))
+    }
+
+    pub(super) fn next(&mut self, vm: &mut Vm) -> Exec<Option<RegexMatch>> {
+        vm.fuel.consume(1)?;
+        let text = vm.heap.text(self.input)?;
+        let hit = match (self.cursor.take(), self.literal) {
+            (None, _) => None,
+            (Some(start), Some(literal)) => {
+                let needle = vm.heap.text(literal)?;
+                let tail = text.get(start..).ok_or_else(invalid)?;
+                vm.fuel.consume(needle.len() as u64)?;
+                let found = tail.find(needle);
+                vm.fuel.consume(found.unwrap_or(tail.len()) as u64)?;
+                found.map(|i| RegexMatch {
+                    start: start + i,
+                    end: start + i + needle.len(),
+                    captures: Vec::new(),
+                })
+            }
+            (Some(start), None) => vm.match_cache.0.as_ref().ok_or_else(invalid)?.exec_at(
+                text,
+                start,
+                &mut vm.bytes,
+                &mut vm.fuel,
+            )?,
+        };
+        if let Some(found) = &hit
+            && self.repeat
+        {
+            self.cursor = if found.start == found.end {
+                text.get(found.end..)
+                    .ok_or_else(invalid)?
+                    .chars()
+                    .next()
+                    .map(|c| found.end + c.len_utf8())
+            } else {
+                Some(found.end)
+            };
+        }
+        if let Some(re) = self.update.take() {
+            let end = match &hit {
+                None => Value::number(0.),
+                Some(found) => {
+                    let prefix = text.get(..found.end).ok_or_else(invalid)?;
+                    vm.fuel.consume(prefix.len() as u64)?;
+                    Value::number(prefix.encode_utf16().count() as f64)
+                }
+            };
+            vm.matching_set(re, "lastIndex", end.tagged(self.input.label))?;
+        }
+        Ok(hit)
+    }
+}
