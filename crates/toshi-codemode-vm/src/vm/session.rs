@@ -48,6 +48,7 @@ pub(super) struct Stored {
 pub(super) struct Session {
     pub policy: Option<LabelPolicy>,
     pub state: Option<Value>,
+    pub global_this: Option<Value>,
     pub registry: Option<Value>,
     pub saved: Vec<Stored>,
     pub helpers: Vec<Stored>,
@@ -99,14 +100,38 @@ impl Vm {
             .find(|s| s.key == key)
             .map(|s| s.label)
     }
+    fn ensure_state(&mut self) -> Exec<Value> {
+        if let Some(v) = self.session.state {
+            return Ok(v);
+        }
+        let obj = self.object()?;
+        self.session.state = Some(obj);
+        Ok(obj)
+    }
+    fn ensure_global_this(&mut self) -> Exec<Value> {
+        if let Some(v) = self.session.global_this {
+            return Ok(v);
+        }
+        let gt = self.object()?;
+        self.session.global_this = Some(gt);
+        let state = self.ensure_state()?;
+        for &name in properties::GLOBAL_NAMES {
+            self.fuel.consume(1)?;
+            let val = match name {
+                "globalThis" => gt,
+                "state" => state,
+                _ => Self::global(name, false)?,
+            };
+            self.set(gt, Value::new(Kind::Static(name)), val)?;
+        }
+        Ok(gt)
+    }
     pub(super) fn lookup(&mut self, name: &str, optional: bool) -> Exec<Value> {
         if name == "state" {
-            if let Some(v) = self.session.state {
-                return Ok(v);
-            }
-            let obj = self.object()?;
-            self.session.state = Some(obj);
-            return Ok(obj);
+            return self.ensure_state();
+        }
+        if name == "globalThis" {
+            return self.ensure_global_this();
         }
         if let Some(reg) = self.session.registry {
             let key = self.text(name)?;

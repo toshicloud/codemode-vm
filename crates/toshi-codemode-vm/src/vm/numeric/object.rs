@@ -84,6 +84,74 @@ impl Vm {
                 }
                 Ok(a)
             }
+            "Object.getOwnPropertyDescriptor" => {
+                let key = self.stringify(b)?;
+                let name = self.heap.text(key)?;
+                self.fuel.consume(name.len() as u64)?;
+                let found = match a.kind {
+                    Kind::Object(id) => self.property(id, key)?.map(|(_, v)| v),
+                    Kind::Array(id) => {
+                        let items = self.heap.array(id)?;
+                        if name == "length" {
+                            Some(Value::number(items.len() as f64).tagged(a.label))
+                        } else {
+                            index(name)
+                                .and_then(|i| items.get(i as usize))
+                                .copied()
+                                .filter(|v| v.kind != Kind::Hole)
+                        }
+                    }
+                    Kind::Static(_) | Kind::Text(_) => {
+                        let s = self.heap.text(a)?;
+                        self.fuel.consume(s.len() as u64)?;
+                        if name == "length" {
+                            Some(Value::number(s.encode_utf16().count() as f64).tagged(a.label))
+                        } else if let Some(i) = index(name)
+                            && let Some(unit) = s.encode_utf16().nth(i as usize)
+                        {
+                            let ch = char::from_u32(u32::from(unit))
+                                .unwrap_or(char::REPLACEMENT_CHARACTER);
+                            Some(self.text(ch.encode_utf8(&mut [0; 4]))?.tagged(a.label))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let label = a.label.join(key.label);
+                let Some(value) = found else {
+                    return Ok(Value::UNDEFINED.tagged(label));
+                };
+                let desc = self.object()?;
+                let yes = Value::new(Kind::Bool(true));
+                self.set(desc, Value::new(Kind::Static("value")), value)?;
+                self.set(desc, Value::new(Kind::Static("writable")), yes)?;
+                self.set(desc, Value::new(Kind::Static("enumerable")), yes)?;
+                self.set(desc, Value::new(Kind::Static("configurable")), yes)?;
+                Ok(desc.tagged(label))
+            }
+            "Reflect.ownKeys" => {
+                if !matches!(
+                    a.kind,
+                    Kind::Object(_)
+                        | Kind::Array(_)
+                        | Kind::Function(_)
+                        | Kind::Promise(_)
+                        | Kind::Host(_)
+                        | Kind::Map(_)
+                        | Kind::Set(_)
+                        | Kind::RegExp(_)
+                        | Kind::Date(_)
+                        | Kind::Url(_)
+                        | Kind::UrlSearchParams(_)
+                        | Kind::Native(_)
+                ) {
+                    return Err(exception("TypeError", "Reflect.ownKeys called on non-object"));
+                }
+                let out = self.array()?;
+                self.for_own(a, |vm, key, _| vm.append(out, key))?;
+                Ok(out)
+            }
             "Object.keys" | "Object.values" | "Object.entries" => {
                 let out = self.array()?;
                 self.for_own(a, |vm, key, value| {

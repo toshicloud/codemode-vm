@@ -80,6 +80,7 @@ impl Vm {
         #[cfg(feature = "indirect-eval")]
         self.heap.mark(self.session.eval.and_then(Value::id))?;
         self.heap.mark(self.session.state.and_then(Value::id))?;
+        self.heap.mark(self.session.global_this.and_then(Value::id))?;
         self.heap.mark(self.session.registry.and_then(Value::id))?;
         for frame in self.frames.iter().chain(std::iter::once(&self.frame)) {
             frame.trace(&mut self.heap)?;

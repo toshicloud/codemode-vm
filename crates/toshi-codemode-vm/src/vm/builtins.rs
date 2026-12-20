@@ -60,7 +60,8 @@ impl Vm {
                 }
             }
             Kind::Native(Native::Builtin("JSON")) => self.json_get(obj, key),
-            Kind::Number(_) | Kind::Native(Native::Number | Native::Builtin("Math" | "Object")) => {
+            Kind::Number(_)
+            | Kind::Native(Native::Number | Native::Builtin("Math" | "Object" | "Reflect")) => {
                 self.numeric_get(obj, key)
             }
             _ => Ok(None),
@@ -75,7 +76,9 @@ impl Vm {
         match method.split('.').next() {
             Some("Host") => self.host_call(method, receiver, args),
             Some("JSON") => self.json_call(method, receiver, args),
-            Some("Math" | "Number" | "Object") => self.numeric_call(method, receiver, args),
+            Some("Math" | "Number" | "Object" | "Reflect") => {
+                self.numeric_call(method, receiver, args)
+            }
             Some("Array") => self.arrays_call(method, receiver, args),
             Some("Map" | "Set") => self.collections_call(method, receiver, args),
             Some("Date") => self.date_call(method, receiver, args),

@@ -43,8 +43,13 @@ impl Vm {
                 "fromEntries" => "Object.fromEntries",
                 "assign" => "Object.assign",
                 "hasOwn" => "Object.hasOwn",
+                "getOwnPropertyDescriptor" => "Object.getOwnPropertyDescriptor",
                 "groupBy" => "Object.groupBy",
                 "is" => "Object.is",
+                _ => return Ok(None),
+            },
+            Kind::Native(Native::Builtin("Reflect")) => match key {
+                "ownKeys" => "Reflect.ownKeys",
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -145,7 +150,9 @@ impl Vm {
                 };
                 Ok(Value::number(n).tagged(a.label.join(b.label)))
             }
-            _ if method.starts_with("Object.") => self.object_call(method, args, a, b),
+            _ if method.starts_with("Object.") || method.starts_with("Reflect.") => {
+                self.object_call(method, args, a, b)
+            }
             _ => {
                 let x = self.number(a)?;
                 let n = match method {
