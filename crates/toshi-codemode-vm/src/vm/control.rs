@@ -175,7 +175,9 @@ impl Vm {
                         let v = self.date_call_as_function()?;
                         return self.push(v);
                     }
-                    if !construct && matches!(name, "Map" | "Set" | "URL" | "URLSearchParams") {
+                    if !construct
+                        && matches!(name, "Map" | "Set" | "URL" | "URLSearchParams" | "Uint8Array")
+                    {
                         return Err(exception("TypeError", "constructor requires new"));
                     }
                     if self.start_callback(name, receiver, args)? {
@@ -282,6 +284,7 @@ fn not_a_function_message(callee: Kind, receiver: Kind) -> &'static str {
             Kind::Date(_) => "undefined is not a function (on Date)",
             Kind::Url(_) => "undefined is not a function (on URL)",
             Kind::UrlSearchParams(_) => "undefined is not a function (on URLSearchParams)",
+            Kind::Uint8Array(_) => "undefined is not a function (on Uint8Array)",
             _ => "undefined is not a function",
         },
         Kind::Null => "null is not a function",
@@ -297,6 +300,7 @@ fn not_a_function_message(callee: Kind, receiver: Kind) -> &'static str {
         Kind::Date(_) => "Date is not a function",
         Kind::Url(_) => "URL is not a function",
         Kind::UrlSearchParams(_) => "URLSearchParams is not a function",
+        Kind::Uint8Array(_) => "Uint8Array is not a function",
         _ => "value is not a function",
     }
 }

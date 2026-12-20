@@ -173,7 +173,7 @@ impl Compiler<'_> {
             }
             Expression::AssignmentExpression(a) => self.assignment(a),
             Expression::NewExpression(n) => {
-                if !matches!(&n.callee,Expression::Identifier(id) if matches!(id.name.as_str(),"Error"|"TypeError"|"RangeError"|"ReferenceError"|"SyntaxError"|"ToolError"|"Map"|"Set"|"RegExp"|"Array"|"Date"|"URL"|"URLSearchParams"))
+                if !matches!(&n.callee,Expression::Identifier(id) if matches!(id.name.as_str(),"Error"|"TypeError"|"RangeError"|"ReferenceError"|"SyntaxError"|"ToolError"|"Map"|"Set"|"RegExp"|"Array"|"Date"|"URL"|"URLSearchParams"|"Uint8Array"))
                 {
                     return self.emit(Op::Constructor);
                 }

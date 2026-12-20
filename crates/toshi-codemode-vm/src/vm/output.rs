@@ -102,6 +102,18 @@ impl Vm {
                         self.fuel.consume(s.len() as u64)?;
                         result = Some(JsonValue::String(self.bytes.copy(s)?));
                     }
+                    Kind::Uint8Array(id) => {
+                        let mut map = serde_json::Map::new();
+                        let len = self.typed_array_bytes(id)?.len();
+                        for i in 0..len {
+                            self.fuel.consume(1)?;
+                            let b = *self.typed_array_bytes(id)?.get(i).ok_or_else(invalid)?;
+                            let k = self.bytes.copy(&i.to_string())?;
+                            self.bytes.try_alloc(size_of::<(String, JsonValue)>())?;
+                            map.insert(k, JsonValue::from(b));
+                        }
+                        result = Some(JsonValue::Object(map));
+                    }
                     Kind::Map(_)
                     | Kind::Set(_)
                     | Kind::RegExp(_)

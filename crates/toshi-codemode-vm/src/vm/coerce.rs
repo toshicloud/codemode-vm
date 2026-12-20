@@ -50,6 +50,7 @@ fn primitive(v: Value) -> bool {
             | Kind::Date(_)
             | Kind::Url(_)
             | Kind::UrlSearchParams(_)
+            | Kind::Uint8Array(_)
             | Kind::Promise(_)
             | Kind::Array(_)
             | Kind::Object(_)
@@ -108,6 +109,7 @@ impl Vm {
             Kind::Date(_) => return self.date_string(v),
             Kind::Url(_) => return self.url_href_value(v),
             Kind::UrlSearchParams(_) => return self.url_params_string(v),
+            Kind::Uint8Array(_) => return self.typed_array_string(v),
             Kind::Map(_) => "[object Map]",
             Kind::Set(_) => "[object Set]",
             Kind::Object(_)
@@ -224,6 +226,9 @@ impl Vm {
             Kind::Native(Native::Builtin("URL")) => Ok(matches!(a.kind, Kind::Url(_))),
             Kind::Native(Native::Builtin("URLSearchParams")) => {
                 Ok(matches!(a.kind, Kind::UrlSearchParams(_)))
+            }
+            Kind::Native(Native::Builtin("Uint8Array")) => {
+                Ok(matches!(a.kind, Kind::Uint8Array(_)))
             }
             Kind::Native(Native::Promise) => Ok(matches!(a.kind, Kind::Promise(_))),
             Kind::Native(Native::Array) => Ok(matches!(a.kind, Kind::Array(_))),

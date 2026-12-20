@@ -268,7 +268,10 @@ impl Walk {
             cursor.emitted = true;
             cursor.save(vm, self.stack)?;
             self.writer.value(vm, cursor.value)?;
-            if matches!(cursor.value.kind, Kind::Array(_) | Kind::Object(_)) {
+            if matches!(
+                cursor.value.kind,
+                Kind::Array(_) | Kind::Object(_) | Kind::Uint8Array(_)
+            ) {
                 self.descend(vm, cursor.value, depth)?;
             }
         }

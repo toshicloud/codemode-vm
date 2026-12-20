@@ -50,6 +50,7 @@ impl Vm {
             Kind::Url(_)
             | Kind::UrlSearchParams(_)
             | Kind::Native(Native::Builtin("URL" | "URLSearchParams")) => self.url_get(obj, key),
+            Kind::Uint8Array(_) => self.typed_array_get(obj, key),
             Kind::RegExp(_) => self.matching_get(obj, key),
             Kind::Native(Native::String) => self.strings_get(obj, key),
             Kind::Text(_) | Kind::Static(_) => {
@@ -83,6 +84,7 @@ impl Vm {
             Some("Map" | "Set") => self.collections_call(method, receiver, args),
             Some("Date") => self.date_call(method, receiver, args),
             Some("URL" | "URLSearchParams") => self.url_call(method, receiver, args),
+            Some("Uint8Array") => self.typed_array_call(method, receiver, args),
             Some("structuredClone") => self.structured_clone_call(args),
             Some("RegExp") => self.matching_call(method, receiver, args),
             Some("String") => match method {
@@ -164,6 +166,16 @@ impl Vm {
             Kind::Date(_) => {
                 let tv = self.date_time(v)?;
                 let cloned = self.make_date(tv, v.label)?;
+                self.bytes.push(memo, (v.kind, cloned))?;
+                Ok(cloned)
+            }
+            Kind::Uint8Array(id) => {
+                let len = self.typed_array_bytes(id)?.len();
+                self.fuel.consume_bytes(len)?;
+                let mut data = Vec::new();
+                self.bytes.try_reserve_vec(&mut data, len)?;
+                data.extend_from_slice(self.typed_array_bytes(id)?);
+                let cloned = self.make_uint8_array(data, v.label)?;
                 self.bytes.push(memo, (v.kind, cloned))?;
                 Ok(cloned)
             }

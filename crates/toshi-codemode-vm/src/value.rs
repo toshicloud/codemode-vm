@@ -48,6 +48,7 @@ pub(crate) enum Kind {
     Date(Id),
     Url(Id),
     UrlSearchParams(Id),
+    Uint8Array(Id),
     Native(Native),
 }
 
@@ -81,6 +82,7 @@ impl Value {
             | Kind::Date(i)
             | Kind::Url(i)
             | Kind::UrlSearchParams(i)
+            | Kind::Uint8Array(i)
             | Kind::Text(i)
             | Kind::Array(i)
             | Kind::Object(i)
