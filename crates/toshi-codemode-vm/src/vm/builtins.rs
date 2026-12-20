@@ -85,6 +85,7 @@ impl Vm {
             Some("Date") => self.date_call(method, receiver, args),
             Some("URL" | "URLSearchParams") => self.url_call(method, receiver, args),
             Some("Uint8Array") => self.typed_array_call(method, receiver, args),
+            Some("Error") if method == "Error.toString" => self.error_string(receiver),
             Some("structuredClone") => self.structured_clone_call(args),
             Some("RegExp") => self.matching_call(method, receiver, args),
             Some("String") => match method {
