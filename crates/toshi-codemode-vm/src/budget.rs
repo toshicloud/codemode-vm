@@ -6,7 +6,7 @@ use crate::error::VmError;
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default instruction fuel budget per run.
-pub const DEFAULT_MAX_FUEL: u64 = 10_000_000;
+pub const DEFAULT_MAX_FUEL: u64 = 50_000_000;
 
 /// Strict byte budget guarding dynamic allocations inside a VM instance.
 #[derive(Debug, Clone)]
@@ -248,6 +248,11 @@ impl FuelBudget {
         }
         self.consumed = next;
         Ok(())
+    }
+
+    /// Consumes fuel proportional to a linear bulk byte scan (1 fuel per 16 bytes, rounded up).
+    pub fn consume_bytes(&mut self, bytes: usize) -> Result<(), VmError> {
+        self.consume((bytes as u64).div_ceil(16))
     }
 }
 

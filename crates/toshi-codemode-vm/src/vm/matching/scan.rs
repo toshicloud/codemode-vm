@@ -31,7 +31,7 @@ impl Scan {
                 input = input.tagged(last.label);
                 if offset > 0 {
                     let text = vm.heap.text(input)?;
-                    vm.fuel.consume(text.len() as u64)?;
+                    vm.fuel.consume_bytes(text.len())?;
                     let mut pos = 0;
                     cursor = None;
                     for (i, c) in text.char_indices() {
@@ -78,7 +78,7 @@ impl Scan {
             .text(self.input)?
             .get(self.counted..byte)
             .ok_or_else(invalid)?;
-        vm.fuel.consume(part.len() as u64)?;
+        vm.fuel.consume_bytes(part.len())?;
         self.units += part.encode_utf16().count();
         self.counted = byte;
         Ok(Value::number(self.units as f64).tagged(self.input.label))
@@ -92,9 +92,9 @@ impl Scan {
             (Some(start), Some(literal)) => {
                 let needle = vm.heap.text(literal)?;
                 let tail = text.get(start..).ok_or_else(invalid)?;
-                vm.fuel.consume(needle.len() as u64)?;
+                vm.fuel.consume_bytes(needle.len())?;
                 let found = tail.find(needle);
-                vm.fuel.consume(found.unwrap_or(tail.len()) as u64)?;
+                vm.fuel.consume_bytes(found.unwrap_or(tail.len()))?;
                 found.map(|i| RegexMatch {
                     start: start + i,
                     end: start + i + needle.len(),
@@ -126,7 +126,7 @@ impl Scan {
                 None => Value::number(0.),
                 Some(found) => {
                     let prefix = text.get(..found.end).ok_or_else(invalid)?;
-                    vm.fuel.consume(prefix.len() as u64)?;
+                    vm.fuel.consume_bytes(prefix.len())?;
                     Value::number(prefix.encode_utf16().count() as f64)
                 }
             };

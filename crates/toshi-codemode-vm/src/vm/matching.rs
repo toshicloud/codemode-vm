@@ -241,7 +241,7 @@ impl Vm {
 
     fn match_slice(&mut self, input: Value, range: Range<usize>) -> Exec<Value> {
         let text = self.heap.text(input)?.get(range).ok_or_else(invalid)?;
-        self.fuel.consume(text.len() as u64)?;
+        self.fuel.consume_bytes(text.len())?;
         let owned = self.bytes.copy(text)?;
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(owned))?)).tagged(input.label))
     }
