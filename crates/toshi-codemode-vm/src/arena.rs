@@ -83,8 +83,10 @@ pub(crate) struct Arena {
     pub tasks: crate::vm::tasks::Tasks,
     slots: Vec<Slot>,
     free: Option<Id>,
+    free_count: usize,
     gray: Option<Id>,
     next_gc: usize,
+    slots_gc_cap: usize,
 }
 
 impl Arena {
@@ -97,6 +99,7 @@ impl Arena {
         if let Some(id) = self.free {
             let vacant = self.slots.get_mut(id as usize).ok_or_else(invalid)?;
             self.free = vacant.next;
+            self.free_count = self.free_count.saturating_sub(1);
             *vacant = slot;
             return Ok(id);
         }
@@ -156,8 +159,28 @@ impl Arena {
         }
         Err(exception("ReferenceError", "binding not found"))
     }
+    fn slot_headroom(&self) -> usize {
+        (self.slots.capacity() / 4).clamp(1, 1024)
+    }
+    fn available_slots(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_sub(self.slots.len())
+            .saturating_add(self.free_count)
+    }
     pub fn due(&self, bytes: &ByteBudget) -> bool {
-        bytes.used() >= self.next_gc && bytes.used() > 0
+        if bytes.used() == 0 {
+            return false;
+        }
+        if bytes.used() >= self.next_gc {
+            return true;
+        }
+        // Reclaim dead slots before `self.slots` grows so tight loops reuse
+        // freed slots in O(1) memory even when popping from `free` leaves
+        // `bytes.used()` below `next_gc`.
+        !self.slots.is_empty()
+            && self.slots.capacity() > self.slots_gc_cap
+            && self.available_slots() <= self.slot_headroom()
     }
     pub fn mark(&mut self, id: Option<Id>) -> Result<()> {
         if let Some(id) = id {
@@ -192,12 +215,20 @@ impl Arena {
                 slot.cell = Cell::Free;
                 slot.next = self.free;
                 self.free = Some(id as Id);
+                self.free_count += 1;
             }
         }
         // The slot backing store stays charged. Only dead payload capacity is returned.
         self.next_gc = bytes
             .used()
             .saturating_add((bytes.remaining() / 3).clamp(128, 256 * 1024));
+        // If a full collection still left no slot headroom, let `slots` grow once
+        // before collecting again to avoid O(N^2) GC thrashing on live-heavy heaps.
+        if self.available_slots() <= self.slot_headroom() {
+            self.slots_gc_cap = self.slots.capacity();
+        } else {
+            self.slots_gc_cap = 0;
+        }
         Ok(())
     }
 }
