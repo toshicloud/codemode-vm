@@ -1,0 +1,49 @@
+[package]
+name = "toshi-codemode-vm-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+toshi-codemode-vm = { path = "../crates/toshi-codemode-vm", features = ["indirect-eval", "lookaround-regex"] }
+
+[[bin]]
+name = "compile_and_eval"
+path = "fuzz_targets/compile_and_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_and_regex"
+path = "fuzz_targets/json_and_regex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "async_cancel_interleave"
+path = "fuzz_targets/async_cancel_interleave.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_decode"
+path = "fuzz_targets/snapshot_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "js_subset"
+path = "fuzz_targets/js_subset.rs"
+test = false
+doc = false
+bench = false
