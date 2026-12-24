@@ -190,7 +190,7 @@ impl Vm {
         };
         let mut work = Vec::new();
         let mut out = String::new();
-        let mut label = v.label;
+        let mut label = self.heap.label(v)?;
         self.bytes.push(&mut work, (root, 0usize))?;
         while let Some((id, i)) = work.pop() {
             self.fuel.consume(1)?;
@@ -202,7 +202,7 @@ impl Vm {
                 out.push(',');
             }
             self.bytes.push(&mut work, (id, i + 1))?;
-            label = label.join(item.label);
+            label = label.join(self.heap.label(item)?);
             if let Kind::Array(child) = item.kind {
                 self.fuel.consume(work.len() as u64)?;
                 if work.iter().any(|(id, _)| *id == child) {
@@ -216,6 +216,7 @@ impl Vm {
                 self.bytes.push(&mut work, (child, 0))?;
             } else if !item.nullish() && item.kind != Kind::Hole {
                 let s = self.scalar_at(item, depth)?;
+                label = label.join(s.label);
                 self.append_text(&mut out, s)?;
             }
         }

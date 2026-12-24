@@ -335,4 +335,47 @@ fn math_intrinsics_propagate_provenance() {
             ("Math.hypot([x], 24)", json!(25)),
         ],
     );
+
+    // Post-insertion mutation of aliased nested Uint8Array / Array / Error / URL containers
+    // must still propagate live provenance through stringification and numeric coercion.
+    flows(
+        "const u = new Uint8Array(1); const a = [u]; u.fill(x);",
+        &[
+            ("Math.fround(a)", json!(7)),
+            ("String(a)", json!("7")),
+            ("Math.hypot(24, a)", json!(25)),
+            ("Math.hypot(Infinity, a) === Infinity", json!(true)),
+        ],
+    );
+    flows(
+        "const inner = []; const outer = [inner]; inner.push(Number(x) - 7);",
+        &[
+            ("Math.sin(outer)", json!(0)),
+            ("Math.hypot(5, outer)", json!(5)),
+        ],
+    );
+    flows(
+        "const inner = []; const outer = [inner]; inner.push(x);",
+        &[
+            ("Math.sin(outer) === Math.sin(7)", json!(true)),
+            ("Math.fround(outer)", json!(7)),
+            ("Math.hypot(24, outer)", json!(25)),
+            ("Math.hypot(Infinity, outer) === Infinity", json!(true)),
+        ],
+    );
+    flows(
+        "const u = new Uint8Array(1); const mid = [u]; const top = [mid]; u.fill(x);",
+        &[
+            ("Math.fround(top)", json!(7)),
+            ("Math.hypot(24, top)", json!(25)),
+            ("String(top)", json!("7")),
+        ],
+    );
+    flows(
+        "const e = new Error('0'); const ae = [e]; e.message = x; const url = new URL('https://x/'); const au = [url]; url.search = '?q=' + x;",
+        &[
+            ("Number.isNaN(Math.sin(ae))", json!(true)),
+            ("Number.isNaN(Math.sin(au))", json!(true)),
+        ],
+    );
 }
