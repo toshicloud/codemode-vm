@@ -296,3 +296,43 @@ fn host_json_projects_data_and_labels_at_both_boundaries() {
         }
     }
 }
+
+#[test]
+fn math_intrinsics_propagate_provenance() {
+    flows(
+        "const zero = Number(x) - 7; const unit = Number(x) / 7;",
+        &[
+            ("Math.sin(zero)", json!(0)),
+            ("Math.cos(zero)", json!(1)),
+            ("Math.tan(zero)", json!(0)),
+            ("Math.asin(zero)", json!(0)),
+            ("Math.acos(unit)", json!(0)),
+            ("Math.atan(zero)", json!(0)),
+            ("Math.sinh(zero)", json!(0)),
+            ("Math.cosh(zero)", json!(1)),
+            ("Math.tanh(zero)", json!(0)),
+            ("Math.asinh(zero)", json!(0)),
+            ("Math.acosh(unit)", json!(0)),
+            ("Math.atanh(zero)", json!(0)),
+            ("Math.exp(zero)", json!(1)),
+            ("Math.expm1(zero)", json!(0)),
+            ("Math.log1p(zero)", json!(0)),
+            ("Math.cbrt(Number(x) + 1)", json!(2)),
+            ("Math.fround(x)", json!(7)),
+            ("Math.clz32(x)", json!(29)),
+            ("Math.atan2(zero, 1)", json!(0)),
+            ("Math.atan2(0, unit)", json!(0)),
+            ("Math.imul(x, 3)", json!(21)),
+            ("Math.imul(3, x)", json!(21)),
+            ("Math.hypot(x, 24)", json!(25)),
+            ("Math.hypot(24, x)", json!(25)),
+            // Trailing argument provenance must survive early Infinity / NaN in variadic Math.hypot.
+            ("Math.hypot(Infinity, x) === Infinity", json!(true)),
+            ("Number.isNaN(Math.hypot(NaN, x))", json!(true)),
+            ("Math.hypot(Infinity, x)", Value::Null),
+            // Array-wrapped coercion must also preserve element provenance.
+            ("Math.sin([zero])", json!(0)),
+            ("Math.hypot([x], 24)", json!(25)),
+        ],
+    );
+}
