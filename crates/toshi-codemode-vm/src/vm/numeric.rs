@@ -9,9 +9,6 @@ impl Vm {
         let method = match obj.kind {
             Kind::Number(_) if key == "toString" => "Number.toString",
             Kind::Number(_) if key == "toFixed" => "Number.toFixed",
-            Kind::Native(Native::Builtin("Math")) if key == "PI" => {
-                return Ok(Some(Value::number(std::f64::consts::PI)));
-            }
             Kind::Native(Native::Number) => match key {
                 "isNaN" => "Number.isNaN",
                 "isFinite" => "Number.isFinite",
@@ -24,20 +21,49 @@ impl Vm {
                 _ => return Ok(None),
             },
             Kind::Native(Native::Builtin("Math")) => match key {
-                "min" => "Math.min",
-                "max" => "Math.max",
-                "floor" => "Math.floor",
-                "ceil" => "Math.ceil",
-                "round" => "Math.round",
-                "trunc" => "Math.trunc",
+                "E" => return Ok(Some(Value::number(std::f64::consts::E))),
+                "LN10" => return Ok(Some(Value::number(std::f64::consts::LN_10))),
+                "LN2" => return Ok(Some(Value::number(std::f64::consts::LN_2))),
+                "LOG2E" => return Ok(Some(Value::number(std::f64::consts::LOG2_E))),
+                "LOG10E" => return Ok(Some(Value::number(std::f64::consts::LOG10_E))),
+                "PI" => return Ok(Some(Value::number(std::f64::consts::PI))),
+                "SQRT1_2" => return Ok(Some(Value::number(std::f64::consts::FRAC_1_SQRT_2))),
+                "SQRT2" => return Ok(Some(Value::number(std::f64::consts::SQRT_2))),
                 "abs" => "Math.abs",
-                "pow" => "Math.pow",
-                "sqrt" => "Math.sqrt",
+                "acos" => "Math.acos",
+                "acosh" => "Math.acosh",
+                "asin" => "Math.asin",
+                "asinh" => "Math.asinh",
+                "atan" => "Math.atan",
+                "atanh" => "Math.atanh",
+                "atan2" => "Math.atan2",
+                "cbrt" => "Math.cbrt",
+                "ceil" => "Math.ceil",
+                "clz32" => "Math.clz32",
+                "cos" => "Math.cos",
+                "cosh" => "Math.cosh",
+                "exp" => "Math.exp",
+                "expm1" => "Math.expm1",
+                "floor" => "Math.floor",
+                "fround" => "Math.fround",
+                "hypot" => "Math.hypot",
+                "imul" => "Math.imul",
                 "log" => "Math.log",
+                "log1p" => "Math.log1p",
                 "log2" => "Math.log2",
                 "log10" => "Math.log10",
-                "sign" => "Math.sign",
+                "max" => "Math.max",
+                "min" => "Math.min",
+                "pow" => "Math.pow",
                 "random" => "Math.random",
+                "round" => "Math.round",
+                "sign" => "Math.sign",
+                "sin" => "Math.sin",
+                "sinh" => "Math.sinh",
+                "sqrt" => "Math.sqrt",
+                "tan" => "Math.tan",
+                "tanh" => "Math.tanh",
+                "trunc" => "Math.trunc",
                 _ => return Ok(None),
             },
             Kind::Native(Native::Builtin("Object")) => match key {
@@ -107,7 +133,7 @@ impl Vm {
                 let text = self.stringify(a)?;
                 let integer = method == "Number.parseInt";
                 let radix = if integer {
-                    (self.number(b)?.trunc() % 4294967296.) as i64 as i32
+                    coerce::to_int32(self.number(b)?)
                 } else {
                     0
                 };
@@ -137,17 +163,18 @@ impl Vm {
             }
             "Math.min" | "Math.max" => {
                 let min = method == "Math.min";
+                let len = values.len();
                 let mut best = if min {
                     f64::INFINITY
                 } else {
                     f64::NEG_INFINITY
                 };
                 let mut label = Label::TRUSTED_LOCAL;
-                for i in 0..values.len() {
+                for i in 0..len {
                     self.fuel.consume(1)?;
                     let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
-                    label = label.join(item.label);
-                    let n = self.number(item)?;
+                    let (n, item_label) = self.number_labeled(item)?;
+                    label = label.join(item_label);
                     // total_cmp orders -0 below +0. NaN wins in either direction.
                     let order = n.total_cmp(&best);
                     let better = if min { order.is_lt() } else { order.is_gt() };
@@ -157,39 +184,118 @@ impl Vm {
                 }
                 Ok(Value::number(best).tagged(label))
             }
-            "Math.pow" => {
-                let x = self.number(a)?;
-                let y = self.number(b)?;
-                let n = if y.is_nan() || (x.abs() == 1. && y.is_infinite()) {
-                    f64::NAN
-                } else {
-                    x.powf(y)
+            "Math.hypot" => self.math_hypot(args, values.len()),
+            "Math.pow" | "Math.atan2" | "Math.imul" => {
+                let (first, first_label) = self.number_labeled(a)?;
+                let (second, second_label) = self.number_labeled(b)?;
+                let n = match method {
+                    "Math.pow" => {
+                        if second.is_nan() || (first.abs() == 1. && second.is_infinite()) {
+                            f64::NAN
+                        } else {
+                            first.powf(second)
+                        }
+                    }
+                    "Math.atan2" => first.atan2(second),
+                    "Math.imul" => {
+                        coerce::to_int32(first).wrapping_mul(coerce::to_int32(second)) as f64
+                    }
+                    _ => return Err(invalid()),
                 };
-                Ok(Value::number(n).tagged(a.label.join(b.label)))
+                Ok(Value::number(n).tagged(first_label.join(second_label)))
             }
             _ if method.starts_with("Object.") || method.starts_with("Reflect.") => {
                 self.object_call(method, args, a, b)
             }
             _ => {
-                let x = self.number(a)?;
+                let (x, label) = self.number_labeled(a)?;
                 let n = match method {
-                    "Math.floor" => x.floor(),
-                    "Math.ceil" => x.ceil(),
-                    "Math.trunc" => x.trunc(),
-                    "Math.round" if x.fract() == -0.5 => x.ceil(),
-                    "Math.round" => x.round(),
                     "Math.abs" => x.abs(),
-                    "Math.sqrt" => x.sqrt(),
+                    "Math.acos" => x.acos(),
+                    "Math.acosh" => math_acosh(x),
+                    "Math.asin" => x.asin(),
+                    "Math.asinh" => math_asinh(x),
+                    "Math.atan" => x.atan(),
+                    "Math.atanh" => x.atanh(),
+                    "Math.cbrt" => x.cbrt(),
+                    "Math.ceil" => x.ceil(),
+                    "Math.clz32" => (coerce::to_int32(x) as u32).leading_zeros() as f64,
+                    "Math.cos" => x.cos(),
+                    "Math.cosh" => x.cosh(),
+                    "Math.exp" => x.exp(),
+                    "Math.expm1" => x.exp_m1(),
+                    "Math.floor" => x.floor(),
+                    "Math.fround" => (x as f32) as f64,
                     "Math.log" => x.ln(),
+                    "Math.log1p" => x.ln_1p(),
                     "Math.log2" => x.log2(),
                     "Math.log10" => x.log10(),
+                    "Math.round" if x.fract() == -0.5 => x.ceil(),
+                    "Math.round" => x.round(),
                     "Math.sign" if x == 0. => x,
                     "Math.sign" => x.signum(),
+                    "Math.sin" => x.sin(),
+                    "Math.sinh" => x.sinh(),
+                    "Math.sqrt" => x.sqrt(),
+                    "Math.tan" => x.tan(),
+                    "Math.tanh" => x.tanh(),
+                    "Math.trunc" => x.trunc(),
                     _ => return Err(invalid()),
                 };
-                Ok(Value::number(n).tagged(a.label))
+                Ok(Value::number(n).tagged(label))
             }
         }
+    }
+
+    fn math_hypot(&mut self, args: Id, len: usize) -> Exec<Value> {
+        // ECMA-262 §21.3.2.18: coerce every argument left-to-right before deciding
+        // the result; any ±∞ dominates NaN, empty or all ±0 yields +0, and dynamic
+        // max-rescaling with Neumaier compensation avoids overflow, underflow, and
+        // heap allocations.
+        let mut label = Label::TRUSTED_LOCAL;
+        let mut has_inf = false;
+        let mut has_nan = false;
+        let mut max = 0.0_f64;
+        let mut sum = 0.0_f64;
+        let mut comp = 0.0_f64;
+        for i in 0..len {
+            self.fuel.consume(1)?;
+            let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+            let (n, item_label) = self.number_labeled(item)?;
+            label = label.join(item_label);
+            if n.is_infinite() {
+                has_inf = true;
+            } else if n.is_nan() {
+                has_nan = true;
+            } else if !has_inf && !has_nan {
+                let a = n.abs();
+                if a > 0.0 {
+                    if a > max {
+                        if max > 0.0 {
+                            let ratio = max / a;
+                            let r2 = ratio * ratio;
+                            sum *= r2;
+                            comp *= r2;
+                        }
+                        max = a;
+                        neumaier_add(&mut sum, &mut comp, 1.0);
+                    } else {
+                        let ratio = a / max;
+                        neumaier_add(&mut sum, &mut comp, ratio * ratio);
+                    }
+                }
+            }
+        }
+        let result = if has_inf {
+            f64::INFINITY
+        } else if has_nan {
+            f64::NAN
+        } else if max == 0.0 {
+            0.0
+        } else {
+            max * (sum + comp).sqrt()
+        };
+        Ok(Value::number(result).tagged(label))
     }
 
     fn number_string(&mut self, receiver: Value, radix: Value) -> Exec<Value> {
@@ -347,4 +453,85 @@ fn parse_float(input: &str) -> f64 {
         .get(..input.len() - rest.len())
         .and_then(|s| s.parse().ok())
         .unwrap_or(f64::NAN)
+}
+
+fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
+    let t = *sum + term;
+    *comp += if sum.abs() >= term.abs() {
+        (*sum - t) + term
+    } else {
+        (term - t) + *sum
+    };
+    *sum = t;
+}
+
+fn math_asinh(x: f64) -> f64 {
+    // Avoid intermediate overflow in `x + sqrt(x^2 + 1)` for large finite |x|.
+    if x.is_finite() && x.abs() > 1e154 {
+        (x.abs().ln() + std::f64::consts::LN_2).copysign(x)
+    } else {
+        x.asinh()
+    }
+}
+
+fn math_acosh(x: f64) -> f64 {
+    // Avoid intermediate overflow in `x + sqrt(x^2 - 1)` for large finite x.
+    if x.is_finite() && x > 1e154 {
+        x.ln() + std::f64::consts::LN_2
+    } else {
+        x.acosh()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_finite_inverse_hyperbolics_do_not_overflow() {
+        let want = f64::MAX.ln() + std::f64::consts::LN_2;
+        assert!((math_asinh(f64::MAX) - want).abs() <= 1e-12);
+        assert!((math_asinh(-f64::MAX) + want).abs() <= 1e-12);
+        assert!((math_acosh(f64::MAX) - want).abs() <= 1e-12);
+        assert_eq!(math_asinh(f64::INFINITY), f64::INFINITY);
+        assert_eq!(math_asinh(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert_eq!(math_acosh(f64::INFINITY), f64::INFINITY);
+        assert!(math_acosh(f64::NEG_INFINITY).is_nan());
+        assert_eq!(math_asinh(-0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(math_acosh(1.0).to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn hypot_does_not_allocate_and_charges_fuel() -> Exec {
+        let mut vm = Vm::new(VmConfig {
+            max_fuel: 100,
+            ..VmConfig::default()
+        });
+        let args = vm.array()?;
+        for _ in 0..64 {
+            vm.append(args, Value::number(1.0))?;
+        }
+        let id = args.id().ok_or_else(invalid)?;
+        let bytes_before = vm.bytes.used();
+        let fuel_before = vm.fuel.consumed();
+        let out = vm.math_hypot(id, 64)?;
+        assert_eq!(vm.bytes.used(), bytes_before);
+        assert!(vm.fuel.consumed() >= fuel_before + 64);
+        assert_eq!(out.kind, Kind::Number(8.0));
+
+        // Exhaust fuel inside math_hypot on a large argument list.
+        let mut tight = Vm::new(VmConfig {
+            max_fuel: 20,
+            ..VmConfig::default()
+        });
+        let big = tight.array()?;
+        for _ in 0..32 {
+            tight.append(big, Value::number(3.0))?;
+        }
+        let err = tight
+            .math_hypot(big.id().ok_or_else(invalid)?, 32)
+            .expect_err("must exhaust fuel");
+        assert!(matches!(err, VmError::FuelExhausted { .. }));
+        Ok(())
+    }
 }

@@ -296,3 +296,86 @@ fn host_json_projects_data_and_labels_at_both_boundaries() {
         }
     }
 }
+
+#[test]
+fn math_intrinsics_propagate_provenance() {
+    flows(
+        "const zero = Number(x) - 7; const unit = Number(x) / 7;",
+        &[
+            ("Math.sin(zero)", json!(0)),
+            ("Math.cos(zero)", json!(1)),
+            ("Math.tan(zero)", json!(0)),
+            ("Math.asin(zero)", json!(0)),
+            ("Math.acos(unit)", json!(0)),
+            ("Math.atan(zero)", json!(0)),
+            ("Math.sinh(zero)", json!(0)),
+            ("Math.cosh(zero)", json!(1)),
+            ("Math.tanh(zero)", json!(0)),
+            ("Math.asinh(zero)", json!(0)),
+            ("Math.acosh(unit)", json!(0)),
+            ("Math.atanh(zero)", json!(0)),
+            ("Math.exp(zero)", json!(1)),
+            ("Math.expm1(zero)", json!(0)),
+            ("Math.log1p(zero)", json!(0)),
+            ("Math.cbrt(Number(x) + 1)", json!(2)),
+            ("Math.fround(x)", json!(7)),
+            ("Math.clz32(x)", json!(29)),
+            ("Math.atan2(zero, 1)", json!(0)),
+            ("Math.atan2(0, unit)", json!(0)),
+            ("Math.imul(x, 3)", json!(21)),
+            ("Math.imul(3, x)", json!(21)),
+            ("Math.hypot(x, 24)", json!(25)),
+            ("Math.hypot(24, x)", json!(25)),
+            // Trailing argument provenance must survive early Infinity / NaN in variadic Math.hypot.
+            ("Math.hypot(Infinity, x) === Infinity", json!(true)),
+            ("Number.isNaN(Math.hypot(NaN, x))", json!(true)),
+            ("Math.hypot(Infinity, x)", Value::Null),
+            // Array-wrapped coercion must also preserve element provenance.
+            ("Math.sin([zero])", json!(0)),
+            ("Math.hypot([x], 24)", json!(25)),
+        ],
+    );
+
+    // Post-insertion mutation of aliased nested Uint8Array / Array / Error / URL containers
+    // must still propagate live provenance through stringification and numeric coercion.
+    flows(
+        "const u = new Uint8Array(1); const a = [u]; u.fill(x);",
+        &[
+            ("Math.fround(a)", json!(7)),
+            ("String(a)", json!("7")),
+            ("Math.hypot(24, a)", json!(25)),
+            ("Math.hypot(Infinity, a) === Infinity", json!(true)),
+        ],
+    );
+    flows(
+        "const inner = []; const outer = [inner]; inner.push(Number(x) - 7);",
+        &[
+            ("Math.sin(outer)", json!(0)),
+            ("Math.hypot(5, outer)", json!(5)),
+        ],
+    );
+    flows(
+        "const inner = []; const outer = [inner]; inner.push(x);",
+        &[
+            ("Math.sin(outer) === Math.sin(7)", json!(true)),
+            ("Math.fround(outer)", json!(7)),
+            ("Math.hypot(24, outer)", json!(25)),
+            ("Math.hypot(Infinity, outer) === Infinity", json!(true)),
+        ],
+    );
+    flows(
+        "const u = new Uint8Array(1); const mid = [u]; const top = [mid]; u.fill(x);",
+        &[
+            ("Math.fround(top)", json!(7)),
+            ("Math.hypot(24, top)", json!(25)),
+            ("String(top)", json!("7")),
+        ],
+    );
+    flows(
+        "const e = new Error('0'); const ae = [e]; e.message = x; const url = new URL('https://x/'); const au = [url]; url.search = '?q=' + x;",
+        &[
+            ("Number.isNaN(Math.sin(ae))", json!(true)),
+            ("Number.isNaN(Math.sin(au))", json!(true)),
+        ],
+    );
+}

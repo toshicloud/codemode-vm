@@ -37,8 +37,11 @@ fn parse_number(s: &str) -> f64 {
     s.parse().unwrap_or(f64::NAN)
 }
 
-fn int(n: f64) -> i32 {
-    (n.trunc() % 4294967296.) as i64 as i32
+pub(super) fn to_int32(n: f64) -> i32 {
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    (n.trunc() % 4_294_967_296.0) as i64 as i32
 }
 fn primitive(v: Value) -> bool {
     !matches!(
@@ -69,20 +72,26 @@ impl Vm {
             _ => true,
         })
     }
-    pub(super) fn number(&mut self, v: Value) -> Exec<f64> {
-        Ok(match v.kind {
+    pub(super) fn number_labeled(&mut self, v: Value) -> Exec<(f64, Label)> {
+        let mut label = self.heap.label(v)?;
+        let n = match v.kind {
             Kind::Number(n) => n,
             Kind::Bool(b) => u8::from(b) as f64,
             Kind::Null => 0.,
             Kind::Undefined | Kind::Hole => f64::NAN,
-            Kind::Date(_) => return self.date_time(v),
+            Kind::Date(_) => self.date_time(v)?,
             _ => {
                 let s = self.stringify(v)?;
+                label = label.join(s.label);
                 let text = self.heap.text(s)?;
                 self.fuel.consume(text.len() as u64)?;
                 parse_number(text)
             }
-        })
+        };
+        Ok((n, label))
+    }
+    pub(super) fn number(&mut self, v: Value) -> Exec<f64> {
+        Ok(self.number_labeled(v)?.0)
     }
     fn append_text(&mut self, out: &mut String, text: Value) -> Exec {
         let s = self.heap.text(text)?;
@@ -181,7 +190,7 @@ impl Vm {
         };
         let mut work = Vec::new();
         let mut out = String::new();
-        let mut label = v.label;
+        let mut label = self.heap.label(v)?;
         self.bytes.push(&mut work, (root, 0usize))?;
         while let Some((id, i)) = work.pop() {
             self.fuel.consume(1)?;
@@ -193,7 +202,7 @@ impl Vm {
                 out.push(',');
             }
             self.bytes.push(&mut work, (id, i + 1))?;
-            label = label.join(item.label);
+            label = label.join(self.heap.label(item)?);
             if let Kind::Array(child) = item.kind {
                 self.fuel.consume(work.len() as u64)?;
                 if work.iter().any(|(id, _)| *id == child) {
@@ -207,6 +216,7 @@ impl Vm {
                 self.bytes.push(&mut work, (child, 0))?;
             } else if !item.nullish() && item.kind != Kind::Hole {
                 let s = self.scalar_at(item, depth)?;
+                label = label.join(s.label);
                 self.append_text(&mut out, s)?;
             }
         }
@@ -218,7 +228,7 @@ impl Vm {
         let k = match op {
             U::UnaryPlus => Kind::Number(self.number(v)?),
             U::UnaryNegation => Kind::Number(-self.number(v)?),
-            U::BitwiseNot => Kind::Number((!int(self.number(v)?)) as f64),
+            U::BitwiseNot => Kind::Number((!to_int32(self.number(v)?)) as f64),
             U::LogicalNot => Kind::Bool(!self.truthy(v)?),
             U::Void => Kind::Undefined,
             U::Typeof => Kind::Static(match v.kind {
@@ -344,7 +354,7 @@ impl Vm {
                     }))
                 } else {
                     let (x, y) = (self.number(a)?, self.number(b)?);
-                    let shift = (int(y) as u32) & 31;
+                    let shift = (to_int32(y) as u32) & 31;
                     Kind::Number(match op {
                         B::Addition => x + y,
                         B::Subtraction => x - y,
@@ -355,12 +365,12 @@ impl Vm {
                             f64::NAN
                         }
                         B::Exponential => x.powf(y),
-                        B::BitwiseOR => (int(x) | int(y)) as f64,
-                        B::BitwiseXOR => (int(x) ^ int(y)) as f64,
-                        B::BitwiseAnd => (int(x) & int(y)) as f64,
-                        B::ShiftLeft => (int(x) << shift) as f64,
-                        B::ShiftRight => (int(x) >> shift) as f64,
-                        B::ShiftRightZeroFill => ((int(x) as u32) >> shift) as f64,
+                        B::BitwiseOR => (to_int32(x) | to_int32(y)) as f64,
+                        B::BitwiseXOR => (to_int32(x) ^ to_int32(y)) as f64,
+                        B::BitwiseAnd => (to_int32(x) & to_int32(y)) as f64,
+                        B::ShiftLeft => (to_int32(x) << shift) as f64,
+                        B::ShiftRight => (to_int32(x) >> shift) as f64,
+                        B::ShiftRightZeroFill => ((to_int32(x) as u32) >> shift) as f64,
                         _ => return Err(invalid()),
                     })
                 }
