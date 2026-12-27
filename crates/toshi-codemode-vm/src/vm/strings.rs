@@ -84,6 +84,8 @@ impl Vm {
             return Ok(None);
         }
         let method = match key {
+            "toString" => "String.toString",
+            "valueOf" => "String.valueOf",
             "slice" => "String.slice",
             "substring" => "String.substring",
             "trim" => "String.trim",
@@ -208,6 +210,12 @@ impl Vm {
         }
         if method == "String.raw" {
             return self.string_raw(args);
+        }
+        if matches!(method, "String.toString" | "String.valueOf") {
+            if !receiver.string() {
+                return Err(exception("TypeError", "expected string"));
+            }
+            return Ok(receiver);
         }
         if receiver.nullish() {
             return Err(exception("TypeError", "missing string receiver"));

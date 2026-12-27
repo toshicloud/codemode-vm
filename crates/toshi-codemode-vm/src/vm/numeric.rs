@@ -8,6 +8,7 @@ impl Vm {
     pub(super) fn numeric_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let method = match obj.kind {
             Kind::Number(_) if key == "toString" => "Number.toString",
+            Kind::Number(_) if key == "valueOf" => "Number.valueOf",
             Kind::Number(_) if key == "toFixed" => "Number.toFixed",
             Kind::Native(Native::Number) => match key {
                 "isNaN" => "Number.isNaN",
@@ -108,6 +109,12 @@ impl Vm {
             "Math" => Err(exception("TypeError", "Math is not callable")),
             "Object.hasOwnProperty" => self.object_call("Object.hasOwn", args, receiver, a),
             "Number.toString" => self.number_string(receiver, a),
+            "Number.valueOf" => {
+                if !matches!(receiver.kind, Kind::Number(_)) {
+                    return Err(exception("TypeError", "expected number"));
+                }
+                Ok(receiver)
+            }
             "Number.coerceNaN" | "Number.coerceFinite" => {
                 let n = self.number(a)?;
                 let yes = if method == "Number.coerceNaN" {
