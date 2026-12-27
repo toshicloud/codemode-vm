@@ -48,6 +48,41 @@ fn flows(setup: &str, cases: &[(&str, Value)]) {
 }
 
 #[test]
+fn primitive_methods_preserve_receiver_labels() {
+    flows(
+        "",
+        &[
+            ("x.toString()", json!("7")),
+            ("x.valueOf()", json!("7")),
+            ("(typeof x).toString()", json!("string")),
+            ("(typeof x).valueOf()", json!("string")),
+            ("Boolean(x).toString()", json!("true")),
+            ("Boolean(x).valueOf()", json!(true)),
+            ("Number(x).valueOf()", json!(7)),
+        ],
+    );
+}
+
+#[test]
+fn primitive_methods_ignore_argument_labels() {
+    for (expr, expected) in [
+        ("'ok'.toString(x)", json!("ok")),
+        ("'ok'.valueOf(x)", json!("ok")),
+        ("true.toString(x)", json!("true")),
+        ("false.valueOf(x)", json!(false)),
+        ("(42).valueOf(x)", json!(42)),
+    ] {
+        for label in LABELS {
+            let StepResult::Completed(out) = run(&format!("return {expr}"), label, None) else {
+                panic!("did not complete: {expr}");
+            };
+            assert_eq!(out.value, expected, "{expr}");
+            assert_eq!(out.label, Label::TRUSTED_LOCAL, "{expr}");
+        }
+    }
+}
+
+#[test]
 fn builtins_observe_provenance_at_each_boundary() {
     flows(
         "",

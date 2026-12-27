@@ -15,6 +15,69 @@ fn run(src: &str, config: VmConfig) -> Result<Value, VmError> {
 }
 
 #[test]
+fn primitive_methods_preserve_values_and_number_radix() {
+    let result = run(
+        r#"
+        const kind = typeof 42, empty = String(), text = "abcd".slice(1);
+        return [kind.toString(), kind.valueOf(), empty.toString(), empty.valueOf(),
+            text.toString(), text.valueOf(), true.toString(), false.toString(),
+            true.valueOf(), false.valueOf(), (42).valueOf(), Number.isNaN(NaN.valueOf()),
+            Object.is((-0).valueOf(), -0), (42).toString(16), (42).toString(2)];
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        json!([
+            "number", "number", "", "", "bcd", "bcd", "true", "false", true, false, 42, true, true,
+            "2a", "101010"
+        ])
+    );
+}
+
+#[test]
+fn primitive_methods_require_matching_borrowed_receivers() {
+    for (method, valid, invalid, expected) in [
+        ("'a'.toString", "'b'", "42", json!("b")),
+        ("'a'.valueOf", "'b'", "42", json!("b")),
+        ("true.toString", "false", "1", json!("false")),
+        ("true.valueOf", "false", "1", json!(false)),
+        ("(1).valueOf", "42", "'42'", json!(42)),
+    ] {
+        let src = format!(
+            r#"
+            const f = {method};
+            let callError, applyError;
+            try {{ f.call({invalid}); }} catch (e) {{ callError = e.name; }}
+            try {{ f.apply({invalid}, []); }} catch (e) {{ applyError = e.name; }}
+            return [f.call({valid}), f.apply({valid}, []), callError, applyError];
+            "#
+        );
+        assert_eq!(
+            run(&src, VmConfig::default()).unwrap(),
+            json!([expected, expected, "TypeError", "TypeError"]),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn primitive_to_string_formats_settled_tool_results() {
+    let result = run(
+        r#"
+        const results = await Promise.allSettled([
+            Promise.resolve({output: "stdout"}), Promise.resolve("text"), Promise.reject("error")
+        ]);
+        return results.map(x => (x.value?.output ?? x.value ?? x.reason).toString().slice(0, 5400));
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(result, json!(["stdout", "text", "error"]));
+}
+
+#[test]
 fn utf16_positions_and_missing_units() {
     let result = run(
         r#"

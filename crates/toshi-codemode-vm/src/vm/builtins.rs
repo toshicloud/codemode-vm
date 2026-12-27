@@ -62,6 +62,14 @@ impl Vm {
                     self.matching_get(obj, key)
                 }
             }
+            Kind::Bool(_) => {
+                let method = match key {
+                    "toString" => "Boolean.toString",
+                    "valueOf" => "Boolean.valueOf",
+                    _ => return Ok(None),
+                };
+                Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
+            }
             Kind::Native(Native::Builtin("JSON")) => self.json_get(obj, key),
             Kind::Number(_)
             | Kind::Native(Native::Number | Native::Builtin("Math" | "Object" | "Reflect")) => {
@@ -85,6 +93,16 @@ impl Vm {
             Some("JSON") => self.json_call(method, receiver, args),
             Some("Math" | "Number" | "Object" | "Reflect") => {
                 self.numeric_call(method, receiver, args)
+            }
+            Some("Boolean") => {
+                if !matches!(receiver.kind, Kind::Bool(_)) {
+                    return Err(exception("TypeError", "expected boolean"));
+                }
+                match method {
+                    "Boolean.toString" => self.stringify(receiver),
+                    "Boolean.valueOf" => Ok(receiver),
+                    _ => Err(invalid()),
+                }
             }
             Some("Array") => self.arrays_call(method, receiver, args),
             Some("Map" | "Set") => self.collections_call(method, receiver, args),
