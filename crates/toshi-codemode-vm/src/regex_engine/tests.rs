@@ -98,6 +98,26 @@ fn lookaround_keeps_context_and_captures() -> Result<(), VmError> {
 
 #[cfg(feature = "lookaround-regex")]
 #[test]
+fn lookaround_limits_the_whole_input_to_256_kib() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::default());
+    let re = RegexEngine::default().compile_budgeted("(?<=a)a(?=a)", "", &mut bytes, &mut fuel)?;
+    let input = "a".repeat(256 * 1024 + 1);
+    for len in [64 * 1024, 256 * 1024] {
+        assert_eq!(
+            re.search_at(&input[..len], 1, &mut bytes, &mut fuel)?,
+            Some(1..2)
+        );
+    }
+    assert!(matches!(
+        re.search_at(&input, 1, &mut bytes, &mut fuel),
+        Err(VmError::Exception { kind: "RangeError", message, .. })
+            if message == "regex execution limit exceeded"
+    ));
+    Ok(())
+}
+
+#[cfg(feature = "lookaround-regex")]
+#[test]
 fn unbounded_repeats_and_delegates_have_limits() {
     let mut pattern = "(?=a)a?".to_owned();
     for _ in 0..11 {
