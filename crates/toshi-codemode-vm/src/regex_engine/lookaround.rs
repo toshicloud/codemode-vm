@@ -9,7 +9,7 @@ use crate::host::Label;
 use fancy_regex::{Expr, Regex, RegexBuilder};
 
 const BACKTRACK_LIMIT: usize = 100_000;
-const INPUT_LIMIT: usize = 16 * 1024;
+const INPUT_LIMIT: usize = 256 * 1024;
 const LIMIT: VmError = VmError::Exception {
     kind: "RangeError",
     message: Cow::Borrowed("regex execution limit exceeded"),

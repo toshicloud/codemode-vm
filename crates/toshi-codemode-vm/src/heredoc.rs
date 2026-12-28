@@ -11,12 +11,13 @@
 //! ```
 //!
 //! Top-level heredoc declarations (outside any `{ ... }` block or template `${...}`) are hoisted
-//! into a single-line `const <ident> = <json-string>; ` prefix (matching [`prepend_inputs`]) so
+//! into a single-line `let <ident> = <json-string>; ` prefix so
 //! references above the heredoc never hit a TDZ `ReferenceError`; block-scoped declarations stay
 //! in place. In both cases, the exact number of blank lines consumed by the heredoc block is left
 //! in place so source line numbers remain unchanged (columns on line 1 shift right by any hoisted
 //! prefix). Declarations inside string literals, template literals, block comments, or regular
-//! expressions are ignored.
+//! expressions are ignored. A bare closing tag takes priority over a `// TAG` comment, which
+//! closes the heredoc only if no bare tag follows.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +34,7 @@ pub const MAX_INPUT_BINDINGS: usize = 32;
 /// [`validate_input_ident_with_reserved`].
 pub const DEFAULT_RESERVED_GLOBALS: &[&str] = &["console"];
 
-/// JavaScript reserved keywords that cannot be bound by `const <ident> = ...`.
+/// JavaScript reserved keywords that cannot be used as `let` or `const` binding names.
 const RESERVED_IDENTS: &[&str] = &[
     "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
     "delete", "do", "else", "enum", "eval", "export", "extends", "false", "finally", "for",
@@ -181,7 +182,7 @@ pub fn prepend_inputs_with_reserved(
     Ok(prefix)
 }
 
-/// Expands raw `// @input: <ident> <<'TAG'` (or `<<TAG`) heredoc blocks into JSON-escaped `const`
+/// Expands raw `// @input: <ident> <<'TAG'` (or `<<TAG`) heredoc blocks into JSON-escaped `let`
 /// declarations while preserving line numbers. Returns `Err(message)` on unterminated heredocs,
 /// reserved identifiers, or output exceeding [`MAX_EXPANDED_BYTES`].
 pub fn expand(source: &str) -> Result<String, String> {
@@ -238,42 +239,22 @@ pub fn expand_with_spans_and_reserved(
                     ));
                 }
                 let body_start = line_end + 1;
-                let mut pos = body_start;
-                let mut newlines: usize = 1;
-                let mut found_at: Option<usize> = None;
-                while pos <= n {
-                    let next_nl = bytes[pos..]
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .map(|off| pos + off);
-                    let raw_end = next_nl.unwrap_or(n);
-                    let trimmed_cr = source[pos..raw_end]
-                        .strip_suffix('\r')
-                        .unwrap_or(&source[pos..raw_end]);
-                    if trimmed_cr == parsed.tag {
-                        found_at = Some(pos);
-                        if next_nl.is_some() {
-                            newlines += 1;
-                            pos = raw_end + 1;
-                        } else {
-                            pos = n;
-                        }
-                        break;
-                    }
-                    match next_nl {
-                        Some(nl_pos) => {
-                            newlines += 1;
-                            pos = nl_pos + 1;
-                        }
-                        None => break,
-                    }
-                }
-                let Some(delim_start) = found_at else {
+                // A comment that looks like a closer is still payload if a bare tag follows.
+                let Some(delimiter) = find_delimiter(source, body_start, |line| line == parsed.tag)
+                    .or_else(|| {
+                        find_delimiter(source, body_start, |line| {
+                            line.trim_start_matches([' ', '\t'])
+                                .strip_prefix("//")
+                                .is_some_and(|rest| rest.trim_matches([' ', '\t']) == parsed.tag)
+                        })
+                    })
+                else {
                     return Err(format!(
                         "unterminated heredoc for `{}`: missing closing delimiter `{}`",
                         parsed.ident, parsed.tag
                     ));
                 };
+                let delim_start = delimiter.start;
                 // Slice body verbatim (preserving CRLF or mixed line endings inside the payload)
                 // and strip only the single line break separating the last body line from the
                 // delimiter line.
@@ -288,14 +269,14 @@ pub fn expand_with_spans_and_reserved(
                 };
                 let encoded = encode_js_string(body)?;
                 if braces.is_empty() {
-                    hoisted.push_str("const ");
+                    hoisted.push_str("let ");
                     hoisted.push_str(parsed.ident);
                     hoisted.push_str(" = ");
                     hoisted.push_str(&encoded);
                     hoisted.push_str("; ");
                 } else {
                     out.push_str(parsed.indent);
-                    out.push_str("const ");
+                    out.push_str("let ");
                     out.push_str(parsed.ident);
                     out.push_str(" = ");
                     out.push_str(&encoded);
@@ -314,6 +295,8 @@ pub fn expand_with_spans_and_reserved(
                     close_line,
                     later_tag_line: None,
                 });
+                let newlines =
+                    close_line - header_line + usize::from(source[..delimiter.end].ends_with('\n'));
                 for _ in 0..newlines {
                     out.push('\n');
                 }
@@ -322,7 +305,7 @@ pub fn expand_with_spans_and_reserved(
                         "expanded heredoc program exceeds maximum size of {MAX_EXPANDED_BYTES} bytes"
                     ));
                 }
-                i = pos;
+                i = delimiter.end;
                 at_line_start = true;
                 allow_regex = true;
                 last_paren_head = false;
@@ -555,6 +538,22 @@ pub fn expand_with_spans_and_reserved(
     }
     hoisted.push_str(&out);
     Ok((hoisted, spans))
+}
+
+/// Returns the delimiter's byte range, including its line ending if present.
+fn find_delimiter(
+    source: &str,
+    mut pos: usize,
+    matches: impl Fn(&str) -> bool,
+) -> Option<std::ops::Range<usize>> {
+    for raw in source[pos..].split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        if matches(line.strip_suffix('\r').unwrap_or(line)) {
+            return Some(pos..pos + raw.len());
+        }
+        pos += raw.len();
+    }
+    None
 }
 
 /// Parses a `// @input: <ident> <<'TAG'` or `// @input: <ident> <<TAG` line.

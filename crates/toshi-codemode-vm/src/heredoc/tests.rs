@@ -30,7 +30,7 @@ fn expands_single_quoted_heredoc_with_backticks_templates_and_escapes_preserving
     assert_eq!(
         expanded,
         format!(
-            "const content = {expected_lit}; // line 1\n\n\n\n\nawait tools.write({{ path: \"a.py\", content }});\n"
+            "let content = {expected_lit}; // line 1\n\n\n\n\nawait tools.write({{ path: \"a.py\", content }});\n"
         )
     );
     assert_eq!(
@@ -49,9 +49,9 @@ fn expands_single_quoted_heredoc_with_backticks_templates_and_escapes_preserving
 fn supports_unquoted_tag_preserves_crlf_body_empty_body_and_indented_blocks() {
     let src = "if (ok) {\r\n  // @input: empty <<END_1\r\nEND_1\r\n  // @input: msg <<END-2\r\nline1\r\nline2\r\nEND-2\r\n  console.log(empty, msg);\r\n}";
     let expanded = expand(src).unwrap();
-    assert!(expanded.contains("  const empty = \"\";\n\n"), "{expanded}");
+    assert!(expanded.contains("  let empty = \"\";\n\n"), "{expanded}");
     assert!(
-        expanded.contains("  const msg = \"line1\\r\\nline2\";\n\n\n\n"),
+        expanded.contains("  let msg = \"line1\\r\\nline2\";\n\n\n\n"),
         "CRLF inside payload must be preserved verbatim: {expanded}"
     );
     assert_eq!(
@@ -84,13 +84,58 @@ fn ignores_directives_inside_strings_templates_and_block_comments() {
         "block comment untouched: {expanded}"
     );
     assert!(
-        expanded.starts_with("const real = \"hello `world`\"; "),
+        expanded.starts_with("let real = \"hello `world`\"; "),
         "real heredoc hoisted: {expanded}"
     );
     assert!(
         expanded.ends_with("\n\n\nconsole.log(real);\n"),
         "heredoc blank lines preserved: {expanded}"
     );
+}
+
+#[test]
+fn comment_closers_allow_horizontal_whitespace_and_preserve_lines() {
+    for close in ["// EOF", "  //  EOF", "//EOF", "\t//\tEOF \t\r"] {
+        let src = format!("// @input: body <<'EOF'\nhello\n{close}\nreturn body;");
+        let (expanded, spans) = super::expand_with_spans(&src).unwrap();
+        assert_eq!(expanded, "let body = \"hello\"; \n\n\nreturn body;");
+        assert_eq!(spans[0].close_line, 3);
+    }
+    for close in ["// EOF extra", "// EOF2", "/// EOF"] {
+        let src = format!("// @input: body <<EOF\nhello\n{close}");
+        assert!(expand(&src).unwrap_err().contains("unterminated heredoc"));
+    }
+}
+
+#[test]
+fn bare_closer_takes_priority_over_comment_in_body() {
+    let src = "// @input: body <<EOF\nbefore\n// EOF\nafter\nEOF";
+    let (expanded, spans) = super::expand_with_spans(src).unwrap();
+    assert!(expanded.contains(r#""before\n// EOF\nafter""#));
+    assert_eq!(spans[0].close_line, 5);
+}
+
+#[test]
+fn heredoc_bindings_can_be_reassigned_in_the_vm() {
+    let src = concat!(
+        "// @input: body <<EOF\nhello\nEOF\n",
+        "body = body + \"!\";\n",
+        "{\n  // @input: suffix <<END\n?\nEND\n",
+        "  suffix = suffix + \"!\";\n  body = body + suffix;\n}\n",
+        "return body;",
+    );
+    let config = crate::VmConfig::default();
+    let program = crate::compile_script(&expand(src).unwrap(), &config.compile).unwrap();
+    let mut vm = crate::Vm::new(config);
+    vm.load(program);
+    let out = loop {
+        match vm.step().unwrap() {
+            crate::StepResult::Yielded => continue,
+            crate::StepResult::Completed(out) => break out,
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    };
+    assert_eq!(out.value, "hello!?!");
 }
 
 #[test]
@@ -144,12 +189,12 @@ fn hoists_bottom_top_level_heredocs_and_keeps_block_heredocs_in_place() {
     let expanded = expand(src).unwrap();
     assert!(
         expanded.starts_with(
-            "const protocolRs = \"pub struct Proto;\"; const libRs = \"pub mod protocol;\"; // top\n"
+            "let protocolRs = \"pub struct Proto;\"; let libRs = \"pub mod protocol;\"; // top\n"
         ),
         "{expanded}"
     );
     assert!(
-        expanded.contains("  const scoped = \"inside\";\n\n\n  out.push(scoped);\n"),
+        expanded.contains("  let scoped = \"inside\";\n\n\n  out.push(scoped);\n"),
         "{expanded}"
     );
     assert_eq!(
