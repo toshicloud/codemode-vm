@@ -143,7 +143,7 @@ impl BudgetedRegex {
 
     /// Fuel for a search from `start`: for the text it reads if that can be measured, else for all
     /// that is left. A search from the beginning always pays for the whole text.
-    fn price(&mut self, input: &str, start: usize, bytes: &mut ByteBudget) -> usize {
+    fn price(&mut self, input: &str, start: usize) -> usize {
         let rest = input.len().saturating_sub(start);
         if start == 0 || rest <= METER_MIN_TEXT {
             return rest;
@@ -158,11 +158,8 @@ impl BudgetedRegex {
                 *spent += rest;
                 return rest;
             }
-            self.metering = match Meter::build(pattern, self.flags, self.size_limit, bytes) {
-                Some((meter, reserved)) => {
-                    self.charged += reserved;
-                    Metering::On(Box::new(meter))
-                }
+            self.metering = match Meter::build(pattern, self.flags, self.size_limit) {
+                Some(meter) => Metering::On(Box::new(meter)),
                 None => Metering::Unavailable,
             };
         }
@@ -170,9 +167,20 @@ impl BudgetedRegex {
             return rest;
         };
         // Few searches can read this much of what's left, so those may as well pay in full.
-        meter
-            .measure(input, start, (rest / 64).max(256))
-            .map_or(rest, |cost| cost.min(rest))
+        match meter.settled(input, start, (rest / 64).max(256)) {
+            Ok(Some(read)) => rest.min(read * meter.rate),
+            Ok(None) => rest,
+            Err(_) => {
+                // A pattern that fills the cache costs more to measure than that saves.
+                self.metering = Metering::Unavailable;
+                rest
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn has_meter(&self) -> bool {
+        matches!(self.metering, Metering::On(_))
     }
 
     fn prepare(
@@ -248,7 +256,7 @@ impl BudgetedRegex {
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<Option<RegexMatch>, VmError> {
-        let price = self.price(input, start, bytes);
+        let price = self.price(input, start);
         self.exec_for(input, start, price, bytes, fuel)
     }
 

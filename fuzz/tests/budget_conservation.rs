@@ -398,3 +398,30 @@ fn oom_step_sweep_never_panics_and_reports_clean_errors() {
         assert!(saw_ok, "{name}: sweep never completed even at 256 KiB");
     }
 }
+
+/// The heap isn't charged for a regex's search meter, so it must fit in what the regex reserved.
+#[test]
+fn a_metered_regex_stays_within_its_reservation() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text = "the quick brown fox, naïve café 12 jumps over \"the lazy\" dog\n".repeat(300);
+    // The last is about the largest pattern that gets a meter.
+    for pattern in ["[a-z]+", r"\s+|\p{L}+|[^]", r"\p{L}{14}|[^]"] {
+        let config = VmConfig {
+            max_fuel: u64::MAX,
+            ..VmConfig::default()
+        };
+        let script = "const re = new RegExp(pattern, 'gu'); while (re.exec(text)); return true;";
+        let program = compile_script(script, &config.compile).expect("valid script");
+        let before = LIVE_BYTES.load(Ordering::Relaxed);
+        let mut vm = Vm::new(config);
+        vm.load(program);
+        for (name, value) in [("pattern", pattern), ("text", &text)] {
+            vm.set_global_json(name, json!(value), Label::TRUSTED_LOCAL)
+                .unwrap();
+        }
+        while matches!(vm.step().expect("within limits"), StepResult::Yielded) {}
+        let live = LIVE_BYTES.load(Ordering::Relaxed) - before;
+        let charged = vm.byte_budget().used() as isize;
+        assert!(live <= charged, "/{pattern}/: {live} bytes live, {charged} charged");
+    }
+}

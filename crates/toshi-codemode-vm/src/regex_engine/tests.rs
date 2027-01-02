@@ -234,11 +234,9 @@ fn visit(pattern: &str, flags: &str, input: &str) -> Result<(u64, u64), VmError>
             break;
         }
     }
-    assert!(
-        re.charged_bytes() > program,
-        "/{pattern}/{flags} never earned a meter"
-    );
-    assert_eq!(bytes.used(), re.charged_bytes());
+    assert!(re.has_meter(), "/{pattern}/{flags} never earned a meter");
+    // The meter fits in what the regex reserved, so it can't push a script over its heap limit.
+    assert_eq!((bytes.used(), re.charged_bytes()), (program, program));
     Ok((metered, full))
 }
 
@@ -284,17 +282,48 @@ fn a_bigger_pattern_pays_more_for_the_same_text() -> Result<(), VmError> {
 }
 
 #[test]
-fn a_small_heap_searches_without_a_meter() -> Result<(), VmError> {
-    let (mut bytes, mut fuel) = (ByteBudget::new(6 << 20), FuelBudget::default());
-    let mut re = RegexEngine::default().compile_budgeted("a", "g", &mut bytes, &mut fuel)?;
-    let used = bytes.used();
-    let text = "a".repeat(64 << 10);
-    for _ in 0..20 {
-        let before = fuel.consumed();
-        let hit = re.exec_next(&text, 1, &mut bytes, &mut fuel)?;
-        bytes.release(hit.map_or(0, |hit| hit.charged_bytes()));
-        assert_eq!(fuel.consumed() - before, text.len() as u64);
+fn a_meter_reads_as_far_as_the_engine_must() {
+    let read = |pattern, text: &str| {
+        meter::Meter::build(pattern, RegexFlags::default(), DEFAULT_REGEX_SIZE_LIMIT)
+            .expect("fits")
+            .settled(text, 0, text.len())
+            .expect("the cache has room")
+    };
+    // A match shows one byte late, and one more byte shows that it can't grow.
+    assert_eq!(read("[a-z]+", "abc  xyz"), Some(5));
+    assert_eq!(read("z", "abc zz abc"), Some(7));
+    // A later `z` would make the match longer: on this line, or anywhere.
+    assert_eq!(read("a.*z|a", "abc abc\nabc"), Some(8));
+    assert_eq!(read("a[^z]*z|a", "abc abc\nabc"), None);
+    // The DFA can't tell a word boundary next to a non-ASCII character.
+    assert_eq!(read(r"\b[a-z]+\b", "abc é"), None);
+}
+
+#[test]
+fn a_pattern_that_fills_its_cache_loses_its_meter() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::new(u64::MAX));
+    // Remembering which of the last 16 letters were an `a` takes up to 65,536 DFA states.
+    let pattern = "[ab]*?a[ab]{15}c";
+    let mut re = RegexEngine::default().compile_budgeted(pattern, "g", &mut bytes, &mut fuel)?;
+    let mut seed = 1u32;
+    let text: String = (0..24_000)
+        .map(|i| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            match (i % 100, seed % 2) {
+                (0, _) => 'c',
+                (_, 0) => 'a',
+                _ => 'b',
+            }
+        })
+        .collect();
+    let (mut start, mut had_meter) = (1, false);
+    while let Some(hit) = re.exec_next(&text, start, &mut bytes, &mut fuel)? {
+        bytes.release(hit.charged_bytes());
+        had_meter |= re.has_meter();
+        start = hit.end;
     }
-    assert_eq!(bytes.used(), used);
+    assert!(had_meter && !re.has_meter());
     Ok(())
 }
