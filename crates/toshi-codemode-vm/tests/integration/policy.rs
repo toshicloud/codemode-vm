@@ -154,6 +154,29 @@ fn secret_ingress_is_session_local() {
 }
 
 #[test]
+fn adjacent_swaps_in_short_tool_names_get_suggestions() {
+    let pairs = [
+        ("raed", "read"),
+        ("grpe", "grep"),
+        ("edti", "edit"),
+        ("shlel", "shell"),
+        ("wriet", "write"),
+        ("éab", "aéb"),
+    ];
+    let opts = CompileOptions {
+        known_tools: Some(pairs.iter().map(|&(_, name)| name.to_owned()).collect()),
+        ..Default::default()
+    };
+    for (typo, name) in pairs {
+        let src = format!("return tools.{typo}()");
+        let Err(VmError::Compile(err)) = compile_script(&src, &opts) else {
+            panic!("expected an unknown tool error for {typo}");
+        };
+        assert_eq!(err.hint, Some(format!("did you mean `tools.{name}`?")));
+    }
+}
+
+#[test]
 fn distant_tool_names_do_not_get_suggestions() {
     let opts = CompileOptions {
         known_tools: Some(vec!["skill".into(), "shell".into(), "read".into()]),
