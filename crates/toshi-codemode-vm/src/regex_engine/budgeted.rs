@@ -5,6 +5,7 @@ use std::ops::Range;
 
 #[cfg(feature = "lookaround-regex")]
 use super::lookaround;
+use super::meter::Meter;
 use super::{RegexEngine, RegexFlags, normalize_js_pattern};
 use crate::budget::{ByteBudget, FuelBudget};
 use crate::error::VmError;
@@ -17,6 +18,20 @@ enum Backend {
     Lookaround(fancy_regex::Regex),
 }
 
+/// Text that continued searches pay full price for before a regex earns a meter. Even for a large
+/// pattern, building one costs about as much as reading this.
+const METER_AFTER: usize = 1 << 20;
+/// With no more text left than this, the full price is small.
+const METER_MIN_TEXT: usize = 1024;
+
+#[derive(Debug)]
+enum Metering {
+    /// Bytes charged at full price so far.
+    Unearned(usize),
+    On(Box<Meter>),
+    Unavailable,
+}
+
 /// Unlike the host-only compiled regex, every search here can fail on a limit.
 #[derive(Debug)]
 pub struct BudgetedRegex {
@@ -24,6 +39,8 @@ pub struct BudgetedRegex {
     flags: RegexFlags,
     inner: Backend,
     charged: usize,
+    size_limit: usize,
+    metering: Metering,
 }
 
 /// UTF-8 byte ranges into the original input. Group zero is the entire match.
@@ -85,6 +102,8 @@ impl RegexEngine {
             flags,
             inner,
             charged,
+            size_limit: self.size_limit,
+            metering: Metering::Unearned(0),
         })
     }
 }
@@ -122,10 +141,45 @@ impl BudgetedRegex {
         self.charged
     }
 
+    /// Fuel for a search from `start`: for the text it reads if that can be measured, else for all
+    /// that is left. A search from the beginning always pays for the whole text.
+    fn price(&mut self, input: &str, start: usize, bytes: &mut ByteBudget) -> usize {
+        let rest = input.len().saturating_sub(start);
+        if start == 0 || rest <= METER_MIN_TEXT {
+            return rest;
+        }
+        let pattern = match &self.inner {
+            Backend::Linear(re) => re.as_str(),
+            #[cfg(feature = "lookaround-regex")]
+            Backend::Lookaround(_) => return rest,
+        };
+        if let Metering::Unearned(spent) = &mut self.metering {
+            if *spent < METER_AFTER {
+                *spent += rest;
+                return rest;
+            }
+            self.metering = match Meter::build(pattern, self.flags, self.size_limit, bytes) {
+                Some((meter, reserved)) => {
+                    self.charged += reserved;
+                    Metering::On(Box::new(meter))
+                }
+                None => Metering::Unavailable,
+            };
+        }
+        let Metering::On(meter) = &mut self.metering else {
+            return rest;
+        };
+        // Few searches can read this much of what's left, so those may as well pay in full.
+        meter
+            .measure(input, start, (rest / 64).max(256))
+            .map_or(rest, |cost| cost.min(rest))
+    }
+
     fn prepare(
         &self,
         input: &str,
         start: usize,
+        price: usize,
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<usize, VmError> {
@@ -145,7 +199,7 @@ impl BudgetedRegex {
             }
         };
         // Include group zero so even an empty match makes progress on fuel.
-        fuel.consume((input.len() - start) as u64 + count as u64)?;
+        fuel.consume(price as u64 + count as u64)?;
         // Preflight transient capture slots without retaining them on return.
         bytes.try_alloc(count.saturating_mul(size_of::<Option<Range<usize>>>()))?;
         Ok(count)
@@ -159,7 +213,8 @@ impl BudgetedRegex {
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<Option<Range<usize>>, VmError> {
-        self.prepare(input, start, &mut bytes.clone(), fuel)?;
+        let rest = input.len().saturating_sub(start);
+        self.prepare(input, start, rest, &mut bytes.clone(), fuel)?;
         let found = match &self.inner {
             Backend::Linear(re) => re.find_at(input, start).map(|m| m.range()),
             #[cfg(feature = "lookaround-regex")]
@@ -180,8 +235,33 @@ impl BudgetedRegex {
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<Option<RegexMatch>, VmError> {
+        let rest = input.len().saturating_sub(start);
+        self.exec_for(input, start, rest, bytes, fuel)
+    }
+
+    /// Like [`exec_at`](Self::exec_at), for a loop that searches the same text again and again: pays for
+    /// the text each search reads, where that can be measured.
+    pub(crate) fn exec_next(
+        &mut self,
+        input: &str,
+        start: usize,
+        bytes: &mut ByteBudget,
+        fuel: &mut FuelBudget,
+    ) -> Result<Option<RegexMatch>, VmError> {
+        let price = self.price(input, start, bytes);
+        self.exec_for(input, start, price, bytes, fuel)
+    }
+
+    fn exec_for(
+        &self,
+        input: &str,
+        start: usize,
+        price: usize,
+        bytes: &mut ByteBudget,
+        fuel: &mut FuelBudget,
+    ) -> Result<Option<RegexMatch>, VmError> {
         let mut pending = bytes.clone();
-        let count = self.prepare(input, start, &mut pending, fuel)?;
+        let count = self.prepare(input, start, price, &mut pending, fuel)?;
         let scratch = pending.used() - bytes.used();
         let mut captures = Vec::new();
         pending.try_reserve_vec(&mut captures, count)?;

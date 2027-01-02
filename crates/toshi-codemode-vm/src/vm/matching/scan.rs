@@ -109,8 +109,8 @@ impl Scan {
             }
             (Some(start), None) => {
                 vm.match_cache
-                    .current()?
-                    .exec_at(text, start, &mut vm.bytes, &mut vm.fuel)?
+                    .current_mut()?
+                    .exec_next(text, start, &mut vm.bytes, &mut vm.fuel)?
             }
         };
         if self.sticky

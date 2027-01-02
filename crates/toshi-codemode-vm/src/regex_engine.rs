@@ -3,6 +3,7 @@
 mod budgeted;
 #[cfg(feature = "lookaround-regex")]
 mod lookaround;
+mod meter;
 mod normalize;
 #[cfg(test)]
 mod tests;

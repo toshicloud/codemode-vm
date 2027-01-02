@@ -211,3 +211,90 @@ fn js_empty_and_nested_character_classes_normalize_and_preserve_source() -> Resu
     assert!(!engine.compile("[]", "")?.is_match("a"));
     Ok(())
 }
+
+/// Fuel to visit every match, metered and at the full price of each search.
+fn visit(pattern: &str, flags: &str, input: &str) -> Result<(u64, u64), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::new(u64::MAX));
+    let mut re = RegexEngine::default().compile_budgeted(pattern, flags, &mut bytes, &mut fuel)?;
+    let program = re.charged_bytes();
+    let (mut metered, mut full) = (0, 0);
+    let mut start = 0;
+    loop {
+        let before = fuel.consumed();
+        let hit = re.exec_next(input, start, &mut bytes, &mut fuel)?;
+        let between = fuel.consumed();
+        assert_eq!(hit, re.exec_at(input, start, &mut bytes, &mut fuel)?);
+        metered += between - before;
+        full += fuel.consumed() - between;
+        let Some(hit) = hit else { break };
+        bytes.release(2 * hit.charged_bytes());
+        let skip = input[hit.end..].chars().next().map_or(1, char::len_utf8);
+        start = hit.end + if hit.start == hit.end { skip } else { 0 };
+        if start > input.len() {
+            break;
+        }
+    }
+    assert!(
+        re.charged_bytes() > program,
+        "/{pattern}/{flags} never earned a meter"
+    );
+    assert_eq!(bytes.used(), re.charged_bytes());
+    Ok((metered, full))
+}
+
+#[test]
+fn repeated_searches_pay_for_the_text_they_read() -> Result<(), VmError> {
+    let code = "let value_1 = compute(alpha, 12);\n".repeat(1000);
+    let prose = "naïve — “quoted” 😀 words\n".repeat(1000);
+    for (pattern, flags) in [
+        ("[a-z]+", "g"),
+        ("^.*$", "gm"),
+        (r"(\w+)\s*(\S)", "g"),
+        (r"\s+|\w+|[^]", "gy"),
+        ("", "g"),
+    ] {
+        for text in [&code, &prose] {
+            let (metered, full) = visit(pattern, flags, text)?;
+            assert!(
+                metered < full / 5,
+                "/{pattern}/{flags}: {metered} of {full}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn searches_that_read_on_past_a_match_pay_in_full() -> Result<(), VmError> {
+    // Each match is one letter, but only after looking for a `z` in all the text left.
+    for (pattern, text) in [("a.*z|a", "abbb"), ("x[^z]*z|x", "x\"\ny")] {
+        let (metered, full) = visit(pattern, "g", &text.repeat(1500))?;
+        assert_eq!(metered, full, "/{pattern}/");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bigger_pattern_pays_more_for_the_same_text() -> Result<(), VmError> {
+    let text = "plain words ".repeat(1000);
+    let (small, _) = visit("[a-z]+", "gu", &text)?;
+    let (big, full) = visit(r"(?:\p{L}{5}|\p{L})+", "gu", &text)?;
+    assert!(small * 2 < big && big < full, "{small}, {big}, {full}");
+    Ok(())
+}
+
+#[test]
+fn a_small_heap_searches_without_a_meter() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::new(6 << 20), FuelBudget::default());
+    let mut re = RegexEngine::default().compile_budgeted("a", "g", &mut bytes, &mut fuel)?;
+    let used = bytes.used();
+    let text = "a".repeat(64 << 10);
+    for _ in 0..20 {
+        let before = fuel.consumed();
+        let hit = re.exec_next(&text, 1, &mut bytes, &mut fuel)?;
+        bytes.release(hit.map_or(0, |hit| hit.charged_bytes()));
+        assert_eq!(fuel.consumed() - before, text.len() as u64);
+    }
+    assert_eq!(bytes.used(), used);
+    Ok(())
+}

@@ -22,6 +22,7 @@ oxc_regular_expression = "0.163.0"
 oxc_semantic = "0.163.0"
 oxc_span = "0.163.0"
 regex = "1.13.2"
+regex-automata = { version = "0.4.19", default-features = false, features = ["hybrid", "std", "syntax", "unicode"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

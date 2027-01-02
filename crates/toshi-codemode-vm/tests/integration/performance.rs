@@ -145,3 +145,28 @@ fn string_scans_take_linear_fuel() {
         }
     }
 }
+
+// Paying for all the text left at each match would take billions.
+#[test]
+fn regex_loops_over_large_text_fit_the_default_fuel() {
+    let lines = 8 << 10;
+    let text = "let value_1 = compute(alpha, 12);\n".repeat(lines);
+    for (source, each) in [
+        ("return text.match(/[a-z]+/g).length;", 4),
+        ("return text.split(/\\s+/).length - 1;", 5),
+        ("return text.length - text.replace(/\\d+/g, '').length;", 3),
+        (
+            "return Array.from(text.matchAll(/(\\w+) = (\\w+)/g)).length;",
+            1,
+        ),
+        (
+            "const re = /\\w+/g; let n = 0; while (re.exec(text)) n++; return n;",
+            5,
+        ),
+    ] {
+        let mut vm = loaded(source, VmConfig::default());
+        vm.set_global_json("text", json!(text), Label::TRUSTED_LOCAL)
+            .unwrap();
+        assert_eq!(finish(&mut vm).value, json!(lines * each), "{source}");
+    }
+}

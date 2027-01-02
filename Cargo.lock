@@ -1011,6 +1011,7 @@ dependencies = [
  "oxc_semantic",
  "oxc_span",
  "regex",
+ "regex-automata",
  "serde",
  "serde_json",
  "thiserror",
