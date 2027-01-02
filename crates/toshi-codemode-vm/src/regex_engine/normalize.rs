@@ -150,16 +150,10 @@ pub(crate) fn normalize_js_pattern<'a>(
                 Some(b'A' | b'z' | b'Z' | b'<' | b'>' | b'a') if !unicode => {
                     Some(&pattern[i + 1..i + 2])
                 }
-                // Only disable Unicode for the assertion, never for the text
-                // on either side. The lookaround backend can't switch modes.
-                Some(b'b') if lookaround => {
-                    Some(r"(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))")
-                }
-                Some(b'B') if lookaround => {
-                    Some(r"(?:(?<![A-Za-z0-9_])(?![A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_]))")
-                }
-                Some(b'b') => Some(r"(?-u:\b)"),
-                Some(b'B') => Some(r"(?-u:\B)"),
+                // Only disable Unicode for the assertion. The lookaround
+                // backend lowers its boundaries separately, after validation.
+                Some(b'b') if !lookaround => Some(r"(?-u:\b)"),
+                Some(b'B') if !lookaround => Some(r"(?-u:\B)"),
                 _ => None,
             };
             if let Some(replacement) = replacement {
