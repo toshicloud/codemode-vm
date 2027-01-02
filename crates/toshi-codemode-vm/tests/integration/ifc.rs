@@ -34,6 +34,14 @@ fn run(body: &str, label: Label, host: Option<Arc<dyn HostObject>>) -> StepResul
     }
 }
 
+#[test]
+fn cloned_byte_views_preserve_later_owner_reference_labels() {
+    flows(
+        r#"const a = new Uint8Array([42]); const owner = ({"7":a})[x];"#,
+        &[("structuredClone([a.subarray(), owner])[1][0]", json!(42))],
+    );
+}
+
 fn flows(setup: &str, cases: &[(&str, Value)]) {
     for (expr, expected) in cases {
         let body = format!("{setup} return {expr}");
@@ -161,6 +169,33 @@ fn byte_provenance_follows_aliases_copies_and_overwrites() {
     flows(
         "const u=new Uint8Array(1);u[0]=x;u[0]=1;",
         &[("u[0]", json!(1))],
+    );
+}
+
+#[test]
+fn byte_view_provenance_follows_writes_across_existing_aliases() {
+    for write in [
+        "a[2] = x",
+        "v[0] = x",
+        "v.fill(x)",
+        "v.set([x])",
+        "v.set(new Uint8Array([x]))",
+    ] {
+        flows(
+            &format!(
+                "const a=new Uint8Array(3);const b=a.subarray(1);const v=b.subarray(1);{write};"
+            ),
+            &[
+                ("a[2]", json!(7)),
+                ("b[1]", json!(7)),
+                ("v.slice()[0]", json!(7)),
+                ("v.byteOffset", json!(2)),
+            ],
+        );
+    }
+    flows(
+        "const a=new Uint8Array(8);const v=a.subarray(Number(x));v.fill(1);",
+        &[("a[7]", json!(1))],
     );
 }
 
