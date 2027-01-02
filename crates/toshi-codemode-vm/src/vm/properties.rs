@@ -371,15 +371,10 @@ impl Vm {
                 .map(|b| Value::number(b as f64).tagged(obj.label))
                 .unwrap_or(Value::UNDEFINED),
             Kind::Static(_) | Kind::Text(_) => {
-                let s = self.heap.text(obj)?;
-                self.fuel.consume(s.len() as u64)?;
                 if name == "length" {
-                    Value::number(s.encode_utf16().count() as f64)
-                } else if let Some(i) = index(name)
-                    && let Some(unit) = s.encode_utf16().nth(i)
-                {
-                    let ch = char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER);
-                    self.text(ch.encode_utf8(&mut [0; 4]))?.tagged(obj.label)
+                    Value::number(self.heap.units(&mut self.fuel, obj)? as f64)
+                } else if let Some(i) = index(name) {
+                    self.unit_text(obj, i)?.unwrap_or(Value::UNDEFINED)
                 } else {
                     Value::UNDEFINED
                 }
@@ -522,11 +517,12 @@ impl Vm {
             }
             Kind::Static(_) | Kind::Text(_) => {
                 let name = self.heap.text(key)?;
-                let s = self.heap.text(obj)?;
                 self.fuel.consume(name.len() as u64)?;
-                if name == "length"
-                    || index(name).is_some_and(|i| i < s.encode_utf16().count())
-                {
+                let own = match index(name) {
+                    Some(i) => i < self.heap.units(&mut self.fuel, obj)?,
+                    None => name == "length",
+                };
+                if own {
                     return Err(exception("TypeError", "cannot delete property"));
                 }
                 Ok(true)

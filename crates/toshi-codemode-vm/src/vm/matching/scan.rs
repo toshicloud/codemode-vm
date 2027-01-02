@@ -17,6 +17,7 @@ impl Scan {
     pub(super) fn new(vm: &mut Vm, method: &str, input: Value, pattern: Value) -> Exec<Self> {
         let mut input = input.tagged(pattern.label);
         let mut cursor = Some(0);
+        let (mut counted, mut units) = (0, 0);
         let mut update = None;
         let mut sticky = false;
         let all = matches!(method, "String.matchAll" | "String.replaceAll");
@@ -36,16 +37,13 @@ impl Scan {
                 let offset = vm.number(last)? as usize;
                 input = input.tagged(last.label);
                 if offset > 0 {
-                    let text = vm.heap.text(input)?;
-                    vm.fuel.consume_bytes(text.len())?;
-                    let mut pos = 0;
                     cursor = None;
-                    for (i, c) in text.char_indices() {
-                        pos += c.len_utf16();
-                        if pos >= offset {
-                            cursor = Some(if pos == offset { i + c.len_utf8() } else { i });
-                            break;
-                        }
+                    if offset <= vm.heap.units(&mut vm.fuel, input)? {
+                        // Between surrogate halves, back up to the whole character.
+                        let (byte, split) = vm.heap.seek(&mut vm.fuel, input, offset)?;
+                        cursor = Some(byte);
+                        counted = byte;
+                        units = offset - usize::from(split);
                     }
                 }
                 if single {
@@ -74,8 +72,8 @@ impl Scan {
             sticky,
             cursor,
             update,
-            counted: 0,
-            units: 0,
+            counted,
+            units,
         })
     }
 
@@ -86,7 +84,7 @@ impl Scan {
             .get(self.counted..byte)
             .ok_or_else(invalid)?;
         vm.fuel.consume_bytes(part.len())?;
-        self.units += part.encode_utf16().count();
+        self.units += utf16_len(part);
         self.counted = byte;
         Ok(Value::number(self.units as f64).tagged(self.input.label))
     }
@@ -137,14 +135,18 @@ impl Scan {
         }
         if let Some(re) = self.update.take() {
             let end = match &hit {
-                None => Value::number(0.),
+                None => 0,
                 Some(found) => {
-                    let prefix = text.get(..found.end).ok_or_else(invalid)?;
-                    vm.fuel.consume_bytes(prefix.len())?;
-                    Value::number(prefix.encode_utf16().count() as f64)
+                    // Leave the count at the match start, which callers ask for next.
+                    self.index(vm, found.start)?;
+                    let text = vm.heap.text(self.input)?;
+                    let text = text.get(found.start..found.end).ok_or_else(invalid)?;
+                    vm.fuel.consume_bytes(text.len())?;
+                    self.units + utf16_len(text)
                 }
             };
-            vm.matching_set(re, "lastIndex", end.tagged(self.input.label))?;
+            let end = Value::number(end as f64).tagged(self.input.label);
+            vm.matching_set(re, "lastIndex", end)?;
         }
         Ok(hit)
     }

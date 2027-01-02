@@ -98,6 +98,66 @@ fn utf16_positions_and_missing_units() {
     );
 }
 
+/// Lookups resume from the last position resolved, so visit positions out of
+/// order and compare every answer with a plain UTF-16 model.
+#[test]
+fn positions_match_a_utf16_model_in_any_order() {
+    for (text, needle) in [
+        ("plain ascii, plain text", "pl"),
+        ("a😀b—c😀😀é\n𝒳zb😀", "b"),
+        ("—😀—😀😀", "😀"),
+        ("é", "é"),
+        ("", "a"),
+    ] {
+        let src = format!(
+            r#"
+            const text = {}, needle = {}, n = text.length + 2, rows = [];
+            for (let k = 0; k < n * n; k++) {{
+                const at = (k * 10007) % (n * n), i = at % n, j = Math.floor(at / n);
+                rows.push([i, j, text[i], text.charAt(i), text.charCodeAt(i), text.codePointAt(i),
+                    text.slice(i, j), text.slice(i)[j], text.indexOf(needle, i),
+                    text.lastIndexOf(needle, i), text.startsWith(needle, i), text.endsWith(needle, i)]);
+            }}
+            return [text.length, rows];
+            "#,
+            json!(text),
+            json!(needle)
+        );
+        let result = run(&src, VmConfig::default()).unwrap();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let needle: Vec<u16> = needle.encode_utf16().collect();
+        assert_eq!(result[0], json!(units.len()));
+        let rows = result[1].as_array().unwrap();
+        assert_eq!(rows.len(), (units.len() + 2).pow(2));
+        // Like the VM, show an isolated surrogate as U+FFFD.
+        let show = |from: usize, to: usize| units.get(from..to).map(String::from_utf16_lossy);
+        let starts = |at: usize| units[at..].starts_with(&needle);
+        let index = |at: Option<usize>| at.map_or(json!(-1), |at| json!(at));
+        for row in rows {
+            let [i, j] = [0, 1].map(|n| row[n].as_u64().unwrap() as usize);
+            let clamped = i.min(units.len());
+            let point = char::decode_utf16(units[clamped..].iter().copied())
+                .next()
+                .map(|c| c.map_or_else(|e| e.unpaired_surrogate().into(), u32::from));
+            let expected = json!([
+                i,
+                j,
+                show(i, i + 1),
+                show(i, i + 1).unwrap_or_default(),
+                units.get(i),
+                point,
+                show(i, j.min(units.len())).unwrap_or_default(),
+                show(i + j, i + j + 1),
+                index((clamped..units.len()).find(|&at| starts(at))),
+                index((0..=clamped).rev().find(|&at| starts(at))),
+                starts(clamped),
+                units[..clamped].ends_with(&needle),
+            ]);
+            assert_eq!(row, &expected, "{text:?}");
+        }
+    }
+}
+
 #[test]
 fn search_offsets_and_overlaps() {
     let result = run(

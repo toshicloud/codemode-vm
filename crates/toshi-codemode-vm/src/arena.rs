@@ -143,6 +143,20 @@ struct Slot {
     null_prototype: bool,
     marked: bool,
     next: Option<Id>,
+    // Text only. Scripts address UTF-16 units but strings are stored as UTF-8.
+    // `units` is the length, zero until counted. `cursor` is the units and bytes
+    // before the last position resolved in non-ASCII text.
+    units: u32,
+    cursor: (u32, u32),
+}
+
+/// Length in UTF-16 units. ASCII needs no decoding.
+pub(crate) fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -165,6 +179,8 @@ impl Arena {
             null_prototype: false,
             marked: false,
             next: None,
+            units: 0,
+            cursor: (0, 0),
         };
         if let Some(id) = self.free {
             let vacant = self.slots.get_mut(id as usize).ok_or_else(invalid)?;
@@ -188,7 +204,11 @@ impl Arena {
         Ok(&self.slots.get(id as usize).ok_or_else(invalid)?.cell)
     }
     pub fn get_mut(&mut self, id: Id) -> Result<&mut Cell> {
-        Ok(&mut self.slots.get_mut(id as usize).ok_or_else(invalid)?.cell)
+        let slot = self.slots.get_mut(id as usize).ok_or_else(invalid)?;
+        // The caller may change the text these describe.
+        slot.units = 0;
+        slot.cursor = (0, 0);
+        Ok(&mut slot.cell)
     }
     pub fn clear_prototype(&mut self, id: Id) -> Result<()> {
         self.slots
@@ -248,6 +268,84 @@ impl Arena {
             Kind::Static(s) => Ok(s),
             _ => Err(invalid()),
         }
+    }
+    /// UTF-16 length of a string, counted at most once per cell.
+    pub fn units(&mut self, fuel: &mut FuelBudget, value: Value) -> Result<usize> {
+        let id = value.id().map(|id| id as usize);
+        if let Some(slot) = id.and_then(|id| self.slots.get(id))
+            && slot.units != 0
+        {
+            return Ok(slot.units as usize);
+        }
+        let text = self.text(value)?;
+        fuel.consume_bytes(text.len())?;
+        let len = utf16_len(text);
+        if let Some(slot) = id.and_then(|id| self.slots.get_mut(id)) {
+            slot.units = u32::try_from(len).unwrap_or(0);
+        }
+        Ok(len)
+    }
+    /// Byte offset of the character holding a UTF-16 position, and whether the
+    /// position is between the halves of that (astral) character. Positions past
+    /// the end resolve to the end. Sequential lookups only pay for the distance
+    /// between them.
+    pub fn seek(
+        &mut self,
+        fuel: &mut FuelBudget,
+        value: Value,
+        pos: usize,
+    ) -> Result<(usize, bool)> {
+        let len = self.units(fuel, value)?;
+        let pos = pos.min(len);
+        let text = self.text(value)?;
+        if len == text.len() {
+            return Ok((pos, false));
+        }
+        let id = value.id().map(|id| id as usize);
+        let (units, bytes) = id
+            .and_then(|id| self.slots.get(id))
+            .map_or((0, 0), |slot| slot.cursor);
+        // Walk from the closest boundary already known.
+        let known = [(0, 0), (units as usize, bytes as usize), (len, text.len())];
+        let near = known.into_iter().min_by_key(|(unit, _)| unit.abs_diff(pos));
+        let (mut unit, mut byte) = near.unwrap_or_default();
+        fuel.consume_bytes(unit.abs_diff(pos))?;
+        let (before, after) = text.split_at_checked(byte).ok_or_else(invalid)?;
+        if unit > pos {
+            for c in before.chars().rev() {
+                unit -= c.len_utf16();
+                byte -= c.len_utf8();
+                if unit <= pos {
+                    break;
+                }
+            }
+        } else {
+            for c in after.chars() {
+                if unit + c.len_utf16() > pos {
+                    break;
+                }
+                unit += c.len_utf16();
+                byte += c.len_utf8();
+            }
+        }
+        if let Some(slot) = id.and_then(|id| self.slots.get_mut(id))
+            && let (Ok(units), Ok(bytes)) = (u32::try_from(unit), u32::try_from(byte))
+        {
+            slot.cursor = (units, bytes);
+        }
+        Ok((byte, unit != pos))
+    }
+    /// The character holding a UTF-16 position, and whether the position is its
+    /// second half.
+    pub fn char_at(
+        &mut self,
+        fuel: &mut FuelBudget,
+        value: Value,
+        pos: usize,
+    ) -> Result<Option<(char, bool)>> {
+        let (byte, split) = self.seek(fuel, value, pos)?;
+        let rest = self.text(value)?.get(byte..).ok_or_else(invalid)?;
+        Ok(rest.chars().next().map(|c| (c, split)))
     }
     pub fn env(&self, id: Id) -> Result<(Option<Id>, &[Binding])> {
         match self.get(id)? {
