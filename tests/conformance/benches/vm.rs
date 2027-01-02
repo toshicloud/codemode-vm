@@ -1,8 +1,11 @@
-//! Warm VM startup, four-line script latency, and 4 MiB FileView handoff.
+//! VM startup, script compilation, execution, tool dispatch and FileView handoff.
 use std::{hint::black_box, sync::Arc};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use toshi_codemode_vm::{BaseImage, FileView, Label, StepResult, Vm, VmConfig, compile_script};
+
+#[path = "../../../crates/toshi-codemode-vm/tests/integration/performance.rs"]
+mod performance;
 
 const SCRIPT: &str = r#"const items = await Promise.resolve([10, 12, 20]);
 const [first, second, third] = items;
@@ -88,22 +91,21 @@ fn workloads(c: &mut Criterion) {
         "#,
             100,
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        performance::CPU_CASES
+            .iter()
+            .map(|&(name, source, expected, _)| (name, source, expected)),
+    ) {
         let program = compile_script(script, &Default::default()).expect("fixed workload");
         c.bench_function(name, |b| {
             b.iter(|| {
                 let mut vm = Vm::new(VmConfig::default());
                 vm.load(program.clone());
-                loop {
-                    match vm.step().expect("within workload limits") {
-                        StepResult::Yielded => continue,
-                        StepResult::Completed(out) => {
-                            assert_eq!(out.value, expected);
-                            break black_box(out);
-                        }
-                        step => panic!("unexpected workload result: {step:?}"),
-                    }
-                }
+                let out = performance::finish(&mut vm);
+                assert_eq!(out.value, expected);
+                black_box(out)
             });
         });
     }
@@ -128,5 +130,19 @@ return {count, mean, first, last};"#;
     });
 }
 
-criterion_group!(benches, runtime, file_view, workloads);
+fn end_to_end(c: &mut Criterion) {
+    // Include compilation and every host round trip, but no actual I/O.
+    for &(name, source, batch, _) in performance::ASYNC_CASES {
+        c.bench_function(name, |b| {
+            b.iter(|| performance::run_reads(black_box(source), batch))
+        });
+    }
+
+    let image = BaseImage::default();
+    c.bench_function("compile_and_spawn", |b| {
+        b.iter(|| performance::compile_and_spawn(&image, black_box(performance::AGENT_SCRIPT)))
+    });
+}
+
+criterion_group!(benches, runtime, file_view, workloads, end_to_end);
 criterion_main!(benches);
