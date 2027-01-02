@@ -92,6 +92,7 @@ impl PromiseMethod {
 impl ConsoleLevel {
     pub(crate) const ALL: &[Self] = &[Self::Log, Self::Info, Self::Warn, Self::Error];
 }
+#[repr(Rust, packed(4))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Num(pub f64);
 
@@ -127,6 +128,7 @@ pub(crate) struct Value {
     pub label: Label,
 }
 
+const _: () = assert!(size_of::<Value>() == 16);
 const _: () = assert!(size_of::<Native>() <= 12);
 
 impl Value {

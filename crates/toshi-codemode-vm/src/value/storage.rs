@@ -57,13 +57,29 @@ impl<T, M: Default> Dense<T, M> {
                 .map_or(0, |a| size_of::<Aux<M>>() + a.labels.capacity())
     }
 
+    #[inline(always)]
     fn label(&self, i: usize) -> Label {
+        if self.aux.is_none() {
+            return Label::TRUSTED_LOCAL;
+        }
+        self.label_slow(i)
+    }
+    #[cold]
+    fn label_slow(&self, i: usize) -> Label {
         self.aux
             .as_ref()
             .filter(|a| !a.labels.is_empty())
             .map_or(Label::TRUSTED_LOCAL, |a| label_at(&a.labels, i))
     }
+    #[inline(always)]
     fn put_label(&mut self, i: usize, label: Label) {
+        if self.aux.is_none() {
+            return;
+        }
+        self.put_label_slow(i, label);
+    }
+    #[cold]
+    fn put_label_slow(&mut self, i: usize, label: Label) {
         if let Some(a) = &mut self.aux
             && !a.labels.is_empty()
         {
@@ -139,6 +155,11 @@ impl ValueVec {
         &self.raw
     }
     // Only the unlabelled dispatch loop can bypass the parallel plane.
+    #[inline(always)]
+    pub fn raw_only(&self) -> Option<&[RawValue]> {
+        self.aux.is_none().then_some(self.raw.as_slice())
+    }
+    #[inline(always)]
     pub fn trusted_mut(&mut self) -> Option<&mut Vec<RawValue>> {
         self.aux.is_none().then_some(&mut self.raw)
     }
@@ -193,22 +214,43 @@ impl ValueVec {
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = Value> + ExactSizeIterator + '_ {
         self.values().iter()
     }
-    #[inline]
+    #[inline(always)]
     pub fn set(&mut self, bytes: &mut ByteBudget, i: usize, value: Value) -> Result<()> {
+        let raw = RawValue::encode(value.kind);
+        if self.aux.is_none() && value.label == Label::TRUSTED_LOCAL {
+            *self.raw.get_mut(i).ok_or_else(invalid)? = raw;
+            return Ok(());
+        }
+        self.set_slow(bytes, i, raw, value.label)
+    }
+    #[cold]
+    fn set_slow(&mut self, bytes: &mut ByteBudget, i: usize, raw: RawValue, label: Label) -> Result<()> {
         if i >= self.len() {
             return Err(invalid());
         }
-        self.prepare(bytes, self.len(), 1, value.label != Label::TRUSTED_LOCAL)?;
-        self.raw[i] = RawValue::encode(value.kind);
-        self.put_label(i, value.label);
+        self.prepare(bytes, self.len(), 1, label != Label::TRUSTED_LOCAL)?;
+        self.raw[i] = raw;
+        self.put_label(i, label);
         Ok(())
     }
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, bytes: &mut ByteBudget, value: Value) -> Result<()> {
+        let raw = RawValue::encode(value.kind);
+        if self.aux.is_none()
+            && value.label == Label::TRUSTED_LOCAL
+            && self.raw.len() < self.raw.capacity()
+        {
+            self.raw.push(raw);
+            return Ok(());
+        }
+        self.push_slow(bytes, raw, value.label)
+    }
+    #[cold]
+    fn push_slow(&mut self, bytes: &mut ByteBudget, raw: RawValue, label: Label) -> Result<()> {
         let i = self.len();
-        self.prepare(bytes, i + 1, 1, value.label != Label::TRUSTED_LOCAL)?;
-        self.raw.push(RawValue::encode(value.kind));
-        self.put_label(i, value.label);
+        self.prepare(bytes, i + 1, 1, label != Label::TRUSTED_LOCAL)?;
+        self.raw.push(raw);
+        self.put_label(i, label);
         Ok(())
     }
     #[inline]
@@ -443,31 +485,57 @@ impl ObjectFields {
                 .as_ref()
                 .is_none_or(|a| a.labels.is_empty() || self.len() / 2 < a.labels.len())
     }
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, bytes: &mut ByteBudget, k: Value, v: Value) -> Result<()> {
+        let rk = RawValue::encode(k.kind);
+        let rv = RawValue::encode(v.kind);
+        if self.aux.is_none()
+            && k.label.join(v.label) == Label::TRUSTED_LOCAL
+            && self.raw.len() < self.raw.capacity()
+        {
+            self.raw.push((rk, rv));
+            return Ok(());
+        }
+        self.push_slow(bytes, rk, rv, k.label, v.label)
+    }
+    #[cold]
+    fn push_slow(
+        &mut self,
+        bytes: &mut ByteBudget,
+        rk: RawValue,
+        rv: RawValue,
+        kl: Label,
+        vl: Label,
+    ) -> Result<()> {
         let i = self.len();
-        self.prepare(
-            bytes,
-            i + 1,
-            2,
-            k.label.join(v.label) != Label::TRUSTED_LOCAL,
-        )?;
-        self.raw
-            .push((RawValue::encode(k.kind), RawValue::encode(v.kind)));
-        self.put_label(2 * i, k.label);
-        self.put_label(2 * i + 1, v.label);
+        self.prepare(bytes, i + 1, 2, kl.join(vl) != Label::TRUSTED_LOCAL)?;
+        self.raw.push((rk, rv));
+        self.put_label(2 * i, kl);
+        self.put_label(2 * i + 1, vl);
         Ok(())
     }
+    #[inline(always)]
     pub fn write(&mut self, bytes: &mut ByteBudget, i: usize, key: Label, v: Value) -> Result<()> {
-        self.prepare(
-            bytes,
-            self.len(),
-            2,
-            key.join(v.label) != Label::TRUSTED_LOCAL,
-        )?;
-        self.raw.get_mut(i).ok_or_else(invalid)?.1 = RawValue::encode(v.kind);
+        let rv = RawValue::encode(v.kind);
+        if self.aux.is_none() && key.join(v.label) == Label::TRUSTED_LOCAL {
+            self.raw.get_mut(i).ok_or_else(invalid)?.1 = rv;
+            return Ok(());
+        }
+        self.write_slow(bytes, i, key, rv, v.label)
+    }
+    #[cold]
+    fn write_slow(
+        &mut self,
+        bytes: &mut ByteBudget,
+        i: usize,
+        key: Label,
+        rv: RawValue,
+        vl: Label,
+    ) -> Result<()> {
+        self.prepare(bytes, self.len(), 2, key.join(vl) != Label::TRUSTED_LOCAL)?;
+        self.raw.get_mut(i).ok_or_else(invalid)?.1 = rv;
         self.put_label(i * 2, self.label(i * 2).join(key));
-        self.put_label(i * 2 + 1, v.label);
+        self.put_label(i * 2 + 1, vl);
         Ok(())
     }
     pub fn remove(&mut self, i: usize) {

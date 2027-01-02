@@ -74,6 +74,7 @@ impl RawValue {
         }
     }
 
+    #[inline]
     fn native(native: Native) -> Self {
         match native {
             Native::Console => Self::tag(6, 0),
@@ -107,6 +108,7 @@ impl RawValue {
         self.tagged_kind()
     }
 
+    #[inline]
     fn tagged_kind(self) -> Kind {
         let id = self.0 as Id;
         match (self.0 >> SHIFT) & 127 {

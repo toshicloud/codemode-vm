@@ -138,6 +138,43 @@ impl Vm {
                     _ => return None,
                 }
             }
+            Read(hops, slot) if room > 0 && step_budget > u64::from(hops) => {
+                let mut id = self.frame.env?;
+                for _ in 0..hops {
+                    id = self.heap.env(id).ok()?.0?;
+                }
+                let (_, vars) = self.heap.env(id).ok()?;
+                let v = *vars.raw_only()?.get(usize::from(slot))?;
+                if v == RawValue::UNINITIALIZED {
+                    return None;
+                }
+                self.stack.trusted_mut()?.push(v);
+                cost += u64::from(hops);
+            }
+            Write(hops, slot, store) if step_budget > u64::from(hops) => {
+                if matches!(store, Store::Const) {
+                    return None;
+                }
+                let mut id = self.frame.env?;
+                for _ in 0..hops {
+                    id = self.heap.env(id).ok()?.0?;
+                }
+                let raw = self.stack.trusted_mut()?;
+                let v = *raw.last()?;
+                let Cell::Env { vars, .. } = self.heap.get_mut(id).ok()? else {
+                    return None;
+                };
+                let target = vars.trusted_mut()?.get_mut(usize::from(slot))?;
+                match store {
+                    Store::Init => {
+                        *target = v;
+                        raw.pop();
+                    }
+                    Store::Assign if *target != RawValue::UNINITIALIZED => *target = v,
+                    _ => return None,
+                }
+                cost += u64::from(hops);
+            }
             Binary(op) if len >= 2 => {
                 let raw = self.stack.trusted_mut()?;
                 let x = number(raw[len - 2])?;
