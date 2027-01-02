@@ -1,6 +1,5 @@
 //! Stack bytecode. Branches and function entries use absolute instruction offsets.
 use oxc_ast::ast::{BinaryOperator, UnaryOperator};
-use oxc_semantic::SymbolId;
 mod link;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,6 +32,13 @@ pub(crate) enum Test {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) enum Store {
+    Init,
+    Assign,
+    Const,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Op {
     Constant(u32),
     Undefined,
@@ -46,13 +52,23 @@ pub(crate) enum Op {
     Closure(u32),
     Argument(u32),
     Rest(u32),
+    /// Script entry. Standalone helper validation expects this before the jump.
     Enter,
+    /// Function or linked script entry, relative to the frame base.
+    Locals(u16),
+    ClearLocals(u16, u16),
+    InitVar(u16),
+    GetLocal(u16),
+    SetLocal(u16, Store),
+    Capture,
     Exit,
     /// Copy the current lexical environment; update the loop's continue root when active.
     Fork(bool),
-    Declare(SymbolId, bool, bool),
-    Read(SymbolId),
-    Write(SymbolId, bool),
+    Declare(bool),
+    /// Address a captured binding by parent hops and environment slot.
+    Read(u16, u16),
+    Write(u16, u16, Store),
+    MissingBinding,
     Pop,
     Dup,
     Swap,
@@ -106,6 +122,7 @@ pub(crate) enum Op {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Chunk {
+    pub locals: u16,
     pub code: Vec<Op>,
     /// Start PC of each run of identical source positions.
     pub locations: Vec<(u32, Location)>,

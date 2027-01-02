@@ -5,9 +5,9 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::arena::{Arena, Binding, Cell, exception, exception_owned, invalid, utf16_len};
+use crate::arena::{Arena, Cell, exception, exception_owned, invalid, utf16_len};
 use crate::budget::{ByteBudget, DEFAULT_MAX_FUEL, DEFAULT_MAX_HEAP_BYTES, FuelBudget};
-use crate::bytecode::{Chunk, Constant, Op, Test};
+use crate::bytecode::{Chunk, Constant, Op, Store, Test};
 use crate::compiler::{CompileOptions, Program};
 use crate::error::{RuntimeError, VmError};
 use crate::host::Label;
@@ -298,7 +298,9 @@ impl Vm {
             self.finish()
         } else {
             self.fuel.begin_slice();
-            let slice = self.fuel.check_time()
+            let slice = self
+                .fuel
+                .check_time()
                 .and_then(|_| self.prepare(&mut program.chunk))
                 .and_then(|_| self.run_slice(&mut program.chunk))
                 .and_then(|step| self.fuel.check_time().map(|()| step));
@@ -442,6 +444,27 @@ impl Vm {
         )))
     }
 
+    fn reserve_locals(&mut self, count: u16) -> Exec {
+        debug_assert_eq!(self.stack.len(), self.frame.base);
+        self.fuel.consume(u64::from(count))?;
+        self.bytes.grow_vec(&mut self.stack, usize::from(count))?;
+        self.stack.resize(
+            self.frame.base + usize::from(count),
+            Value::new(Kind::Uninitialized),
+        );
+        Ok(())
+    }
+
+    fn initialized(value: Value) -> Exec<Value> {
+        if value.kind == Kind::Uninitialized {
+            return Err(exception(
+                "ReferenceError",
+                "binding accessed before initialization",
+            ));
+        }
+        Ok(value)
+    }
+
     fn execute(&mut self, chunk: &Chunk, op: Op) -> Exec<Flow> {
         use Op::*;
         match op {
@@ -470,7 +493,23 @@ impl Vm {
                     "assignment to an undeclared variable",
                 ));
             }
-            Enter => {
+            Enter => self.reserve_locals(chunk.locals)?,
+            Locals(count) => self.reserve_locals(count)?,
+            ClearLocals(first, count) => {
+                let start = self.frame.base + usize::from(first);
+                self.fuel.consume(u64::from(count))?;
+                self.stack
+                    .get_mut(start..start + usize::from(count))
+                    .ok_or_else(invalid)?
+                    .fill(Value::new(Kind::Uninitialized));
+            }
+            InitVar(slot) => {
+                *self
+                    .stack
+                    .get_mut(self.frame.base + usize::from(slot))
+                    .ok_or_else(invalid)? = Value::UNDEFINED;
+            }
+            Capture => {
                 self.frame.env = Some(self.alloc(Cell::Env {
                     parent: self.frame.env,
                     vars: Vec::new(),
@@ -489,7 +528,7 @@ impl Vm {
                     self.handlers.last_mut().ok_or_else(invalid)?.env = self.frame.env;
                 }
             }
-            Declare(symbol, immutable, initialized) => {
+            Declare(initialized) => {
                 let Cell::Env { vars, .. } =
                     self.heap.get_mut(self.frame.env.ok_or_else(invalid)?)?
                 else {
@@ -500,36 +539,44 @@ impl Vm {
                 } else {
                     Value::new(Kind::Uninitialized)
                 };
-                self.bytes.push(
-                    vars,
-                    Binding {
-                        symbol,
-                        immutable,
-                        value,
-                    },
-                )?;
+                self.bytes.push(vars, value)?;
             }
-            Read(symbol) | Write(symbol, _) => {
-                let (env, index, binding) =
-                    self.heap.resolve(&mut self.fuel, self.frame.env, symbol)?;
-                if !matches!(op, Write(_, true)) && binding.value.kind == Kind::Uninitialized {
-                    return Err(exception(
-                        "ReferenceError",
-                        "binding accessed before initialization",
-                    ));
-                }
-                if let Write(_, init) = op {
-                    if !init && binding.immutable {
+            MissingBinding => return Err(exception("ReferenceError", "binding not found")),
+            GetLocal(slot) => {
+                let value = *self
+                    .stack
+                    .get(self.frame.base + usize::from(slot))
+                    .ok_or_else(invalid)?;
+                self.push(Self::initialized(value)?)?;
+            }
+            Read(hops, slot) => {
+                let value = *self
+                    .heap
+                    .resolve(&mut self.fuel, self.frame.env, hops, slot)?;
+                self.push(Self::initialized(value)?)?;
+            }
+            SetLocal(slot, store) | Write(_, slot, store) => {
+                // Initializers consume their value; assignments leave the RHS as the result.
+                let value = if matches!(store, Store::Init) {
+                    self.pop()?
+                } else {
+                    self.top()?
+                };
+                let target = if let Write(hops, ..) = op {
+                    self.heap
+                        .resolve(&mut self.fuel, self.frame.env, hops, slot)?
+                } else {
+                    self.stack
+                        .get_mut(self.frame.base + usize::from(slot))
+                        .ok_or_else(invalid)?
+                };
+                if !matches!(store, Store::Init) {
+                    Self::initialized(*target)?;
+                    if matches!(store, Store::Const) {
                         return Err(exception("TypeError", "assignment to constant variable"));
                     }
-                    let value = self.top()?;
-                    let Cell::Env { vars, .. } = self.heap.get_mut(env)? else {
-                        return Err(invalid());
-                    };
-                    vars.get_mut(index).ok_or_else(invalid)?.value = value;
-                } else {
-                    self.push(binding.value)?;
                 }
+                *target = value;
             }
             This => self.push(self.frame.receiver)?,
             Callee => self.push(self.frame.callee)?,

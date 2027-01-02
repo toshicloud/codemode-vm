@@ -51,10 +51,7 @@ impl Compiler<'_> {
     }
     pub(super) fn bind(&mut self, p: &BindingPattern<'_>) -> Result {
         match p {
-            BindingPattern::BindingIdentifier(id) => {
-                self.emit(Op::Write(self.symbol(id)?, true))?;
-                self.emit(Op::Pop)
-            }
+            BindingPattern::BindingIdentifier(id) => self.write(self.symbol(id)?, Store::Init),
             BindingPattern::AssignmentPattern(a) => {
                 self.default_value(Some(&a.right))?;
                 self.bind(&a.left)
@@ -216,7 +213,14 @@ impl Compiler<'_> {
     }
     pub(super) fn store(&mut self, t: Target) -> Result {
         self.emit(match t {
-            Target::Local(s) => Op::Write(s, false),
+            Target::Local(s) => {
+                let store = if self.scopes.symbol_flags(s).is_const_variable() {
+                    Store::Const
+                } else {
+                    Store::Assign
+                };
+                return self.write(s, store);
+            }
             Target::Member => Op::Set,
             Target::Missing => Op::Unbound,
         })

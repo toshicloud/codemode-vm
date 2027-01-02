@@ -156,6 +156,7 @@ impl Vm {
         let mut handlers = Vec::new();
         let base = frame.base;
         frame.base = 0;
+        // The frame segment includes flat locals before the operand stack.
         let segment = self.stack.get(base..).ok_or_else(invalid)?;
         self.fuel.consume(segment.len() as u64)?;
         self.bytes.grow_vec(&mut operands, segment.len())?;
@@ -219,6 +220,8 @@ impl Vm {
         }
     }
     pub(super) fn finish_root(&mut self, reply: Reply) -> Exec {
+        // A pending reaction can resume a different frame at base zero.
+        self.stack.truncate(self.frame.base);
         self.heap.tasks.idle = true;
         if !reply.rejected {
             if let Kind::Promise(source) = reply.value.kind {

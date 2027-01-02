@@ -90,6 +90,77 @@ fn constant_pressure_reclaims_garbage_before_mutation() -> Exec {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn only_captured_loop_bindings_allocate_environments() -> Exec {
+    let compile = |source| crate::compile_script(source, &Default::default());
+    let flat = compile("let sum=0; for(let i=0;i<3;i++){ const n=i; sum+=n } return sum")?;
+    assert_eq!(flat.chunk.locals, 3);
+    assert!(
+        !flat
+            .chunk
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::Capture | Op::Declare(_) | Op::Fork(_) | Op::Exit))
+    );
+
+    let mixed = compile("let get; for(let i=0,j=2;i<j;i++){ get=()=>i } return get()")?;
+    assert_eq!(mixed.chunk.locals, 2);
+    assert_eq!(
+        mixed
+            .chunk
+            .code
+            .iter()
+            .filter(|op| matches!(op, Op::Declare(_)))
+            .count(),
+        1
+    );
+    assert!(
+        mixed
+            .chunk
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::Fork(true)))
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn resumed_locals_survive_root_return_and_abrupt_block_exit() -> Exec {
+    let source = r#"
+        async function run(n) {
+            const result = [];
+            for (let i=0; i<n; i++) {
+                try {
+                    if (i) x = 1;
+                    const x = await 7;
+                    result.push(x);
+                    continue;
+                } catch (e) {
+                    result.push(e.name);
+                } finally {
+                    result.push(i + await 10);
+                }
+            }
+            try { result = []; } catch (e) { result.push(e.name); }
+            return result;
+        }
+        const count = 2;
+        return run(count);
+    "#;
+    let mut vm = Vm::new(VmConfig::default());
+    vm.load(crate::compile_script(source, &Default::default())?);
+    let StepResult::Completed(out) = vm.step()? else {
+        panic!("expected completion");
+    };
+    assert_eq!(
+        out.value,
+        serde_json::json!([7, 10, "ReferenceError", 11, "TypeError"])
+    );
+    Ok(())
+}
+
 impl Default for Frame {
     fn default() -> Self {
         Self {
@@ -177,8 +248,23 @@ impl Vm {
                 }
             }
             Op::Array | Op::Object | Op::Closure(_) => push + slot,
-            Op::Enter | Op::Fork(_) | Op::Call | Op::Construct | Op::Tick => slot,
-            Op::Undefined | Op::Null | Op::Boolean(_) | Op::Hole | Op::Read(_) | Op::Dup => push,
+            Op::Capture | Op::Fork(_) | Op::Call | Op::Construct | Op::Tick => slot,
+            Op::Enter | Op::Locals(_) => {
+                let count = if let Op::Locals(n) = op {
+                    n
+                } else {
+                    chunk.locals
+                };
+                (self.stack.len() + usize::from(count)).saturating_sub(self.stack.capacity())
+                    * size_of::<Value>()
+            }
+            Op::Undefined
+            | Op::Null
+            | Op::Boolean(_)
+            | Op::Hole
+            | Op::Read(..)
+            | Op::GetLocal(_)
+            | Op::Dup => push,
             _ => 0,
         };
         if self.bytes.remaining() < needed {
@@ -332,7 +418,11 @@ impl Vm {
                     construct = false;
                 }
                 Kind::Function(id) if let Cell::Bound(bound) = self.heap.get(id)? => {
-                    let crate::arena::BoundData { target, receiver: this, args: prefix } = **bound;
+                    let crate::arena::BoundData {
+                        target,
+                        receiver: this,
+                        args: prefix,
+                    } = **bound;
                     let argv = self.array()?;
                     self.extend(argv, prefix, 0)?;
                     self.extend(argv, args, 0)?;
@@ -599,8 +689,10 @@ impl Vm {
             self.fuel.consume(name.len() as u64)?;
             let label = callee.label.join(receiver.label).join(key.label);
             let on = receiver_kind_name(receiver.kind);
-            let message = if matches!(callee_kind, Kind::Undefined | Kind::Hole | Kind::Uninitialized)
-            {
+            let message = if matches!(
+                callee_kind,
+                Kind::Undefined | Kind::Hole | Kind::Uninitialized
+            ) {
                 if let Some(on) = on {
                     format!("undefined is not a function (missing property '{name}' on {on})")
                 } else {

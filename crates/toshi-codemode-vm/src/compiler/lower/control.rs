@@ -12,8 +12,7 @@ impl Compiler<'_> {
                 let id =
                     f.id.as_ref()
                         .ok_or_else(|| self.error("missing function name"))?;
-                self.emit(Op::Write(self.symbol(id)?, true))?;
-                self.emit(Op::Pop)?;
+                self.write(self.symbol(id)?, Store::Init)?;
             }
         }
         Ok(())
@@ -29,9 +28,9 @@ impl Compiler<'_> {
         if b.body.is_empty() {
             return Ok(());
         }
-        self.enter(b.scope_id.get())?;
+        let scope = self.enter(b.scope_id.get())?;
         self.statements(&b.body)?;
-        self.emit(Op::Exit)
+        self.exit(scope)
     }
     fn declaration(&mut self, d: &VariableDeclaration<'_>) -> Result {
         if d.declare {
@@ -114,9 +113,9 @@ impl Compiler<'_> {
                     return Err(self.error(&format!("undefined label '{name}'")));
                 };
                 if is_continue && target.kind != TargetKind::Loop {
-                    return Err(self.error(&format!(
-                        "label '{name}' does not target an enclosing loop"
-                    )));
+                    return Err(
+                        self.error(&format!("label '{name}' does not target an enclosing loop"))
+                    );
                 }
                 Ok(pos as u32)
             }
@@ -173,7 +172,7 @@ impl Compiler<'_> {
         self.emit(Op::Constant(zero))?;
         let start = self.start_target(TargetKind::Loop)?;
         let next = self.jump(Op::Next(0))?;
-        self.enter(scope)?;
+        let scope = self.enter(scope)?;
         if let ForStatementLeft::VariableDeclaration(d) = left {
             let item = d
                 .declarations
@@ -184,7 +183,7 @@ impl Compiler<'_> {
             self.assign_pattern(target)?;
         }
         self.statement(body)?;
-        self.emit(Op::Exit)?;
+        self.exit(scope)?;
         self.emit(Op::Jump(next))?;
         self.patch(next)?;
         self.end_target(start, next)?;
@@ -193,7 +192,7 @@ impl Compiler<'_> {
     }
     fn switch_stmt(&mut self, sw: &SwitchStatement<'_>) -> Result {
         self.expr(&sw.discriminant)?;
-        self.enter(sw.scope_id.get())?;
+        let scope = self.enter(sw.scope_id.get())?;
         let start = self.start_target(TargetKind::Switch)?;
         let mut case_jumps: Vec<(usize, u32)> = Vec::new();
         let res = (|| -> Result {
@@ -235,7 +234,7 @@ impl Compiler<'_> {
             let end = self.pc();
             self.end_target(start, end)?;
             self.emit(Op::Pop)?;
-            self.emit(Op::Exit)
+            self.exit(scope)
         })();
         self.bytes
             .release(case_jumps.capacity() * size_of::<(usize, u32)>());
@@ -334,12 +333,12 @@ impl Compiler<'_> {
                 self.end_target(start, test)
             }
             Statement::ForStatement(f) => {
-                self.enter(f.scope_id.get())?;
+                let scope = self.enter(f.scope_id.get())?;
                 let mut fork = false;
                 if let Some(init) = &f.init {
                     if let ForStatementInit::VariableDeclaration(d) = init {
                         self.declaration(d)?;
-                        fork = d.kind == VariableDeclarationKind::Let;
+                        fork = scope.captured && d.kind == VariableDeclarationKind::Let;
                     } else if let Some(e) = init.as_expression() {
                         self.expr(e)?;
                         self.emit(Op::Pop)?;
@@ -370,15 +369,20 @@ impl Compiler<'_> {
                     self.patch(pos)?;
                 }
                 self.end_target(start, update)?;
-                self.emit(Op::Exit)
+                self.exit(scope)
             }
             Statement::ForOfStatement(f) => {
+                // The RHS sees TDZ bindings distinct from every iteration.
+                let scope = self.enter(f.scope_id.get())?;
                 self.expr(&f.right)?;
+                self.exit(scope)?;
                 self.emit(Op::Iterable)?;
                 self.for_each_loop(&f.left, f.scope_id.get(), &f.body)
             }
             Statement::ForInStatement(f) => {
+                let scope = self.enter(f.scope_id.get())?;
                 self.emit_object_keys(&f.right)?;
+                self.exit(scope)?;
                 self.for_each_loop(&f.left, f.scope_id.get(), &f.body)
             }
             Statement::TryStatement(t) => {
@@ -397,14 +401,14 @@ impl Compiler<'_> {
                     self.emit(Op::Leave)?;
                     let skip = self.jump(Op::Jump(0))?;
                     self.patch(pos)?;
-                    self.enter(h.scope_id.get())?;
+                    let scope = self.enter(h.scope_id.get())?;
                     if let Some(param) = &h.param {
                         self.bind(&param.pattern)?;
                     } else {
                         self.emit(Op::Pop)?;
                     }
                     self.block(&h.body)?;
-                    self.emit(Op::Exit)?;
+                    self.exit(scope)?;
                     self.patch(skip)?;
                 }
                 if let (Some(pos), Some(b)) = (finally, &t.finalizer) {

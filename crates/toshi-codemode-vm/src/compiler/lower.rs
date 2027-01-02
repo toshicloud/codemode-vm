@@ -1,5 +1,5 @@
-//! Oxc symbols are stable binding keys, including in captured outer environments.
-use crate::bytecode::{Chunk, Constant, Function as Template, Location, Op, Test};
+//! Resolve Oxc symbols to frame slots or lexical environment addresses.
+use crate::bytecode::{Chunk, Constant, Function as Template, Location, Op, Store, Test};
 use crate::{ByteBudget, CompileError, VmError};
 use oxc_ast::ast::*;
 use oxc_semantic::{ScopeId, Scoping, SymbolFlags, SymbolId};
@@ -28,6 +28,9 @@ pub(super) fn compile(
         location: Location { line: 1, column: 1 },
         lines: Vec::new(),
         offset,
+        bindings: Vec::new(),
+        locals: Locals::default(),
+        env_depth: 0,
         loops: Vec::new(),
         labels: Vec::new(),
         label_base: 0,
@@ -38,10 +41,14 @@ pub(super) fn compile(
             c.bytes.push(&mut c.lines, i as u32 + 1)?;
         }
     }
-    c.enter(scope)?;
+    c.bytes.grow_vec(&mut c.bindings, scopes.symbols_len())?;
+    c.bindings.resize(scopes.symbols_len(), Binding::Missing);
+    c.emit(Op::Enter)?;
+    c.declare(scope, None)?;
     c.statements(body)?;
     c.emit(Op::Undefined)?;
     c.emit(Op::Return)?;
+    c.chunk.locals = c.locals.peak;
     Ok(c.chunk)
 }
 
@@ -66,7 +73,28 @@ struct ControlTarget {
     labels_end: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Binding {
+    Missing,
+    Local(u16),
+    Captured { depth: u16, slot: u16 },
+}
+
+#[derive(Default)]
+struct Locals {
+    next: u16,
+    peak: u16,
+}
+
+struct Scope {
+    start: u16,
+    captured: bool,
+}
+
 struct Compiler<'a> {
+    bindings: Vec<Binding>,
+    locals: Locals,
+    env_depth: u16,
     scopes: &'a Scoping,
     source: &'a str,
     chunk: Chunk,
@@ -198,36 +226,108 @@ impl Compiler<'_> {
     }
     fn read(&mut self, id: &IdentifierReference<'_>, optional: bool) -> Result {
         if let Some(s) = self.reference(id) {
-            self.emit(Op::Read(s))
+            self.emit(match self.bindings[s.index()] {
+                Binding::Local(slot) => Op::GetLocal(slot),
+                Binding::Captured { depth, slot } => Op::Read(self.env_depth - depth, slot),
+                Binding::Missing => Op::MissingBinding,
+            })
         } else {
             let name = self.text(id.name.as_str())?;
             self.emit(Op::Global(name, optional))
         }
     }
-    fn enter(&mut self, scope: Option<ScopeId>) -> Result {
-        self.enter_with_params(scope, None)
+    fn write(&mut self, id: SymbolId, store: Store) -> Result {
+        self.emit(match self.bindings[id.index()] {
+            Binding::Local(slot) => Op::SetLocal(slot, store),
+            Binding::Captured { depth, slot } => Op::Write(self.env_depth - depth, slot, store),
+            Binding::Missing => Op::MissingBinding,
+        })
     }
-    fn enter_with_params(
+
+    // Indirect eval runs in a fresh frame; persisted helpers are compiled
+    // independently. Only resolved references can cross a lexical boundary.
+    fn captured(&self, id: SymbolId, scope: ScopeId) -> bool {
+        self.scopes.get_resolved_references(id).any(|reference| {
+            self.scopes
+                .scope_ancestors(reference.scope_id())
+                .take_while(|&s| s != scope)
+                .any(|s| self.scopes.scope_flags(s).is_function())
+        })
+    }
+
+    fn declare(
         &mut self,
         scope: Option<ScopeId>,
         params: Option<&FormalParameters<'_>>,
-    ) -> Result {
-        self.emit(Op::Enter)?;
+    ) -> Result<Scope> {
+        let start = self.locals.next;
+        let mut captures = 0u16;
         if let Some(scope) = scope {
             for id in self.scopes.iter_bindings_in(scope) {
                 let flags = self.scopes.symbol_flags(id);
-                if flags.can_be_referenced_by_value() {
-                    self.emit(Op::Declare(
-                        id,
-                        flags.is_const_variable(),
-                        flags.contains(SymbolFlags::FunctionScopedVariable)
-                            && !params.is_some_and(|p| {
-                                let span = self.scopes.symbol_span(id);
-                                p.span.start <= span.start && span.end <= p.span.end
-                            }),
-                    ))?;
+                if !flags.can_be_referenced_by_value() {
+                    continue;
                 }
+                let initialized = flags.contains(SymbolFlags::FunctionScopedVariable)
+                    && !params.is_some_and(|p| {
+                        let span = self.scopes.symbol_span(id);
+                        p.span.start <= span.start && span.end <= p.span.end
+                    });
+                let binding = if self.captured(id, scope) {
+                    if captures == 0 {
+                        self.emit(Op::Capture)?;
+                        self.env_depth += 1;
+                    }
+                    self.emit(Op::Declare(initialized))?;
+                    let slot = captures;
+                    captures = captures
+                        .checked_add(1)
+                        .ok_or_else(|| self.error("too many captured bindings"))?;
+                    Binding::Captured {
+                        depth: self.env_depth,
+                        slot,
+                    }
+                } else {
+                    let slot = self.locals.next;
+                    self.locals.next = slot
+                        .checked_add(1)
+                        .ok_or_else(|| self.error("too many local bindings"))?;
+                    if initialized {
+                        self.emit(Op::InitVar(slot))?;
+                    }
+                    Binding::Local(slot)
+                };
+                self.bindings[id.index()] = binding;
             }
+        }
+        self.locals.peak = self.locals.peak.max(self.locals.next);
+        Ok(Scope {
+            start,
+            captured: captures != 0,
+        })
+    }
+
+    fn enter(&mut self, scope: Option<ScopeId>) -> Result<Scope> {
+        let scope = self.declare(scope, None)?;
+        // A continue, break or throw can bypass the previous block's exit.
+        self.clear_block(&scope)?;
+        Ok(scope)
+    }
+
+    fn clear_block(&mut self, scope: &Scope) -> Result {
+        let count = self.locals.next - scope.start;
+        if count != 0 {
+            self.emit(Op::ClearLocals(scope.start, count))?;
+        }
+        Ok(())
+    }
+
+    fn exit(&mut self, scope: Scope) -> Result {
+        self.clear_block(&scope)?;
+        self.locals.next = scope.start;
+        if scope.captured {
+            self.env_depth -= 1;
+            self.emit(Op::Exit)?;
         }
         Ok(())
     }
@@ -334,11 +434,13 @@ impl Compiler<'_> {
         let outer_loops = std::mem::take(&mut self.loops);
         let outer_labels = std::mem::take(&mut self.labels);
         let outer_label_base = std::mem::take(&mut self.label_base);
-        self.enter_with_params(scope, Some(params))?;
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_depth = self.env_depth;
+        let entry = self.jump(Op::Locals(0))?;
+        self.declare(scope, Some(params))?;
         if let Some(s) = self_id {
             self.emit(Op::Callee)?;
-            self.emit(Op::Write(s, true))?;
-            self.emit(Op::Pop)?;
+            self.write(s, Store::Init)?;
         }
         for (i, p) in params.items.iter().enumerate() {
             self.emit(Op::Argument(i as u32))?;
@@ -356,6 +458,9 @@ impl Compiler<'_> {
             .release(self.loops.capacity() * size_of::<ControlTarget>());
         self.bytes
             .release(self.labels.capacity() * size_of::<u32>());
+        self.chunk.code[entry as usize] = Op::Locals(self.locals.peak);
+        self.locals = outer_locals;
+        self.env_depth = outer_depth;
         self.loops = outer_loops;
         self.labels = outer_labels;
         self.label_base = outer_label_base;

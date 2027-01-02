@@ -1,7 +1,6 @@
 //! Non-moving arena. Slots double as the free list and the GC's gray worklist.
 use crate::value::{Id, Kind, Value};
 use crate::{ByteBudget, FuelBudget, VmError};
-use oxc_semantic::SymbolId;
 
 use std::borrow::Cow;
 
@@ -24,13 +23,6 @@ pub(crate) fn exception_owned(kind: &'static str, message: String, label: Label)
         message: Cow::Owned(message),
         label,
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Binding {
-    pub symbol: SymbolId,
-    pub value: Value,
-    pub immutable: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,7 +70,7 @@ pub(crate) enum Cell {
     },
     Env {
         parent: Option<Id>,
-        vars: Vec<Binding>,
+        vars: Vec<Value>,
     },
     Free,
 }
@@ -98,10 +90,9 @@ impl Cell {
             Self::Match(m) => size_of::<MatchData>() + m.items.capacity() * size_of::<Value>(),
             Self::Array(v) => v.capacity() * size_of::<Value>(),
             Self::Object(v, tag) => {
-                v.capacity() * size_of::<(Value, Value)>()
-                    + tag.as_deref().map_or(0, size_of_val)
+                v.capacity() * size_of::<(Value, Value)>() + tag.as_deref().map_or(0, size_of_val)
             }
-            Self::Env { vars, .. } => vars.capacity() * size_of::<Binding>(),
+            Self::Env { vars, .. } => vars.capacity() * size_of::<Value>(),
             Self::Text(s) => s.capacity(),
             Self::Bytes { data, .. } => data.capacity(),
             Self::Promise(p) => size_of::<crate::vm::promises::Promise>() + p.bytes(),
@@ -124,7 +115,7 @@ impl Cell {
                 Some([k.id(), v.id()])
             }
             Self::Env { parent, .. } if index == 0 => Some([*parent, None]),
-            Self::Env { vars, .. } => Some([vars.get(index - 1)?.value.id(), None]),
+            Self::Env { vars, .. } => Some([vars.get(index - 1)?.id(), None]),
             Self::Bound(b) if index == 0 => Some([b.target.id(), b.receiver.id()]),
             Self::Bound(b) if index == 1 => Some([Some(b.args), None]),
             Self::Closure { env, receiver, .. } if index == 0 => Some([*env, receiver.id()]),
@@ -347,31 +338,30 @@ impl Arena {
         let rest = self.text(value)?.get(byte..).ok_or_else(invalid)?;
         Ok(rest.chars().next().map(|c| (c, split)))
     }
-    pub fn env(&self, id: Id) -> Result<(Option<Id>, &[Binding])> {
+    pub fn env(&self, id: Id) -> Result<(Option<Id>, &[Value])> {
         match self.get(id)? {
             Cell::Env { parent, vars } => Ok((*parent, vars)),
             _ => Err(invalid()),
         }
     }
     pub fn resolve(
-        &self,
+        &mut self,
         fuel: &mut FuelBudget,
-        mut env: Option<Id>,
-        symbol: SymbolId,
-    ) -> Result<(Id, usize, Binding)> {
-        while let Some(id) = env {
-            let (parent, vars) = self.env(id)?;
-            for (i, binding) in vars.iter().enumerate() {
-                fuel.consume(1)?;
-                if binding.symbol == symbol {
-                    return Ok((id, i, *binding));
-                }
-            }
-            fuel.consume(1)?;
-            env = parent;
+        env: Option<Id>,
+        hops: u16,
+        slot: u16,
+    ) -> Result<&mut Value> {
+        let mut id = env.ok_or_else(invalid)?;
+        fuel.consume(u64::from(hops))?;
+        for _ in 0..hops {
+            id = self.env(id)?.0.ok_or_else(invalid)?;
         }
-        Err(exception("ReferenceError", "binding not found"))
+        let Cell::Env { vars, .. } = self.get_mut(id)? else {
+            return Err(invalid());
+        };
+        vars.get_mut(usize::from(slot)).ok_or_else(invalid)
     }
+
     pub fn slot_cost(&self) -> usize {
         if self.available_slots() == 0 {
             size_of::<Slot>()
