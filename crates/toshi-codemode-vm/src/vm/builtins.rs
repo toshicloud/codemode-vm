@@ -116,7 +116,7 @@ impl Args {
 
 impl Vm {
     pub(super) fn builtin_get(&mut self, obj: Value, key: Value) -> Exec<Option<Value>> {
-        let name = self.heap.text(key)?;
+        let name = &*self.heap.text(key)?;
         // All intrinsic names are short ASCII. Keep the key off the heap while
         // property access can allocate (e.g. RegExp source, flags).
         let mut buf = [0u8; 32];
@@ -201,7 +201,7 @@ impl Vm {
                 self.iterators_get(obj, key)
             }
             Kind::Native(Native::String) => self.strings_get(obj, key),
-            Kind::Text(_) | Kind::Static(_) => {
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
                 if let Some(v) = self.strings_get(obj, key)? {
                     Ok(Some(v))
                 } else {
@@ -433,10 +433,11 @@ impl Vm {
     }
 
     fn clone_text(&mut self, v: Value) -> Exec<Value> {
-        if matches!(v.kind, Kind::Static(_)) {
+        if matches!(v.kind, Kind::Static(_) | Kind::Inline(_)) {
             return Ok(v);
         }
-        let s = self.heap.text(v)?;
+        self.flatten_if_rope(v)?;
+        let s = &*self.heap.text(v)?;
         self.fuel.consume(s.len() as u64)?;
         let copy = self.bytes.copy(s)?;
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(copy))?)).tagged(v.label))
@@ -455,6 +456,7 @@ impl Vm {
             | Kind::Bool(_)
             | Kind::Number(_)
             | Kind::Static(_)
+            | Kind::Inline(_)
             | Kind::Hole => return Ok(v),
             Kind::Text(_) => return self.clone_text(v),
             Kind::Function(_) | Kind::Native(_) | Kind::Promise(_) | Kind::Host(_) => {

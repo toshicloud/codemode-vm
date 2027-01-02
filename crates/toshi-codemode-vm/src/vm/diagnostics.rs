@@ -129,7 +129,8 @@ impl Vm {
         message: Value,
         call_site: Option<&str>,
     ) -> Exec<Value> {
-        let text = self.heap.text(message)?;
+        self.flatten_if_rope(message)?;
+        let text = &*self.heap.text(message)?;
         self.fuel.consume((kind.len() + text.len()) as u64)?;
         let mut stack = String::new();
         self.bytes

@@ -14,6 +14,7 @@ fn compact_layout() {
     );
     assert_eq!(size_of::<crate::value::RawValue>(), 8);
     assert_eq!(size_of::<Value>(), 16);
+    assert!(size_of::<Kind>() <= 12);
     assert_eq!(size_of::<ValueVec>(), 32);
     assert!(size_of::<crate::bytecode::Op>() <= 12);
     assert!(size_of::<Cell>() <= 40);

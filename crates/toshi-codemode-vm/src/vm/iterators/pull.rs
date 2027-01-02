@@ -384,7 +384,8 @@ impl Vm {
                 }
                 Begin::String(source, offset) => {
                     let next = {
-                        let text = self.heap.text(source)?;
+                        self.flatten_if_rope(source)?;
+                        let text = &*self.heap.text(source)?;
                         text.get(offset..).and_then(|s| s.chars().next()).map(|c| {
                             let mut buf = [0u8; 4];
                             let len = c.len_utf8();

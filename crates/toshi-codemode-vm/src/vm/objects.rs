@@ -51,7 +51,7 @@ impl Vm {
     pub(super) fn host_get(&mut self, obj: Value, key: Value) -> Exec<Value> {
         let handle = self.host_handle(obj)?;
         let label = obj.label.join(key.label);
-        let name = self.heap.text(key)?;
+        let name = &*self.heap.text(key)?;
         let result = if name == "toString" {
             method(Bi::HostToString)
         } else if let Some(file) = handle.downcast_ref::<FileView>() {

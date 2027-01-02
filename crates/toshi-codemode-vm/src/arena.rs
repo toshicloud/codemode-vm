@@ -3,9 +3,10 @@ mod arrays;
 mod side_table;
 #[cfg(test)]
 mod tests;
+mod text;
 use side_table::SideTable;
 
-use crate::value::{Id, Kind, ObjectFields, RawValue, Value, ValueVec};
+use crate::value::{Id, InlineStr, Kind, ObjectFields, RawValue, Value, ValueVec};
 use crate::{ByteBudget, FuelBudget, VmError};
 
 use std::borrow::Cow;
@@ -58,6 +59,14 @@ pub(crate) struct ErrorTag {
 #[derive(Debug)]
 pub(crate) enum Cell {
     Text(String),
+    Rope {
+        left: Id,
+        right: RawValue,
+        byte_len: u32,
+        depth: u16,
+        ascii: bool,
+        tail: u8,
+    },
     Bytes {
         data: Vec<u8>,
         label: Label,
@@ -152,6 +161,7 @@ impl Cell {
     // Return a pair of edges at a time so tracing never borrows across mark().
     fn edges(&self, index: usize) -> Option<[Option<Id>; 2]> {
         match self {
+            Self::Rope { left, right, .. } if index == 0 => Some([Some(*left), right.id()]),
             Self::ByteView { root, .. } if index == 0 => Some([Some(*root), None]),
             Self::Promise(p) => p.edges(index),
             Self::Resolver { promise, .. } if index == 0 => Some([Some(*promise), None]),
@@ -185,6 +195,8 @@ const FLAG_NULL_PROTO: u8 = 1 << 1;
 const FLAG_HAS_INDEX: u8 = 1 << 2;
 const FLAG_HAS_TEXT_META: u8 = 1 << 3;
 const FLAG_MAY_HAVE_IDS: u8 = 1 << 4;
+const FLAG_ASCII_KNOWN: u8 = 1 << 5;
+const FLAG_ASCII: u8 = 1 << 6;
 
 #[cold]
 fn clear_text_meta(
@@ -448,17 +460,6 @@ impl Arena {
         };
         Ok(value.label.join(stored))
     }
-    pub fn text(&self, value: Value) -> Result<&str> {
-        match value.kind {
-            Kind::Text(id) => match self.get(id)? {
-                Cell::Text(s) => Ok(s),
-                Cell::Shared(s) => Ok(s),
-                _ => Err(invalid()),
-            },
-            Kind::Static(s) => Ok(s.as_str()),
-            _ => Err(invalid()),
-        }
-    }
     /// UTF-16 length of a string, counted at most once per cell.
     pub fn units(&mut self, fuel: &mut FuelBudget, value: Value) -> Result<usize> {
         let id = value.id();
@@ -475,7 +476,7 @@ impl Arena {
         }
         let text = self.text(value)?;
         fuel.consume_bytes(text.len())?;
-        let len = utf16_len(text);
+        let len = utf16_len(&text);
         if let Some(id) = id
             && let Ok(units) = u32::try_from(len)
             && units != 0
@@ -561,7 +562,8 @@ impl Arena {
         pos: usize,
     ) -> Result<Option<(char, bool)>> {
         let (byte, split) = self.seek(fuel, value, pos)?;
-        let rest = self.text(value)?.get(byte..).ok_or_else(invalid)?;
+        let text = self.text(value)?;
+        let rest = text.get(byte..).ok_or_else(invalid)?;
         Ok(rest.chars().next().map(|c| (c, split)))
     }
     #[inline]

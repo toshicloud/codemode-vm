@@ -128,7 +128,7 @@ impl Vm {
         Ok(())
     }
 
-    fn sync_effects_map(&mut self) -> Exec {
+    pub(super) fn sync_effects_map(&mut self) -> Exec {
         if self.bridge.effects_map.len() == self.bridge.effects.len() {
             return Ok(());
         }
@@ -189,7 +189,7 @@ impl Vm {
         })
     }
     pub(super) fn tool_path(&mut self, obj: Value, key: Value) -> Exec<Value> {
-        let s = self.heap.text(key)?;
+        let s = &*self.heap.text(key)?;
         if s.is_empty() || s.contains('.') {
             return Ok(Value::UNDEFINED);
         }
@@ -198,7 +198,7 @@ impl Vm {
         }
         let server = obj.kind == Kind::Native(Native::Mcp);
         let prefix = match obj.kind {
-            Kind::Native(Native::Server(i)) => self.heap.text(Value::new(Kind::Text(i)))?,
+            Kind::Native(Native::Server(i)) => &*self.heap.text(Value::new(Kind::Text(i)))?,
             _ if server => "mcp",
             _ => "",
         };
@@ -223,7 +223,7 @@ impl Vm {
     pub(super) fn dispatch_tool(&mut self, _chunk: &Chunk, path: Id, args: Value) -> Exec<Value> {
         let (args, label) = self.tool_args_json(args)?;
         self.sync_effects_map()?;
-        let name = self.heap.text(Value::new(Kind::Text(path)))?;
+        let name = &*self.heap.text(Value::new(Kind::Text(path)))?;
         self.fuel.consume(1)?;
         let effect = self
             .bridge
@@ -264,7 +264,7 @@ impl Vm {
         self.bridge.reserved = self.bridge.reserved.saturating_add(reserve);
         let call_site = self.capture_call_site()?;
         self.bytes.grow_vec(&mut self.bridge.call_sites, 1)?;
-        let name = self.heap.text(Value::new(Kind::Text(path)))?;
+        let name = &*self.heap.text(Value::new(Kind::Text(path)))?;
         let call = self.nursery.try_register(
             name,
             args,

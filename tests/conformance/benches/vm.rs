@@ -93,6 +93,16 @@ fn workloads(c: &mut Criterion) {
             12_497_500,
         ),
         (
+            "string_concat_1k",
+            r#"let s = ""; for (let i = 0; i < 1000; i++) s += "abcdefgh"; return s.length;"#,
+            8_000,
+        ),
+        (
+            "string_concat_10k_char",
+            r#"let s = ""; for (let i = 0; i < 10000; i++) s += "a"; return s.length;"#,
+            10_000,
+        ),
+        (
             "object_5k",
             r#"
             const obj = {};
@@ -144,7 +154,11 @@ fn workloads(c: &mut Criterion) {
         let program = compile_script(script, &Default::default()).expect("fixed workload");
         c.bench_function(name, |b| {
             b.iter(|| {
-                let mut vm = Vm::new(VmConfig::default());
+                let mut config = VmConfig::default();
+                if name == "string_concat_10k_char" {
+                    config.max_fuel = 100_000_000;
+                }
+                let mut vm = Vm::new(config);
                 vm.load(program.clone());
                 let out = performance::finish(&mut vm);
                 assert_eq!(out.value, expected);

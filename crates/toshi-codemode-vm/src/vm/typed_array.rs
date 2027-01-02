@@ -426,7 +426,8 @@ impl Vm {
             let url = if alpha.kind == Kind::Undefined {
                 false
             } else if alpha.string() {
-                match self.heap.text(alpha)? {
+                self.flatten_if_rope(alpha)?;
+                match self.heap.text(alpha)?.as_str() {
                     "base64" => false,
                     "base64url" => true,
                     _ => return Err(exception("TypeError", "invalid alphabet")),
@@ -500,6 +501,7 @@ impl Vm {
             return Err(exception("TypeError", "fromHex requires a string"));
         }
         let label = self.heap.label(input)?;
+        self.flatten_if_rope(input)?;
         let len = self.heap.text(input)?.len();
         self.fuel.consume_bytes(len)?;
         if !len.is_multiple_of(2) {
@@ -511,7 +513,8 @@ impl Vm {
         let result = (|| -> Exec<()> {
             for (i, slot) in data.iter_mut().enumerate() {
                 self.fuel.consume(1)?;
-                let bytes = self.heap.text(input)?.as_bytes();
+                let text = self.heap.text(input)?;
+                let bytes = text.as_bytes();
                 let hi = *bytes.get(i * 2).ok_or_else(invalid)?;
                 let lo = *bytes.get(i * 2 + 1).ok_or_else(invalid)?;
                 let hi = hex_digit(hi).ok_or_else(|| exception("SyntaxError", "invalid hex string"))?;
@@ -539,7 +542,8 @@ impl Vm {
             let url = if alpha.kind == Kind::Undefined {
                 false
             } else if alpha.string() {
-                match self.heap.text(alpha)? {
+                self.flatten_if_rope(alpha)?;
+                match self.heap.text(alpha)?.as_str() {
                     "base64" => false,
                     "base64url" => true,
                     _ => return Err(exception("TypeError", "invalid alphabet")),
@@ -552,7 +556,8 @@ impl Vm {
             let handling = if last.kind == Kind::Undefined {
                 LastChunk::Loose
             } else if last.string() {
-                match self.heap.text(last)? {
+                self.flatten_if_rope(last)?;
+                match self.heap.text(last)?.as_str() {
                     "loose" => LastChunk::Loose,
                     "strict" => LastChunk::Strict,
                     "stop-before-partial" => LastChunk::StopBeforePartial,
@@ -643,6 +648,7 @@ impl Vm {
         handling: LastChunk,
         data: &mut Vec<u8>,
     ) -> Exec<()> {
+        self.flatten_if_rope(input)?;
         let length = self.heap.text(input)?.len();
         let mut index = 0usize;
         let mut chunk = [0u8; 4];

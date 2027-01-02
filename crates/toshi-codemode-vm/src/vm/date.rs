@@ -472,8 +472,9 @@ impl Vm {
                     let label = arg.label;
                     let tv = match arg.kind {
                         Kind::Date(_) => self.date_time(arg)?,
-                        Kind::Static(_) | Kind::Text(_) => {
-                            let s = self.heap.text(arg)?;
+                        Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                            self.flatten_if_rope(arg)?;
+                            let s = &*self.heap.text(arg)?;
                             self.fuel.consume(s.len() as u64)?;
                             parse_iso(s)
                         }
@@ -497,7 +498,7 @@ impl Vm {
             Bi::DateParse => {
                 let arg = args.first(self)?;
                 let s = self.stringify(arg)?;
-                let text = self.heap.text(s)?;
+                let text = &*self.heap.text(s)?;
                 self.fuel.consume(text.len() as u64)?;
                 Ok(Value::number(parse_iso(text)).tagged(s.label))
             }

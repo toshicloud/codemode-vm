@@ -71,7 +71,7 @@ impl Vm {
             Kind::Null | Kind::Undefined | Kind::Hole => false,
             Kind::Bool(b) => b,
             Kind::Number(Num(n)) => n != 0. && !n.is_nan(),
-            Kind::Text(_) | Kind::Static(_) => !self.heap.text(v)?.is_empty(),
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => self.text_len(v)? != 0,
             _ => true,
         })
     }
@@ -86,7 +86,7 @@ impl Vm {
             _ => {
                 let s = self.stringify(v)?;
                 label = label.join(s.label);
-                let text = self.heap.text(s)?;
+                let text = &*self.heap.text(s)?;
                 self.fuel.consume(text.len() as u64)?;
                 parse_number(text)
             }
@@ -97,7 +97,7 @@ impl Vm {
         Ok(self.number_labeled(v)?.0)
     }
     fn append_text(&mut self, out: &mut String, text: Value) -> Exec {
-        let s = self.heap.text(text)?;
+        let s = &*self.heap.text(text)?;
         self.fuel.consume(s.len() as u64)?;
         self.bytes.grow_string(out, s.len())?;
         out.push_str(s);
@@ -129,8 +129,8 @@ impl Vm {
             self.stringify_at(msg_val, depth + 1)?
         };
         let label = v.label.join(name.label).join(msg.label);
-        let name_s = self.heap.text(name)?;
-        let msg_s = self.heap.text(msg)?;
+        let name_s = &*self.heap.text(name)?;
+        let msg_s = &*self.heap.text(msg)?;
         self.fuel.consume((name_s.len() + msg_s.len() + 1) as u64)?;
         if name_s.is_empty() {
             return Ok(msg.tagged(label));
@@ -150,7 +150,10 @@ impl Vm {
     }
     pub(super) fn scalar_at(&mut self, v: Value, depth: usize) -> Exec<Value> {
         let s = match v.kind {
-            Kind::Text(_) | Kind::Static(_) => return Ok(v),
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                self.flatten_if_rope(v)?;
+                return Ok(v);
+            }
             Kind::Number(Num(n)) => {
                 return Ok(self
                     .text(zmij_ecma::Buffer::new().format(n))?
@@ -268,7 +271,7 @@ impl Vm {
                 Kind::Undefined | Kind::Hole => Atom::Undefined,
                 Kind::Bool(_) => Atom::TypeBoolean,
                 Kind::Number(_) => Atom::TypeNumber,
-                Kind::Text(_) | Kind::Static(_) => Atom::TypeString,
+                Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => Atom::TypeString,
                 Kind::Native(
                     Native::Builtin(Bi::Math | Bi::Json | Bi::Reflect)
                     | Native::Prototype(_)
@@ -305,10 +308,15 @@ impl Vm {
                 return Ok(self.number(a)? == self.number(b)?);
             }
         }
+        if let (Kind::Inline(x), Kind::Inline(y)) = (a.kind, b.kind) {
+            return Ok(x == y);
+        }
         if a.string() && b.string() {
+            self.flatten_if_rope(a)?;
+            self.flatten_if_rope(b)?;
             let (s, t) = (self.heap.text(a)?, self.heap.text(b)?);
             self.fuel.consume(s.len().min(t.len()) as u64)?;
-            Ok(s == t)
+            Ok(s.as_str() == t.as_str())
         } else {
             Ok(a.kind == b.kind)
         }
@@ -388,52 +396,6 @@ impl Vm {
         self.binary_general(op, a, b)
     }
 
-    fn concat(&mut self, a: Value, b: Value) -> Exec<Value> {
-        let combined = a.label.join(b.label);
-        let mut buffer = zmij_ecma::Buffer::new();
-        let (s, t) = match (a.kind, b.kind) {
-            (Kind::Number(Num(n)), _) | (_, Kind::Number(Num(n))) => {
-                let first = a.string();
-                let text = self.heap.text(if first { a } else { b })?;
-                let number = buffer.format(n);
-                if text.is_empty() {
-                    return Ok(self.text(number)?.tagged(combined));
-                }
-                self.fuel.consume(number.len() as u64)?;
-                if first {
-                    (text, number)
-                } else {
-                    (number, text)
-                }
-            }
-            _ => {
-                let (s, t) = (self.stringify(a)?, self.stringify(b)?);
-                let (left, right) = (self.heap.text(s)?, self.heap.text(t)?);
-                if right.is_empty() {
-                    return Ok(s.tagged(combined));
-                }
-                if left.is_empty() {
-                    return Ok(t.tagged(combined));
-                }
-                (left, right)
-            }
-        };
-        let total = s
-            .len()
-            .checked_add(t.len())
-            .ok_or_else(|| VmError::OutOfMemory {
-                requested: usize::MAX,
-                used: self.bytes.used(),
-                limit: self.bytes.limit(),
-            })?;
-        self.fuel.consume(total as u64)?;
-        let mut out = String::new();
-        self.bytes.try_reserve_string(&mut out, total)?;
-        out.push_str(s);
-        out.push_str(t);
-        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(combined))
-    }
-
     fn binary_general(&mut self, op: B, mut a: Value, mut b: Value) -> Exec<Value> {
         let label = a.label.join(b.label);
         let v = match op {
@@ -458,6 +420,8 @@ impl Vm {
                     B::LessThan | B::LessEqualThan | B::GreaterThan | B::GreaterEqualThan
                 ) {
                     let order = if a.string() && b.string() {
+                        self.flatten_if_rope(a)?;
+                        self.flatten_if_rope(b)?;
                         let (s, t) = (self.heap.text(a)?, self.heap.text(b)?);
                         self.fuel.consume((s.len() + t.len()) as u64)?;
                         Some(s.encode_utf16().cmp(t.encode_utf16()))
@@ -514,7 +478,7 @@ mod tests {
                 ] {
                     let start = vm.fuel.consumed();
                     let result = vm.binary(B::Addition, a, b)?;
-                    assert_eq!(vm.heap.text(result)?, expected);
+                    assert_eq!(vm.heap.text(result)?.as_str(), expected);
                     assert_eq!(result.label, num.label.join(string.label));
                     assert_eq!(
                         vm.fuel.consumed() - start,

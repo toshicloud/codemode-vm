@@ -358,9 +358,7 @@ impl Vm {
                     Hole => RawValue::encode(Kind::Hole),
                     Constant(i) => match chunk.pool.get(i as usize)? {
                         crate::bytecode::Constant::Number(n) => RawValue::number(*n),
-                        crate::bytecode::Constant::Text(_) => {
-                            RawValue::encode(Kind::Text((*self.text_constants.get(i as usize)?)?))
-                        }
+                        crate::bytecode::Constant::Text(_) => self.cached_text(i as usize)?,
                     },
                     _ => return None,
                 };

@@ -27,6 +27,7 @@ impl Vm {
     /// The string at one UTF-16 position, or `None` past the end. Either half of
     /// an astral character reads as U+FFFD.
     pub(super) fn unit_text(&mut self, text: Value, pos: usize) -> Exec<Option<Value>> {
+        self.flatten_if_rope(text)?;
         let Some((c, _)) = self.heap.char_at(&mut self.fuel, text, pos)? else {
             return Ok(None);
         };
@@ -40,18 +41,30 @@ impl Vm {
 
     // Copy a UTF-16 range. A bound between the halves of an astral character
     // leaves an isolated surrogate, which becomes U+FFFD.
-    fn copy_units(&mut self, text: Value, start: usize, end: usize) -> Exec<String> {
-        let mut out = String::new();
+    fn copy_units(&mut self, text: Value, start: usize, end: usize) -> Exec<Value> {
         if start >= end {
-            return Ok(out);
+            return Ok(Value::atom(Atom::Empty));
         }
         let (from, head) = self.heap.seek(&mut self.fuel, text, start)?;
         let (to, tail) = self.heap.seek(&mut self.fuel, text, end)?;
         let from = if head { from + 4 } else { from };
-        let body = self.heap.text(text)?.get(from..to).ok_or_else(invalid)?;
+        let source = self.heap.text(text)?;
+        let body = source.get(from..to).ok_or_else(invalid)?;
         let halves = usize::from(head) + usize::from(tail);
         let size = body.len() + halves * char::REPLACEMENT_CHARACTER.len_utf8();
         self.fuel.consume_bytes(size)?;
+        if size <= 6 {
+            let mut short = InlineStr::default();
+            if head {
+                short.push("�");
+            }
+            short.push(body);
+            if tail {
+                short.push("�");
+            }
+            return Ok(short.value());
+        }
+        let mut out = String::new();
         self.bytes.grow_string(&mut out, size)?;
         if head {
             out.push(char::REPLACEMENT_CHARACTER);
@@ -60,13 +73,13 @@ impl Vm {
         if tail {
             out.push(char::REPLACEMENT_CHARACTER);
         }
-        Ok(out)
+        self.store_text(out)
     }
 
     fn search(&mut self, method: Bi, text: Value, needle: Value, pos: usize) -> Exec<Value> {
         let (i, split) = self.heap.seek(&mut self.fuel, text, pos)?;
-        let s = self.heap.text(text)?;
-        let needle = self.heap.text(needle)?;
+        let s = &*self.heap.text(text)?;
+        let needle = &*self.heap.text(needle)?;
         self.fuel.consume_bytes(needle.len())?;
         let yes = |b| Ok(Value::new(Kind::Bool(b)));
         if needle.is_empty() {
@@ -189,7 +202,7 @@ impl Vm {
             let item = self.get(raw, Value::number(next_index as f64))?;
             let piece = self.stringify(item)?;
             label = label.join(item.label).join(piece.label);
-            let s = self.heap.text(piece)?;
+            let s = &*self.heap.text(piece)?;
             self.bytes.grow_string(&mut out, s.len())?;
             out.push_str(s);
             if next_index + 1 == literal_count {
@@ -199,7 +212,7 @@ impl Vm {
                 let sub = args.values(self)?.get(next_index + 1).ok_or_else(invalid)?;
                 let sub_text = self.stringify(sub)?;
                 label = label.join(sub.label).join(sub_text.label);
-                let ss = self.heap.text(sub_text)?;
+                let ss = &*self.heap.text(sub_text)?;
                 self.bytes.grow_string(&mut out, ss.len())?;
                 out.push_str(ss);
             }
@@ -211,36 +224,17 @@ impl Vm {
         if receiver.nullish() {
             return Err(exception("TypeError", "missing string receiver"));
         }
-        let text = self.stringify(receiver)?;
         let argc = args.values(self)?.len();
+        if argc == 1 {
+            let arg = args.values(self)?.first().ok_or_else(invalid)?;
+            return self.concat(receiver, arg);
+        }
+        let text = self.stringify(receiver)?;
         if argc == 0 {
             return Ok(text);
         }
         let mut label = text.label;
         let base_len = self.heap.text(text)?.len();
-        if argc == 1 {
-            let arg = args.values(self)?.first().ok_or_else(invalid)?;
-            let other = self.stringify(arg)?;
-            label = label.join(other.label);
-            let other_len = self.heap.text(other)?.len();
-            if other_len == 0 {
-                return Ok(text.tagged(label));
-            }
-            if base_len == 0 {
-                return Ok(other.tagged(label));
-            }
-            let total = base_len.checked_add(other_len).ok_or_else(|| VmError::OutOfMemory {
-                requested: usize::MAX,
-                used: self.bytes.used(),
-                limit: self.bytes.limit(),
-            })?;
-            self.fuel.consume(total as u64)?;
-            let mut out = String::new();
-            self.bytes.try_reserve_string(&mut out, total)?;
-            out.push_str(self.heap.text(text)?);
-            out.push_str(self.heap.text(other)?);
-            return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label));
-        }
         const INLINE: usize = 8;
         let mut inline = [Value::UNDEFINED; INLINE];
         let mut spilled: Vec<Value> = Vec::new();
@@ -279,18 +273,26 @@ impl Vm {
         }
         let build_res = (|| -> Exec<Value> {
             self.fuel.consume(total as u64)?;
-            let mut out = String::new();
-            self.bytes.try_reserve_string(&mut out, total)?;
-            out.push_str(self.heap.text(text)?);
             let parts = if argc <= INLINE {
                 &inline[..argc]
             } else {
                 &spilled[..]
             };
-            for &part in parts {
-                out.push_str(self.heap.text(part)?);
+            if total <= 6 {
+                let mut short = InlineStr::default();
+                short.push(&self.heap.text(text)?);
+                for &part in parts {
+                    short.push(&self.heap.text(part)?);
+                }
+                return Ok(short.value().tagged(label));
             }
-            Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+            let mut out = String::new();
+            self.bytes.try_reserve_string(&mut out, total)?;
+            out.push_str(&self.heap.text(text)?);
+            for &part in parts {
+                out.push_str(&self.heap.text(part)?);
+            }
+            Ok(self.store_text(out)?.tagged(label))
         })();
         self.bytes
             .release(spilled.capacity() * size_of::<Value>());
@@ -370,12 +372,12 @@ impl Vm {
                     .chars()
                     .flat_map(char::to_lowercase)
                     .cmp(b.chars().flat_map(char::to_lowercase))
-                    .then_with(|| b.cmp(a));
+                    .then_with(|| b.as_str().cmp(a.as_str()));
                 return Ok(Value::number(order as i8 as f64).tagged(label.join(other.label)));
             }
             Bi::StringSlice | Bi::StringSubstring => {
                 label = label.join(second.label);
-                let len = self.heap.units(&mut self.fuel, text)?;
+                let len = self.text_units(text)?;
                 let a = self.number(first)?.trunc();
                 let b = if second.kind == Kind::Undefined {
                     len as f64
@@ -389,12 +391,12 @@ impl Vm {
                     let b = (b as usize).min(len);
                     (a.min(b), a.max(b))
                 };
-                out = self.copy_units(text, start, end)?;
+                return Ok(self.copy_units(text, start, end)?.tagged(label));
             }
             Bi::StringAt | Bi::StringCharAt => {
                 let mut n = self.number(first)?.trunc();
                 if method == Bi::StringAt && n < 0. {
-                    n += self.heap.units(&mut self.fuel, text)? as f64;
+                    n += self.text_units(text)? as f64;
                 }
                 let found = if n < 0. {
                     None
@@ -430,17 +432,20 @@ impl Vm {
                 return Ok(value.tagged(label));
             }
             Bi::StringTrim | Bi::StringTrimStart | Bi::StringTrimEnd => {
-                let s = self.heap.text(text)?;
+                let s = &*self.heap.text(text)?;
                 self.fuel.consume_bytes(s.len())?;
                 let trimmed = match method {
                     Bi::StringTrimStart => s.trim_start_matches(whitespace),
                     Bi::StringTrimEnd => s.trim_end_matches(whitespace),
                     _ => s.trim_matches(whitespace),
                 };
+                if let Some(value) = Value::inline_str(trimmed) {
+                    return Ok(value.tagged(label));
+                }
                 out = self.bytes.copy(trimmed)?;
             }
             Bi::StringToUpperCase | Bi::StringToLowerCase => {
-                let s = self.heap.text(text)?;
+                let s = &*self.heap.text(text)?;
                 self.fuel.consume_bytes(s.len())?;
                 let upper = method == Bi::StringToUpperCase;
                 let mut previous_cased = false;
@@ -472,7 +477,7 @@ impl Vm {
                 let needle = self.stringify(first)?;
                 label = label.join(needle.label).join(second.label);
                 let n = self.number(second)?;
-                let len = self.heap.units(&mut self.fuel, text)?;
+                let len = self.text_units(text)?;
                 let pos = if (method == Bi::StringEndsWith && second.kind == Kind::Undefined)
                     || (method == Bi::StringLastIndexOf && n.is_nan())
                 {
@@ -487,25 +492,28 @@ impl Vm {
                 if n < 0. || n.is_infinite() {
                     return Err(range_error());
                 }
-                let s = self.heap.text(text)?;
-                if !s.is_empty() {
-                    let count = n as usize;
-                    let size = s.len().checked_mul(count).ok_or_else(range_error)?;
-                    self.fuel.consume(size as u64)?;
-                    self.bytes.grow_string(&mut out, size)?;
-                    if size > 0 {
-                        out.push_str(s);
-                        let mut filled = s.len();
-                        while filled < size {
-                            let take = filled.min(size - filled);
-                            out.extend_from_within(..take);
-                            filled += take;
-                        }
+                let s = &*self.heap.text(text)?;
+                if s.is_empty() {
+                    return Ok(Value::atom(Atom::Empty).tagged(label));
+                }
+                let count = n as usize;
+                let size = s.len().checked_mul(count).ok_or_else(range_error)?;
+                self.fuel.consume(size as u64)?;
+                if size <= 6 {
+                    let mut short = InlineStr::default();
+                    for _ in 0..count {
+                        short.push(s);
                     }
+                    return Ok(short.value().tagged(label));
+                }
+                self.bytes.grow_string(&mut out, size)?;
+                out.push_str(s);
+                while out.len() < size {
+                    out.extend_from_within(..out.len().min(size - out.len()));
                 }
             }
             Bi::StringPadStart | Bi::StringPadEnd => {
-                let len = self.heap.units(&mut self.fuel, text)?;
+                let len = self.text_units(text)?;
                 let target = self.number(first)? as usize;
                 if target <= len {
                     return Ok(text.tagged(label));
@@ -516,7 +524,7 @@ impl Vm {
                     self.stringify(second)?
                 };
                 label = label.join(fill.label).join(second.label);
-                let fill = self.heap.text(fill)?;
+                let fill = &*self.heap.text(fill)?;
                 if fill.is_empty() {
                     return Ok(text.tagged(label));
                 }
@@ -527,7 +535,7 @@ impl Vm {
                 let copies = extra / width;
                 let remainder = extra % width;
                 let tail: usize = units(fill, 0, remainder).map(char::len_utf8).sum();
-                let s = self.heap.text(text)?;
+                let s = &*self.heap.text(text)?;
                 self.fuel.consume_bytes(s.len())?;
                 let size = copies
                     .checked_mul(fill.len())

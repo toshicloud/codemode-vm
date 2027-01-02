@@ -42,6 +42,7 @@ pub use session::{BaseImage, CallPolicy, LabelPolicy, StateEntry, ToolCallPolicy
 pub(crate) mod promises;
 mod strings;
 pub(crate) mod tasks;
+mod text;
 mod typed_array;
 mod url;
 use tasks::Reply;
@@ -181,7 +182,7 @@ pub struct Vm {
     console: Vec<ConsoleEntry>,
     program: Option<Program>,
     heap: Arena,
-    text_constants: Vec<Option<Id>>,
+    text_constants: Vec<RawValue>,
     shapes: shapes::ShapeTable,
     prop_ics: Vec<shapes::PropIc>,
     stack: ValueVec,
@@ -346,11 +347,6 @@ impl Vm {
     }
     fn alloc(&mut self, cell: Cell) -> Exec<Id> {
         self.heap.alloc(&mut self.bytes, cell)
-    }
-    fn text(&mut self, s: &str) -> Exec<Value> {
-        self.fuel.consume(s.len() as u64)?;
-        let text = self.bytes.copy(s)?;
-        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(text))?)))
     }
     fn array(&mut self) -> Exec<Value> {
         Ok(Value::new(Kind::Array(

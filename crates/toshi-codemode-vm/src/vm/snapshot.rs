@@ -261,6 +261,9 @@ impl Vm {
             vm.bytes.push(&mut tools, (name, effect))?;
         }
         vm.bridge.effects = tools;
+        // Match live registrations before the first GC safepoint. Delaying
+        // this charge until dispatch can change the number of replay slices.
+        vm.sync_effects_map()?;
         let source = d.str().map_err(bad)?;
         let steps = d.u64().map_err(bad)?;
         if steps > MAX_STEPS || steps > vm.config.max_fuel {

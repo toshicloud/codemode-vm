@@ -40,8 +40,8 @@ impl Vm {
                 self.console_value(msg_val, depth + 1, seen, node_budget, usize::MAX)?
             };
             let label = v.label.join(name.label).join(msg.label);
-            let name_s = self.heap.text(name)?;
-            let msg_s = self.heap.text(msg)?;
+            let name_s = &*self.heap.text(name)?;
+            let msg_s = &*self.heap.text(msg)?;
             self.fuel.consume((name_s.len() + msg_s.len() + 1) as u64)?;
             if name_s.is_empty() {
                 return Ok(msg.tagged(label));
@@ -129,7 +129,7 @@ impl Vm {
                                 _ => self.scalar_at(item, 0)?,
                             };
                             label = label.join(s.label);
-                            let text = self.heap.text(s)?;
+                            let text = &*self.heap.text(s)?;
                             let take = text.floor_char_boundary(
                                 remaining.saturating_sub(out.len()).min(text.len()),
                             );
@@ -168,7 +168,7 @@ impl Vm {
             self.bytes.release(seen.capacity() * size_of::<Id>());
             let s = s?;
             label = label.join(s.label);
-            let text = self.heap.text(s)?;
+            let text = &*self.heap.text(s)?;
             if i > 0 && message.len() < remaining {
                 self.bytes.grow_string(&mut message, 1)?;
                 message.push(' ');
@@ -257,7 +257,7 @@ impl Vm {
                     Kind::Url(_) => {
                         let href = self.url_href_value(v)?;
                         label = label.join(href.label);
-                        let s = self.heap.text(href)?;
+                        let s = &*self.heap.text(href)?;
                         self.fuel.consume(s.len() as u64)?;
                         result = Some(JsonValue::String(self.bytes.copy(s)?));
                     }
@@ -281,8 +281,8 @@ impl Vm {
                             let (source_val, flags_val, _) =
                                 super::matching::fields(&self.heap, v)?;
                             label = label.join(source_val.label).join(flags_val.label);
-                            let raw_source = self.heap.text(source_val)?;
-                            let raw_flags = self.heap.text(flags_val)?;
+                            let raw_source = &*self.heap.text(source_val)?;
+                            let raw_flags = &*self.heap.text(flags_val)?;
                             self.fuel
                                 .consume((raw_source.len() + raw_flags.len() + 1) as u64)?;
                             let pattern =
@@ -301,8 +301,9 @@ impl Vm {
                             JsonValue::from(n)
                         });
                     }
-                    Kind::Text(_) | Kind::Static(_) => {
-                        let s = self.heap.text(v)?;
+                    Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                        self.flatten_if_rope(v)?;
+                        let s = &*self.heap.text(v)?;
                         self.fuel.consume(s.len() as u64)?;
                         result = Some(JsonValue::String(self.bytes.copy(s)?));
                     }
@@ -327,7 +328,7 @@ impl Vm {
                     if let Some(value) = result.take() {
                         let (key, _) = fields.get(parent.index).ok_or_else(invalid)?;
                         label = label.join(key.label);
-                        let s = self.heap.text(key)?;
+                        let s = &*self.heap.text(key)?;
                         self.fuel.consume(s.len() as u64)?;
                         // The boundary map is owned by serde_json, not the JS arena.
                         // Charge tree node overhead before handing it the key and value.
@@ -427,8 +428,9 @@ impl Vm {
             }
         }
         let s = self.stringify(msg)?;
-        let name = self.heap.text(kind)?;
-        let text = self.heap.text(s)?;
+        self.flatten_if_rope(kind)?;
+        let name = &*self.heap.text(kind)?;
+        let text = &*self.heap.text(s)?;
         self.fuel.consume((name.len() + text.len()) as u64)?;
         let mut error = RuntimeError::new(self.bytes.copy(name)?, self.bytes.copy(text)?);
         if let Kind::Object(id) = v.kind

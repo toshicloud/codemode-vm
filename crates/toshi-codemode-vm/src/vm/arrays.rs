@@ -481,7 +481,7 @@ impl Vm {
     // then reserves the result once instead of repeatedly growing and copying.
     fn join_scalar_len(&mut self, v: Value) -> Exec<Option<usize>> {
         match v.kind {
-            Kind::Text(_) | Kind::Static(_) => Ok(Some(self.heap.text(v)?.len())),
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => Ok(Some(self.text_len(v)?)),
             Kind::Number(Num(n)) => {
                 let mut buffer = zmij_ecma::Buffer::new();
                 Ok(Some(buffer.format(n).len()))
@@ -562,7 +562,7 @@ impl Vm {
             };
             if i != 0 {
                 let s = if id == root {
-                    self.heap.text(sep)?
+                    &*self.heap.text(sep)?
                 } else {
                     ","
                 };
@@ -588,8 +588,9 @@ impl Vm {
             } else if !v.nullish() && v.kind != Kind::Hole {
                 if reserved {
                     match v.kind {
-                        Kind::Text(_) | Kind::Static(_) => {
-                            let s = self.heap.text(v)?;
+                        Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                            self.flatten_if_rope(v)?;
+                            let s = &*self.heap.text(v)?;
                             self.fuel.consume(s.len() as u64)?;
                             out.push_str(s);
                         }
@@ -609,7 +610,7 @@ impl Vm {
                         }
                         _ => {
                             let text = self.stringify(v)?;
-                            let s = self.heap.text(text)?;
+                            let s = &*self.heap.text(text)?;
                             self.fuel.consume(s.len() as u64)?;
                             self.bytes.grow_string(&mut out, s.len())?;
                             out.push_str(s);
@@ -617,7 +618,7 @@ impl Vm {
                     }
                 } else {
                     let text = self.stringify(v)?;
-                    let s = self.heap.text(text)?;
+                    let s = &*self.heap.text(text)?;
                     self.fuel.consume(s.len() as u64)?;
                     self.bytes.grow_string(&mut out, s.len())?;
                     out.push_str(s);

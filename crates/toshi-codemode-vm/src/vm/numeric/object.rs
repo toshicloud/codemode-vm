@@ -15,9 +15,10 @@ impl Vm {
             Kind::Null => Atom::TagNull,
             Kind::Bool(_) => Atom::TagBoolean,
             Kind::Number(_) | Kind::Native(Native::Prototype(ProtoId::Number)) => Atom::TagNumber,
-            Kind::Static(_) | Kind::Text(_) | Kind::Native(Native::Prototype(ProtoId::String)) => {
-                Atom::TagString
-            }
+            Kind::Static(_)
+            | Kind::Inline(_)
+            | Kind::Text(_)
+            | Kind::Native(Native::Prototype(ProtoId::String)) => Atom::TagString,
             Kind::Array(_) | Kind::Native(Native::Prototype(ProtoId::Array)) => Atom::TagArray,
             Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(f, _) if f.tag().is_some()) => {
                 Atom::TagError
@@ -68,12 +69,7 @@ impl Vm {
                 (Kind::Number(Num(x)), Kind::Number(Num(y))) => {
                     x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
                 }
-                _ if a.string() && b.string() => {
-                    let x = self.heap.text(a)?;
-                    let y = self.heap.text(b)?;
-                    self.fuel.consume(x.len().min(y.len()) as u64)?;
-                    x == y
-                }
+                _ if a.string() && b.string() => self.equal(a, b, false)?,
                 _ => a.kind == b.kind,
             };
             return Ok(Value::new(Kind::Bool(same)).tagged(a.label.join(b.label)));
@@ -94,7 +90,7 @@ impl Vm {
         match method {
             Bi::ObjectHasOwn => {
                 let key = self.stringify(b)?;
-                let name = self.heap.text(key)?;
+                let name = &*self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
                 let yes = match a.kind {
                     Kind::Array(_) if name != "length" && index(name).is_none() => false,
@@ -105,8 +101,8 @@ impl Vm {
                                 .is_some_and(|b| (i as usize) < b.len())
                         })
                     }
-                    Kind::Static(_) | Kind::Text(_) => match index(name) {
-                        Some(i) => (i as usize) < self.heap.units(&mut self.fuel, a)?,
+                    Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => match index(name) {
+                        Some(i) => (i as usize) < self.text_units(a)?,
                         None => name == "length",
                     },
                     Kind::Number(_) | Kind::Bool(_) => false,
@@ -143,7 +139,7 @@ impl Vm {
             }
             Bi::ObjectGetOwnPropertyDescriptor => {
                 let key = self.stringify(b)?;
-                let name = self.heap.text(key)?;
+                let name = &*self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
                 let mut enumerable = true;
                 let found = match a.kind {
@@ -164,9 +160,9 @@ impl Vm {
                     Kind::Uint8Array(id) => index(name)
                         .and_then(|i| self.typed_array_bytes(id).ok()?.get(i as usize).copied())
                         .map(|b| Value::number(b as f64).tagged(a.label)),
-                    Kind::Static(_) | Kind::Text(_) => {
+                    Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
                         if name == "length" {
-                            let len = self.heap.units(&mut self.fuel, a)?;
+                            let len = self.text_units(a)?;
                             Some(Value::number(len as f64).tagged(a.label))
                         } else if let Some(i) = index(name) {
                             self.unit_text(a, i as usize)?.map(|v| v.tagged(a.label))
@@ -224,7 +220,7 @@ impl Vm {
                         Cell::Match(_) => &[Atom::Length, Atom::Index, Atom::Input, Atom::Groups],
                         _ => &[Atom::Length],
                     },
-                    Kind::Static(_) | Kind::Text(_) => &[Atom::Length],
+                    Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => &[Atom::Length],
                     Kind::RegExp(_) => &[Atom::LastIndex],
                     Kind::Object(id)
                         if let Cell::Object(fields, _) = self.heap.get(id)?
@@ -281,7 +277,7 @@ impl Vm {
                         return Err(invalid());
                     };
                     for (pos, (key, value)) in fields.iter().enumerate() {
-                        let name = self.heap.text(key)?;
+                        let name = &*self.heap.text(key)?;
                         self.fuel.consume(1 + name.len() as u64)?;
                         self.bytes.push(
                             &mut ordered,
@@ -328,7 +324,8 @@ impl Vm {
                     )?;
                 }
             }
-            Kind::Static(_) | Kind::Text(_) => {
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                self.flatten_if_rope(src)?;
                 let mut offset = 0;
                 let mut i = 0usize;
                 while let Some(c) = self

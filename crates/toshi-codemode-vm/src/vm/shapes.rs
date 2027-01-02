@@ -155,7 +155,7 @@ impl Vm {
         site: Option<u32>,
     ) -> Exec {
         let entry = self.property(id, key)?;
-        let name = self.heap.text(key)?;
+        let name = &*self.heap.text(key)?;
         let is_stack = name == "stack";
         let Cell::Object(fields, shape) = self.heap.get(id)? else {
             return Err(invalid());
@@ -246,8 +246,11 @@ impl Vm {
         match hit {
             WriteHit::Existing(_, slot) => fields.overwrite_raw(slot, value)?,
             WriteHit::Append(_, to) => {
-                let key = (*self.text_constants.get(site.key as usize)?)?;
-                fields.append_raw(RawValue::encode(Kind::Text(key)), value);
+                let key = *self.text_constants.get(site.key as usize)?;
+                if key == RawValue::HOLE {
+                    return None;
+                }
+                fields.append_raw(key, value);
                 *shape = to;
             }
         }
@@ -287,7 +290,12 @@ impl Vm {
             return Ok(value);
         } else if matches!(
             obj.kind,
-            Kind::Array(_) | Kind::Text(_) | Kind::Static(_) | Kind::Map(_) | Kind::Set(_)
+            Kind::Array(_)
+                | Kind::Static(_)
+                | Kind::Inline(_)
+                | Kind::Text(_)
+                | Kind::Map(_)
+                | Kind::Set(_)
         ) {
             let name = site.name(chunk)?;
             if name.len() <= 32

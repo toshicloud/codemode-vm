@@ -464,7 +464,7 @@ impl Vm {
             }
             let (value, label) = self.json(v)?;
             let label = label.join(key.label);
-            let name = self.heap.text(key)?;
+            let name = &*self.heap.text(key)?;
             self.fuel.consume(name.len() as u64)?;
             let key = self.bytes.copy(name)?;
             let saved_key = self.bytes.copy(name)?;
@@ -502,7 +502,7 @@ impl Vm {
             Value::UNDEFINED,
             Args::Heap(args.id().ok_or_else(invalid)?),
         )?;
-        self.bytes.copy(self.heap.text(s)?)
+        self.bytes.copy(&self.heap.text(s)?)
     }
     fn expression(&mut self, source: &str) -> Exec<Chunk> {
         self.fuel.consume(source.len() as u64 + 1)?;
@@ -564,7 +564,8 @@ impl Vm {
         if !key.string() {
             return Err(exception("TypeError", "expected helper name"));
         }
-        let name = self.heap.text(key)?;
+        self.flatten_if_rope(key)?;
+        let name = &*self.heap.text(key)?;
         if name.is_empty()
             || name == "define"
             || name == "state"
@@ -615,7 +616,8 @@ impl Vm {
         if source.label.is_untrusted() || source.label.is_secret() {
             return Err(exception("TypeError", "eval requires trusted local source"));
         }
-        let text = self.bytes.copy(self.heap.text(source)?)?;
+        self.flatten_if_rope(source)?;
+        let text = self.bytes.copy(self.heap.text(source)?.as_str())?;
         let expression = self.expression(&text);
         self.bytes.release(text.capacity());
         let pc = chunk.link(expression?, &mut self.bytes)?;

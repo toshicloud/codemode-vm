@@ -433,3 +433,132 @@ fn string_concat_presized_and_provenance() {
         })
     );
 }
+
+#[test]
+fn string_keys_compare_by_contents_in_indexed_collections() {
+    let v = run(
+        r#"
+        const map = new Map(), set = new Set(), obj = {};
+        for (let i=0; i<50; i++) {
+            const k = "k" + i;
+            obj[k] = i; map.set(k, i); set.add(k);
+        }
+        const atom = typeof 42, small = "num" + "ber", flat = ["number"].join("");
+        const prefix = "x".repeat(128), big = prefix + "é", copy = [prefix, "é"].join("");
+        for (const k of [atom, flat, big]) {
+            obj[k] = 77; map.set(k, 77); set.add(k);
+        }
+        return [atom == small, small === flat, Object.is(atom, flat),
+                big === copy, Object.is(big, copy), map.size, set.size,
+                map.get(small), obj[small], set.has(small),
+                map.get(copy), obj[copy], set.has(copy), obj.k49];
+    "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        v,
+        json!([
+            true, true, true, true, true, 52, 52, 77, 77, true, 77, 77, true, 49
+        ])
+    );
+}
+
+#[test]
+fn long_appends_share_prefixes_and_preserve_utf16_positions() {
+    let v = run(
+        r#"
+        let s = "";
+        for (let i=0; i<10000; i++) s += "a";
+        const a = s + "é😀", b = a + "x", c = a.concat("y");
+        return [s.length, a.length, b.slice(-4), c.indexOf("😀"), a.charAt(10000),
+                /é😀x$/u.test(b), JSON.stringify(c).slice(-5),
+                JSON.parse('"' + a + '"') === a, s === "a".repeat(10000)];
+    "#,
+        VmConfig {
+            max_fuel: 1_000_000,
+            ..VmConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        v,
+        json!([10000, 10003, "é😀x", 10001, "é", true, "é😀y\"", true, true])
+    );
+}
+
+#[test]
+fn shared_subtrees_cannot_outgrow_the_heap_budget() {
+    let result = run(
+        r#"let s = "x"; for (let i=0; i<35; i++) s += s; return s.length;"#,
+        VmConfig {
+            max_heap_bytes: 65536,
+            ..VmConfig::default()
+        },
+    );
+    assert!(matches!(result, Err(VmError::OutOfMemory { .. })));
+}
+
+#[test]
+fn secret_leaf_taints_the_rope_after_compaction() {
+    let mut vm = Vm::new(VmConfig::default());
+    vm.load(
+        compile_script(
+            r#"
+        let s = "a".repeat(128) + secret;
+        for (let i = 0; i < 80; i++) s += "x";
+        return s.slice(128, 131);
+    "#,
+            &Default::default(),
+        )
+        .unwrap(),
+    );
+    vm.set_global_json("secret", json!("tok"), Label::SECRET)
+        .unwrap();
+    let StepResult::Completed(out) = vm.step().unwrap() else {
+        panic!()
+    };
+    assert_eq!(out.value, "tok");
+    assert!(out.label.is_secret());
+}
+
+#[cfg(feature = "snapshots")]
+#[test]
+fn suspended_rope_replays_with_the_same_fuel() {
+    use toshi_codemode_vm::EffectClass;
+    let mut vm = Vm::new(VmConfig::default());
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    vm.load(
+        compile_script(
+            r#"
+        let s = "";
+        for (let i=0; i<1000; i++) s += "abcdefgh";
+        const tail = await tools.read();
+        return (s + tail).slice(-10);
+    "#,
+            &Default::default(),
+        )
+        .unwrap(),
+    );
+    let drive = |vm: &mut Vm| loop {
+        match vm.step().unwrap() {
+            StepResult::Yielded => continue,
+            result => break result,
+        }
+    };
+    let StepResult::Suspended(wait) = drive(&mut vm) else {
+        panic!()
+    };
+    let mut other = Vm::restore(&vm.snapshot().unwrap(), VmConfig::default()).unwrap();
+    let finish = |vm: &mut Vm| {
+        vm.resume(wait.to_dispatch[0].id, json!("xy"), Label::SECRET)
+            .unwrap();
+        let StepResult::Completed(out) = drive(vm) else {
+            panic!()
+        };
+        assert_eq!(out.value, "abcdefghxy");
+        assert!(out.label.is_secret());
+        out.fuel_consumed
+    };
+    assert_eq!(finish(&mut vm), finish(&mut other));
+}

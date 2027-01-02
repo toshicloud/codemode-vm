@@ -336,7 +336,7 @@ fn field_labels_and_sorted_elements_survive_collection() -> Exec {
         panic!()
     };
     for (i, (k, v)) in fields.iter().enumerate() {
-        assert_eq!(vm.heap.text(k)?, format!("k{i}"));
+        assert_eq!(vm.heap.text(k)?.as_str(), format!("k{i}"));
         assert_eq!(k.label, label(i));
         assert_eq!(v.label, if i == 3 { label(2) } else { label(i / 4) });
         assert_eq!(v.kind, array.kind);
