@@ -27,6 +27,96 @@ fn result(vm: &mut Vm) -> toshi_codemode_vm::Outcome {
 }
 
 #[test]
+fn static_sites_follow_layout_changes_and_method_receivers() {
+    let mut vm = BaseImage::default().spawn();
+    load(
+        &mut vm,
+        r#"
+        function bump(o) { return o.x += 1 }
+        function call(o) { return o?.f?.() }
+        function f() { return this.x }
+        const a={x:1,f}, b={f,x:10}, c=Object.create(null);
+        c.x=20; c.f=f;
+        const values=[bump(a),bump(b),bump(c),call(a),call(c),call(b),call(null)===undefined];
+        delete a.x;
+        a.x=40;
+        values.push(bump(a),a.x++,++a.x,a.x ||= 9);
+        [a.x]=[7];
+        values.push(call(a),call(structuredClone({x:1})));
+        return values;
+    "#,
+    );
+    assert_eq!(
+        result(&mut vm).value,
+        json!([2, 11, 21, 2, 21, 11, true, 41, 41, 43, 43, 7, null])
+    );
+    load(
+        &mut vm,
+        r#"
+        function change(o,x){o.stack=x;return o.stack}
+        const e=new Error('bad'), plain={name:'n',message:'m',stack:1};
+        const before=change(plain,2);
+        const mid=change(e,3);
+        delete e.stack;
+        return [before,mid,change(e,4),e.message,change(plain,5)];
+    "#,
+    );
+    assert_eq!(result(&mut vm).value, json!([2, 3, 4, "bad", 5]));
+}
+
+#[cfg(feature = "snapshots")]
+#[test]
+fn replay_rebuilds_hot_sites_and_relocates_linked_helper_keys() {
+    let mut vm = BaseImage::default().spawn();
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    load(&mut vm, "codemode.define('inc',o=>o.x+=o.y);return 1");
+    result(&mut vm);
+    load(
+        &mut vm,
+        r#"
+        const a={x:0,y:2};
+        function get(o){return o.y}
+        for(let i=0;i<500;i++){get(a);inc(a)}
+        a.y=await tools.read();
+        return [get(a),inc(a),get(a)];
+    "#,
+    );
+    let StepResult::Suspended(wait) = drive(&mut vm) else {
+        panic!()
+    };
+    let mut replay = Vm::restore(&vm.snapshot().unwrap(), VmConfig::default()).unwrap();
+    // Restore has already replayed through suspension; another step polls the nursery.
+    assert_eq!(vm.fuel_budget().consumed(), replay.fuel_budget().consumed());
+    let finish = |vm: &mut Vm| {
+        vm.resume(wait.to_dispatch[0].id, json!(3), Label::SECRET)
+            .unwrap();
+        let out = result(vm);
+        assert_eq!(out.value, json!([3, 1003, 3]));
+        assert!(out.label.is_secret());
+        out.fuel_consumed
+    };
+    assert_eq!(finish(&mut vm), finish(&mut replay));
+}
+
+#[cfg(feature = "indirect-eval")]
+#[test]
+fn eval_sites_do_not_alias_enclosing_sites() {
+    let mut vm = Vm::new(VmConfig {
+        allow_eval: true,
+        ..Default::default()
+    });
+    load(
+        &mut vm,
+        r#"
+        const o={x:1,y:2};
+        function read(o){return o.y}
+        return [read(o), eval('o=>o.x+=4')(o), read(o), o.x];
+    "#,
+    );
+    assert_eq!(result(&mut vm).value, json!([2, 5, 2, 5]));
+}
+
+#[test]
 fn separate_labels_survive_storage_and_templates() {
     let mut vm = BaseImage::default().spawn();
     vm.register_tool("web", EffectClass::Network).unwrap();

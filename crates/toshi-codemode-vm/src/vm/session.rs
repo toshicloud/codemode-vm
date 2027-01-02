@@ -1,7 +1,8 @@
 //! Session globals live outside each run. Only serialized values and
 //! standalone helper source survive load; never retain an old arena ID.
 use super::*;
-use crate::{EffectClass, compile_script};
+use crate::compiler::{CompileCache, CompileOptions, Program, compile_script};
+use crate::EffectClass;
 use std::sync::Arc;
 
 /// Return false to veto dispatch before a call enters the nursery.
@@ -39,18 +40,32 @@ impl std::fmt::Debug for CallPolicy {
 
 /// Immutable realm configuration. Intrinsics are statically compiled Rust
 /// functions shared by all clones; mutable session data is never shared.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BaseImage {
     config: VmConfig,
     policy: Option<LabelPolicy>,
     call_policy: Option<CallPolicy>,
+    compile_cache: Option<Arc<CompileCache>>,
+}
+impl Default for BaseImage {
+    fn default() -> Self {
+        Self::new(VmConfig::default())
+    }
 }
 impl BaseImage {
     pub fn new(config: VmConfig) -> Self {
+        let compile_cache = (config.compile_cache_entries > 0 && config.compile_cache_bytes > 0)
+            .then(|| {
+                Arc::new(CompileCache::new(
+                    config.compile_cache_entries,
+                    config.compile_cache_bytes,
+                ))
+            });
         Self {
             config,
             policy: None,
             call_policy: None,
+            compile_cache,
         }
     }
     pub fn with_policy(mut self, policy: LabelPolicy) -> Self {
@@ -60,6 +75,41 @@ impl BaseImage {
     pub fn with_call_policy(mut self, policy: CallPolicy) -> Self {
         self.call_policy = Some(policy);
         self
+    }
+    /// Replace the bounded compile cache capacity; a zero limit disables caching.
+    pub fn with_compile_cache_capacity(mut self, max_entries: usize, max_bytes: usize) -> Self {
+        self.compile_cache = (max_entries > 0 && max_bytes > 0).then(|| {
+            Arc::new(CompileCache::new(max_entries, max_bytes))
+        });
+        self
+    }
+    /// Disable the bounded compile cache for this image.
+    pub fn without_compile_cache(mut self) -> Self {
+        self.compile_cache = None;
+        self
+    }
+    /// Compile `source` with this image's configured [`CompileOptions`], reusing
+    /// a bounded thread-safe cache keyed by source and every compile option.
+    pub fn compile_cached(&self, source: &str) -> Result<Program, VmError> {
+        self.compile_cached_with(source, &self.config.compile)
+    }
+    /// Compile `source` with explicit options; cache hits are guaranteed to match
+    /// every field of `options`.
+    pub fn compile_cached_with(
+        &self,
+        source: &str,
+        options: &CompileOptions,
+    ) -> Result<Program, VmError> {
+        match &self.compile_cache {
+            Some(cache) => cache.compile(source, options),
+            None => compile_script(source, options),
+        }
+    }
+    /// Cached program count and total cached source bytes for this image.
+    pub fn compile_cache_stats(&self) -> (usize, usize) {
+        self.compile_cache
+            .as_ref()
+            .map_or((0, 0), |cache| (cache.len(), cache.source_bytes()))
     }
     pub fn spawn(&self) -> Vm {
         let mut vm = Vm::new(self.config.clone());
@@ -187,7 +237,9 @@ impl Vm {
         value: JsonValue,
         label: Label,
     ) -> Result<(), VmError> {
-        if name.is_empty() || properties::GLOBAL_NAMES.contains(&name) {
+        if name.is_empty()
+            || Atom::lookup(name).is_some_and(|key| properties::GLOBAL_NAMES.contains(&key))
+        {
             return Err(exception("TypeError", "reserved global name"));
         }
         self.bind_json(Destination::Global, name, value, label)
@@ -210,7 +262,7 @@ impl Vm {
         // value, and globalThis.state always references the same object.
         if !self.session.prepared {
             let mut program = self.program.take().ok_or_else(invalid)?;
-            self.prepare(&mut program.chunk)?;
+            self.prepare(&mut program)?;
             self.program = Some(program);
         }
         let target = match destination {
@@ -247,7 +299,8 @@ impl Vm {
         let gt = self.object()?;
         self.session.global_this = Some(gt);
         let state = self.ensure_state()?;
-        for &name in properties::GLOBAL_NAMES {
+        for &key in properties::GLOBAL_NAMES {
+            let name = key.as_str();
             self.fuel.consume(1)?;
             let val = match name {
                 "globalThis" => gt,
@@ -257,7 +310,7 @@ impl Vm {
                     None => continue,
                 },
             };
-            self.set(gt, Value::new(Kind::Static(name)), val)?;
+            self.set(gt, Value::atom(key), val)?;
         }
         Ok(gt)
     }
@@ -295,11 +348,12 @@ impl Vm {
         self.session.registry = Some(v);
         Ok(v)
     }
-    pub(super) fn prepare(&mut self, chunk: &mut Chunk) -> Exec {
+    pub(super) fn prepare(&mut self, program: &mut Program) -> Exec {
         if self.session.prepared {
             return Ok(());
         }
         self.session.prepared = true;
+        self.resize_prop_ics(&program.chunk)?;
         // load resets the run budget. Re-account retained session storage
         // before allocating a new realm, even on a restored VM.
         for list in [&self.session.saved, &self.session.helpers] {
@@ -326,7 +380,7 @@ impl Vm {
             let key = self.bytes.copy(&def.key)?;
             let src = self.bytes.copy(&def.text)?;
             let label = def.label;
-            let func = self.compile_helper(chunk, &src)?.tagged(label);
+            let func = self.compile_helper(program.chunk_mut(), &src)?.tagged(label);
             let reg = self.session_object()?;
             let k = self.text(&key)?;
             self.set(reg, k, func)?;
@@ -358,7 +412,7 @@ impl Vm {
         let id = state.id().ok_or_else(invalid)?;
         let mut i = 0;
         loop {
-            let Cell::Object(fields, _) = self.heap.get(id)? else {
+            let Cell::Object(fields, _, _) = self.heap.get(id)? else {
                 return Err(invalid());
             };
             let Some(&(key, v)) = fields.get(i) else {
@@ -396,9 +450,9 @@ impl Vm {
         let args = self.array()?;
         self.append(args, v)?;
         let s = self.json_call(
-            "JSON.stringify",
+            Bi::JsonStringify,
             Value::UNDEFINED,
-            args.id().ok_or_else(invalid)?,
+            Args::Heap(args.id().ok_or_else(invalid)?),
         )?;
         self.bytes.copy(self.heap.text(s)?)
     }
@@ -416,7 +470,7 @@ impl Vm {
         let result = compile_script(&body, &self.config.compile);
         self.bytes.release(body.capacity());
         match result {
-            Ok(p) => Ok(p.chunk),
+            Ok(p) => Ok(p.into_chunk()),
             Err(VmError::Compile(ce)) => Err(exception_owned(
                 "SyntaxError",
                 format!("invalid helper expression: {ce}"),
@@ -441,6 +495,7 @@ impl Vm {
             .checked_add(chunk.functions.len() as u32)
             .ok_or_else(invalid)?;
         chunk.link(compiled, &mut self.bytes)?;
+        self.resize_prop_ics(chunk)?;
         let id = self.alloc(Cell::Closure {
             template,
             env: None,
@@ -448,8 +503,8 @@ impl Vm {
         })?;
         Ok(Value::new(Kind::Function(id)))
     }
-    pub(super) fn define(&mut self, chunk: &Chunk, args: Id) -> Exec<Value> {
-        let &[key, func] = self.heap.array(args)? else {
+    pub(super) fn define(&mut self, chunk: &Chunk, args: Args) -> Exec<Value> {
+        let &[key, func] = args.values(self)? else {
             return Err(exception(
                 "TypeError",
                 "define requires a name and a function",
@@ -516,6 +571,7 @@ impl Vm {
         let expression = self.expression(&text);
         self.bytes.release(text.capacity());
         let pc = chunk.link(expression?, &mut self.bytes)?;
+        self.resize_prop_ics(chunk)?;
         self.save_frame()?;
         self.frame = Frame {
             pc,

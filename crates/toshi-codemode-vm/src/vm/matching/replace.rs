@@ -88,7 +88,7 @@ impl Output<'_> {
 impl Vm {
     pub(super) fn replace_text(
         &mut self,
-        method: &str,
+        method: Bi,
         receiver: Value,
         pattern: Value,
         replacement: Value,
@@ -132,11 +132,11 @@ impl Vm {
     // the list of calls, including when there are no matches at all.
     pub(in crate::vm) fn matching_plan(
         &mut self,
-        method: &'static str,
+        method: Bi,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<(Value, Value)> {
-        let (pattern, callback) = arguments(self.heap.array(args)?);
+        let (pattern, callback) = arguments(args.values(self)?);
         let input = self.match_input(receiver)?;
         let mut scan = Scan::new(self, method, input, pattern)?;
         let input = scan.input;
@@ -188,7 +188,7 @@ impl Vm {
             let value = if let Some(&v) = self.heap.array(values)?.get(i) {
                 self.stringify(v)?
             } else {
-                Value::new(Kind::Static(""))
+                Value::atom(Atom::Empty)
             };
             for part in [span, value] {
                 label = label.join(part.label);

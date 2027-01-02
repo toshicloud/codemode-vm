@@ -11,54 +11,55 @@ pub(super) fn index(key: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-pub(super) const GLOBAL_NAMES: &[&str] = &[
-    "undefined",
-    "NaN",
-    "Infinity",
-    "globalThis",
-    "console",
-    "codemode",
+pub(super) const GLOBAL_NAMES: &[Atom] = &[
+    Atom::Undefined,
+    Atom::Nan,
+    Atom::Infinity,
+    Atom::GlobalThis,
+    Atom::Console,
+    Atom::Codemode,
     #[cfg(feature = "indirect-eval")]
-    "eval",
-    "JSON",
-    "Object",
-    "Math",
-    "Reflect",
-    "RegExp",
-    "Map",
-    "Set",
-    "Date",
-    "URL",
-    "URLSearchParams",
-    "Uint8Array",
-    "TextEncoder",
-    "TextDecoder",
-    "encodeURI",
-    "decodeURI",
-    "encodeURIComponent",
-    "decodeURIComponent",
-    "atob",
-    "btoa",
-    "structuredClone",
-    "parseInt",
-    "parseFloat",
-    "Promise",
-    "tools",
-    "ToolError",
-    "state",
-    "Number",
-    "String",
-    "Boolean",
-    "Array",
-    "Error",
-    "TypeError",
-    "RangeError",
-    "ReferenceError",
-    "SyntaxError",
-    "URIError",
-    "AggregateError",
-    "isNaN",
-    "isFinite",
+    Atom::Eval,
+    Atom::Json,
+    Atom::Object,
+    Atom::Math,
+    Atom::Reflect,
+    Atom::RegExp,
+    Atom::Map,
+    Atom::Set,
+    Atom::Iterator,
+    Atom::Date,
+    Atom::Url,
+    Atom::UrlSearchParams,
+    Atom::Uint8Array,
+    Atom::TextEncoder,
+    Atom::TextDecoder,
+    Atom::EncodeUri,
+    Atom::DecodeUri,
+    Atom::EncodeUriComponent,
+    Atom::DecodeUriComponent,
+    Atom::Atob,
+    Atom::Btoa,
+    Atom::StructuredClone,
+    Atom::ParseInt,
+    Atom::ParseFloat,
+    Atom::Promise,
+    Atom::Tools,
+    Atom::ToolError,
+    Atom::State,
+    Atom::Number,
+    Atom::String,
+    Atom::Boolean,
+    Atom::Array,
+    Atom::Error,
+    Atom::TypeError,
+    Atom::RangeError,
+    Atom::ReferenceError,
+    Atom::SyntaxError,
+    Atom::UriError,
+    Atom::AggregateError,
+    Atom::IsNan,
+    Atom::IsFinite,
 ];
 
 impl Vm {
@@ -72,44 +73,45 @@ impl Vm {
             "codemode" => CodeMode,
             #[cfg(feature = "indirect-eval")]
             "eval" if self.config.allow_eval => Eval,
-            "JSON" => Builtin("JSON"),
-            "Object" => Builtin("Object"),
-            "Math" => Builtin("Math"),
-            "Reflect" => Builtin("Reflect"),
-            "RegExp" => Builtin("RegExp"),
-            "Map" => Builtin("Map"),
-            "Set" => Builtin("Set"),
-            "Date" => Builtin("Date"),
-            "URL" => Builtin("URL"),
-            "URLSearchParams" => Builtin("URLSearchParams"),
-            "Uint8Array" => Builtin("Uint8Array"),
-            "TextEncoder" => Builtin("TextEncoder"),
-            "TextDecoder" => Builtin("TextDecoder"),
-            "encodeURI" => Builtin("encodeURI"),
-            "decodeURI" => Builtin("decodeURI"),
-            "encodeURIComponent" => Builtin("encodeURIComponent"),
-            "decodeURIComponent" => Builtin("decodeURIComponent"),
-            "atob" => Builtin("atob"),
-            "btoa" => Builtin("btoa"),
-            "structuredClone" => Builtin("structuredClone"),
-            "parseInt" => Builtin("Number.parseInt"),
-            "parseFloat" => Builtin("Number.parseFloat"),
+            "JSON" => Builtin(Bi::Json),
+            "Object" => Builtin(Bi::Object),
+            "Math" => Builtin(Bi::Math),
+            "Reflect" => Builtin(Bi::Reflect),
+            "RegExp" => Builtin(Bi::RegExp),
+            "Map" => Builtin(Bi::Map),
+            "Set" => Builtin(Bi::Set),
+            "Iterator" => Builtin(Bi::Iterator),
+            "Date" => Builtin(Bi::Date),
+            "URL" => Builtin(Bi::Url),
+            "URLSearchParams" => Builtin(Bi::UrlSearchParams),
+            "Uint8Array" => Builtin(Bi::Uint8Array),
+            "TextEncoder" => Builtin(Bi::TextEncoder),
+            "TextDecoder" => Builtin(Bi::TextDecoder),
+            "encodeURI" => Builtin(Bi::EncodeUri),
+            "decodeURI" => Builtin(Bi::DecodeUri),
+            "encodeURIComponent" => Builtin(Bi::EncodeUriComponent),
+            "decodeURIComponent" => Builtin(Bi::DecodeUriComponent),
+            "atob" => Builtin(Bi::Atob),
+            "btoa" => Builtin(Bi::Btoa),
+            "structuredClone" => Builtin(Bi::StructuredClone),
+            "parseInt" => Builtin(Bi::NumberParseInt),
+            "parseFloat" => Builtin(Bi::NumberParseFloat),
             "Promise" => Promise,
             "tools" => Tools,
-            "ToolError" => Error("ToolError"),
+            "ToolError" => Error(ErrorKind::Tool),
             "Number" => Number,
             "String" => String,
             "Boolean" => Boolean,
             "Array" => Array,
-            "Error" => Error("Error"),
-            "TypeError" => Error("TypeError"),
-            "RangeError" => Error("RangeError"),
-            "ReferenceError" => Error("ReferenceError"),
-            "SyntaxError" => Error("SyntaxError"),
-            "URIError" => Error("URIError"),
-            "AggregateError" => Error("AggregateError"),
-            "isNaN" => Builtin("Number.coerceNaN"),
-            "isFinite" => Builtin("Number.coerceFinite"),
+            "Error" => Error(ErrorKind::Base),
+            "TypeError" => Error(ErrorKind::Type),
+            "RangeError" => Error(ErrorKind::Range),
+            "ReferenceError" => Error(ErrorKind::Reference),
+            "SyntaxError" => Error(ErrorKind::Syntax),
+            "URIError" => Error(ErrorKind::Uri),
+            "AggregateError" => Error(ErrorKind::Aggregate),
+            "isNaN" => Builtin(Bi::NumberCoerceNan),
+            "isFinite" => Builtin(Bi::NumberCoerceFinite),
             _ => return None,
         };
         Some(Value::new(Kind::Native(native)))
@@ -162,6 +164,15 @@ impl Vm {
         Ok(())
     }
     pub(super) fn iterable(&mut self, v: Value) -> Exec<Id> {
+        if matches!(v.kind, Kind::Iterator(_)) {
+            let Some(arr) = self.drain_iterator_sync(v)? else {
+                return Err(exception(
+                    "TypeError",
+                    "iterator requires callback support here",
+                ));
+            };
+            return arr.id().ok_or_else(invalid);
+        }
         if matches!(v.kind, Kind::Host(_)) {
             return self.host_iterable(v);
         }
@@ -195,13 +206,13 @@ impl Vm {
         out.id().ok_or_else(invalid)
     }
     pub(super) fn property(&mut self, id: Id, key: Value) -> Exec<Option<(usize, Value)>> {
-        let Cell::Object(fields, _) = self.heap.get(id)? else {
+        let Cell::Object(fields, _, _) = self.heap.get(id)? else {
             return Err(invalid());
         };
         let Some(i) = self.find_key(id, super::index::Keys::Fields, fields.len(), key)? else {
             return Ok(None);
         };
-        let Cell::Object(fields, _) = self.heap.get(id)? else {
+        let Cell::Object(fields, _, _) = self.heap.get(id)? else {
             return Err(invalid());
         };
         let &(k, v) = fields.get(i).ok_or_else(invalid)?;
@@ -210,11 +221,22 @@ impl Vm {
     /// Own value and enumerability. Keep indexed storage limited to ordinary
     /// fields: callers that mutate fields need a real position in that vector.
     pub(super) fn own_property(&mut self, id: Id, key: Value) -> Exec<Option<(Value, bool)>> {
-        if let Some((_, value)) = self.property(id, key)? {
+        self.own_property_at(id, key, None)
+    }
+    fn own_property_at(
+        &mut self,
+        id: Id,
+        key: Value,
+        site: Option<u32>,
+    ) -> Exec<Option<(Value, bool)>> {
+        if let Some((slot, value)) = self.property(id, key)? {
+            if let Some(site) = site {
+                self.cache_field(site, id, slot)?;
+            }
             return Ok(Some((value, true)));
         }
         if self.heap.text(key)? == "stack"
-            && let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+            && let Cell::Object(_, Some(tag), _) = self.heap.get(id)?
         {
             return Ok(tag.stack.map(|value| (value.tagged(key.label), false)));
         }
@@ -242,6 +264,7 @@ impl Vm {
             Kind::Host(_)
             | Kind::RegExp(_)
             | Kind::Promise(_)
+            | Kind::Iterator(_)
             | Kind::Set(_)
             | Kind::Map(_)
             | Kind::Date(_)
@@ -263,7 +286,7 @@ impl Vm {
         let id = rest.id().ok_or_else(invalid)?;
         let key = self.stringify(key)?;
         if let Some((i, _)) = self.property(id, key)? {
-            let Cell::Object(fields, _) = self.heap.get_mut(id)? else {
+            let Cell::Object(fields, _, shape) = self.heap.get_mut(id)? else {
                 return Err(invalid());
             };
             self.fuel.consume(fields.len() as u64)?;
@@ -271,11 +294,15 @@ impl Vm {
                 return Err(invalid());
             }
             fields.remove(i);
+            *shape = 0;
             self.invalidate_keys(id)?;
         }
         Ok(())
     }
     pub(super) fn get(&mut self, obj: Value, key: Value) -> Exec<Value> {
+        self.get_at(obj, key, None)
+    }
+    pub(super) fn get_at(&mut self, obj: Value, key: Value, site: Option<u32>) -> Exec<Value> {
         if obj.nullish() {
             return Err(exception(
                 "TypeError",
@@ -309,14 +336,14 @@ impl Vm {
                         | Native::Console
                         | Native::CodeMode
                         | Native::Prototype(_)
-                        | Native::Builtin("Math" | "JSON" | "Reflect")
+                        | Native::Builtin(Bi::Math | Bi::Json | Bi::Reflect)
                 )
             )
         {
             let method = match name {
-                "call" => Some("Function.call"),
-                "apply" => Some("Function.apply"),
-                "bind" => Some("Function.bind"),
+                "call" => Some(Bi::FunctionCall),
+                "apply" => Some(Bi::FunctionApply),
+                "bind" => Some(Bi::FunctionBind),
                 _ => None,
             };
             if let Some(method) = method {
@@ -343,15 +370,15 @@ impl Vm {
             Kind::Object(id) => {
                 let own = name == "hasOwnProperty";
                 let is_to_string = name == "toString";
-                if let Some((v, _)) = self.own_property(id, key)? {
+                if let Some((v, _)) = self.own_property_at(id, key, site)? {
                     v
                 } else if own && !self.heap.null_prototype(id)? {
-                    Value::new(Kind::Native(Native::Builtin("Object.hasOwnProperty")))
+                    Value::new(Kind::Native(Native::Builtin(Bi::ObjectHasOwnProperty)))
                 } else if is_to_string && !self.heap.null_prototype(id)? {
-                    let method = if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) {
-                        "Error.toString"
+                    let method = if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) {
+                        Bi::ErrorToString
                     } else {
-                        "Object.toString"
+                        Bi::ObjectToString
                     };
                     Value::new(Kind::Native(Native::Builtin(method)))
                 } else {
@@ -362,7 +389,6 @@ impl Vm {
                 let items = self.heap.array(id)?;
                 match name {
                     "length" => Value::number(items.len() as f64).tagged(self.heap.label(obj)?),
-                    "push" => Value::new(Kind::Native(Native::Push)),
                     _ => index(name)
                         .and_then(|i| items.get(i))
                         .copied()
@@ -398,6 +424,16 @@ impl Vm {
         Ok(result.tagged(obj.label).tagged(key.label))
     }
     pub(super) fn set(&mut self, obj: Value, key: Value, value: Value) -> Exec {
+        self.set_at(obj, key, value, None)
+    }
+    pub(super) fn set_at(
+        &mut self,
+        obj: Value,
+        key: Value,
+        value: Value,
+        site: Option<u32>,
+    ) -> Exec {
+        let string = key.string();
         let key = self.stringify(key)?;
         let name = self.heap.text(key)?;
         self.fuel.consume(name.len() as u64)?;
@@ -412,26 +448,7 @@ impl Vm {
         }
         let name = self.heap.text(key)?;
         match obj.kind {
-            Kind::Object(id) => {
-                let is_stack = name == "stack";
-                let entry = self.property(id, key)?;
-                let Cell::Object(fields, tag) = self.heap.get_mut(id)? else {
-                    return Err(invalid());
-                };
-                if let Some((i, _)) = entry {
-                    let (stored_key, stored_value) = fields.get_mut(i).ok_or_else(invalid)?;
-                    *stored_key = stored_key.tagged(key.label);
-                    *stored_value = value;
-                    Ok(())
-                } else if is_stack
-                    && let Some(stack) = tag.as_mut().and_then(|tag| tag.stack.as_mut())
-                {
-                    *stack = value.tagged(key.label);
-                    Ok(())
-                } else {
-                    self.bytes.push(fields, (key, value))
-                }
-            }
+            Kind::Object(id) => self.set_object(id, key, value, string, site),
             Kind::Array(id) => {
                 let pos = index(name);
                 let length = if name == "length" {
@@ -487,7 +504,7 @@ impl Vm {
         match obj.kind {
             Kind::Object(id) => {
                 if self.heap.text(key)? == "stack"
-                    && let Cell::Object(_, Some(tag)) = self.heap.get_mut(id)?
+                    && let Cell::Object(_, Some(tag), _) = self.heap.get_mut(id)?
                     && tag.stack.take().is_some()
                 {
                     return Ok(true);
@@ -535,7 +552,7 @@ impl Vm {
         if let Kind::Object(id) = from.kind {
             let mut i = 0;
             loop {
-                let Cell::Object(fields, _) = self.heap.get(id)? else {
+                let Cell::Object(fields, _, _) = self.heap.get(id)? else {
                     return Err(invalid());
                 };
                 let Some(&(k, v)) = fields.get(i) else { break };
@@ -579,33 +596,72 @@ impl Vm {
         message: Value,
         call_id: Option<crate::CallId>,
     ) -> Exec<Value> {
+        self.make_tagged_error_with_site(chunk, kind, message, call_id, None)
+    }
+
+    pub(super) fn make_tagged_error_with_site(
+        &mut self,
+        chunk: Option<&Chunk>,
+        kind: &'static str,
+        message: Value,
+        call_id: Option<crate::CallId>,
+        call_site: Option<&str>,
+    ) -> Exec<Value> {
         use crate::arena::ErrorTag;
-        let stack = self.error_stack(chunk, kind, message)?;
+        let stack = self.error_stack_with_site(chunk, kind, message, call_site)?;
         self.bytes.try_alloc(size_of::<ErrorTag>())?;
         let tag = Box::new(ErrorTag {
             class: kind,
             call_id,
             stack: Some(stack),
         });
-        let error = Value::new(Kind::Object(
-            self.alloc(Cell::Object(Vec::new(), Some(tag)))?,
-        ));
-        self.set(
-            error,
-            Value::new(Kind::Static("name")),
-            Value::new(Kind::Static(kind)),
-        )?;
-        self.set(error, Value::new(Kind::Static("message")), message)?;
+        let error = Value::new(Kind::Object(self.alloc(Cell::Object(
+            Vec::new(),
+            Some(tag),
+            0,
+        ))?));
+        let name = match Atom::lookup(kind) {
+            Some(atom) => Value::atom(atom),
+            None => self.text(kind)?,
+        };
+        self.set(error, Value::atom(Atom::Name), name)?;
+        self.set(error, Value::atom(Atom::Message), message)?;
         Ok(error.tagged(message.label))
     }
+    pub(super) fn error_is_error(&mut self, args: Args) -> Exec<Value> {
+        let value = args.first(self)?;
+        let is = match value.kind {
+            Kind::Object(id) => matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)),
+            _ => false,
+        };
+        Ok(Value::new(Kind::Bool(is)).tagged(value.label))
+    }
+
+    fn install_error_cause(&mut self, err: Value, options: Value) -> Exec<Value> {
+        let Some(id) = options.id() else {
+            return Ok(err);
+        };
+        if !matches!(self.heap.get(id)?, Cell::Object(..)) {
+            return Ok(err);
+        }
+        let key = Value::atom(Atom::Cause);
+        let Some((cause, _)) = self.own_property(id, key)? else {
+            return Ok(err);
+        };
+        let cause_label = self.heap.label(cause)?.join(options.label);
+        let label = err.label.join(options.label).join(cause_label);
+        self.set(err, key.tagged(options.label), cause.tagged(options.label))?;
+        Ok(err.tagged(label))
+    }
+
     pub(super) fn native(
         &mut self,
         chunk: &Chunk,
         n: Native,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let values = self.heap.array(args)?;
+        let values = args.values(self)?;
         let first = values.first().copied().unwrap_or(Value::UNDEFINED);
         let empty = values.is_empty();
         match n {
@@ -614,7 +670,7 @@ impl Vm {
             }
             #[cfg(feature = "indirect-eval")]
             Native::Eval => Err(exception("TypeError", "invalid eval context")),
-            Native::Builtin(name) => self.builtin_call(name, receiver, args),
+            Native::Builtin(_) => Err(invalid()),
             Native::PromiseMethod(method) => self.promise_call(chunk, method, receiver, args),
             Native::PromiseResolve(id, token) => {
                 self.resolve_once(id, token, Reply::ok(first))?;
@@ -624,7 +680,7 @@ impl Vm {
                 self.resolve_once(id, token, Reply::err(first))?;
                 Ok(Value::UNDEFINED)
             }
-            Native::Tool(path) => self.dispatch_tool(path, first),
+            Native::Tool(path) => self.dispatch_tool(chunk, path, first),
             Native::Tools | Native::Server(_) | Native::Mcp | Native::Promise => {
                 Err(exception("TypeError", "not callable"))
             }
@@ -632,7 +688,7 @@ impl Vm {
                 self.log(level, args)?;
                 Ok(Value::UNDEFINED)
             }
-            Native::String if empty => Ok(Value::new(Kind::Static(""))),
+            Native::String if empty => Ok(Value::atom(Atom::Empty)),
             Native::String => self.stringify(first),
             Native::Boolean => Ok(Value::new(Kind::Bool(self.truthy(first)?)).tagged(first.label)),
             Native::Number => {
@@ -641,41 +697,49 @@ impl Vm {
             Native::Array => {
                 if values.len() == 1 && matches!(first.kind, Kind::Number(_)) {
                     let array = self.array()?;
-                    self.set(array, Value::new(Kind::Static("length")), first)?;
+                    self.set(array, Value::atom(Atom::Length), first)?;
                     Ok(array)
                 } else {
-                    Ok(Value::new(Kind::Array(args)))
+                    args.into_array(self)
                 }
             }
             Native::Push => {
-                self.extend(receiver, args, 0)?;
+                args.append_to(self, receiver, self.stack.len(), 0)?;
                 let Kind::Array(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected array"));
                 };
                 Ok(Value::number(self.heap.array(id)?.len() as f64)
                     .tagged(self.heap.label(receiver)?))
             }
-            Native::Error("AggregateError") => {
+            Native::Error(ErrorKind::Aggregate) => {
                 let message = values.get(1).copied().unwrap_or(Value::UNDEFINED);
+                let options = values.get(2).copied().unwrap_or(Value::UNDEFINED);
                 let items = self.iterable(first)?;
                 let errors = self.array()?.tagged(first.label);
                 self.extend(errors, items, 0)?;
                 let message = if message.kind == Kind::Undefined {
-                    Value::new(Kind::Static("")).tagged(message.label)
+                    Value::atom(Atom::Empty).tagged(message.label)
                 } else {
                     self.stringify(message)?
                 };
                 let err = self.make_error(Some(chunk), "AggregateError", message)?;
-                self.set(err, Value::new(Kind::Static("errors")), errors)?;
+                self.set(err, Value::atom(Atom::Errors), errors)?;
+                let err = self.install_error_cause(err, options)?;
                 Ok(err.tagged(self.heap.label(errors)?))
             }
             Native::Error(kind) => {
+                let options = args
+                    .values(self)?
+                    .get(1)
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED);
                 let message = if first.kind == Kind::Undefined {
-                    Value::new(Kind::Static("")).tagged(first.label)
+                    Value::atom(Atom::Empty).tagged(first.label)
                 } else {
                     self.stringify(first)?
                 };
-                self.make_error(Some(chunk), kind, message)
+                let err = self.make_error(Some(chunk), kind.as_str(), message)?;
+                self.install_error_cause(err, options)
             }
             Native::Console => Err(exception("TypeError", "console is not callable")),
         }

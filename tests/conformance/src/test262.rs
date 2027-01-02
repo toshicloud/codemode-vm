@@ -86,7 +86,7 @@ const INCLUDED_STATEMENT_DIRS: &[&str] = &[
 
 const INCLUDED_BUILTIN_DIRS: &[&str] = &[
     "Array", "Object", "String", "Number", "Math", "JSON", "Map", "Set", "Promise", "Error",
-    "RegExp", "Date",
+    "RegExp", "Date", "Iterator",
 ];
 
 const MAX_FILE_BYTES: u64 = 128 * 1024;

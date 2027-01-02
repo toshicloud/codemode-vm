@@ -484,7 +484,7 @@ impl Vm {
         let Kind::UrlSearchParams(pid) = params.kind else { return Err(invalid()); };
         let ser = self.serialize_params(pid, label.join(params.label))?;
         let text = self.heap.text(ser)?;
-        if text.is_empty() { return Ok(Value::new(Kind::Static("")).tagged(ser.label)); }
+        if text.is_empty() { return Ok(Value::atom(Atom::Empty).tagged(ser.label)); }
         let mut s = String::new();
         self.bytes.grow_string(&mut s, text.len() + 1)?;
         s.push('?');
@@ -542,7 +542,7 @@ impl Vm {
                 0 => k,
                 1 => v,
                 2 => { let p = self.array()?; self.append(p, k)?; self.append(p, v)?; p.tagged(obj.label) }
-                _ => { let a = self.array()?; self.append(a, v)?; self.append(a, k)?; self.append(a, obj)?; a }
+                _ => { self.append(out, v)?; k }
             };
             self.append(out, item)?;
         }
@@ -551,7 +551,7 @@ impl Vm {
     pub(super) fn url_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let b = |n| Ok(Some(Value::new(Kind::Native(Native::Builtin(n)))));
         match obj.kind {
-            Kind::Native(Native::Builtin("URL")) if key == "canParse" => b("URL.canParse"),
+            Kind::Native(Native::Builtin(Bi::Url)) if key == "canParse" => b(Bi::UrlCanParse),
             Kind::Url(id) => {
                 let s = self.heap.array(id)?;
                 let slot = |i: usize| {
@@ -560,36 +560,38 @@ impl Vm {
                     ))
                 };
                 match key {
-                    "constructor" => b("URL"), "protocol" => slot(U_PROTO),
+                    "constructor" => b(Bi::Url), "protocol" => slot(U_PROTO),
                     "hostname" => slot(U_HOSTNAME), "port" => slot(U_PORT),
                     "host" => slot(U_HOST), "pathname" => slot(U_PATH),
                     "hash" => slot(U_HASH), "origin" => slot(U_ORIGIN),
                     "searchParams" => slot(U_PARAMS),
                     "search" => Ok(Some(self.url_search_value(id, obj.label)?)),
                     "href" => Ok(Some(self.url_href_value(obj)?)),
-                    "toString" => b("URL.toString"), "toJSON" => b("URL.toJSON"),
+                    "toString" => b(Bi::UrlToString),
+                    "toJSON" => b(Bi::UrlToJson),
                     _ => Ok(None),
                 }
             }
             Kind::UrlSearchParams(id) => match key {
-                "constructor" => b("URLSearchParams"),
+                "constructor" => b(Bi::UrlSearchParams),
                 "size" => Ok(Some(Value::number((self.heap.array(id)?.len().saturating_sub(1) / 2) as f64).tagged(obj.label))),
-                "get" => b("URLSearchParams.get"), "getAll" => b("URLSearchParams.getAll"),
-                "has" => b("URLSearchParams.has"), "set" => b("URLSearchParams.set"),
-                "append" => b("URLSearchParams.append"), "delete" => b("URLSearchParams.delete"),
-                "keys" => b("URLSearchParams.keys"), "values" => b("URLSearchParams.values"),
-                "entries" => b("URLSearchParams.entries"), "forEach" => b("URLSearchParams.forEach"),
-                "sort" => b("URLSearchParams.sort"), "toString" => b("URLSearchParams.toString"),
+                "get" => b(Bi::UrlSearchParamsGet), "getAll" => b(Bi::UrlSearchParamsGetAll),
+                "has" => b(Bi::UrlSearchParamsHas), "set" => b(Bi::UrlSearchParamsSet),
+                "append" => b(Bi::UrlSearchParamsAppend), "delete" => b(Bi::UrlSearchParamsDelete),
+                "keys" => b(Bi::UrlSearchParamsKeys), "values" => b(Bi::UrlSearchParamsValues),
+                "entries" => b(Bi::UrlSearchParamsEntries), "forEach" => b(Bi::UrlSearchParamsForEach),
+                "sort" => b(Bi::UrlSearchParamsSort), "toString" => b(Bi::UrlSearchParamsToString),
                 _ => Ok(None),
             },
             _ => Ok(None),
         }
     }
-    pub(super) fn url_call(&mut self, method: &'static str, receiver: Value, args: Id) -> Exec<Value> {
-        let a = self.heap.array(args)?.first().copied().unwrap_or(Value::UNDEFINED);
-        let b = self.heap.array(args)?.get(1).copied().unwrap_or(Value::UNDEFINED);
+    pub(super) fn url_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
+        let values = args.values(self)?;
+        let a = values.first().copied().unwrap_or(Value::UNDEFINED);
+        let b = values.get(1).copied().unwrap_or(Value::UNDEFINED);
         match method {
-            "URL" | "URL.canParse" => {
+            Bi::Url | Bi::UrlCanParse => {
                 let iv = self.stringify(a)?;
                 let mut label = iv.label;
                 let base = if b.kind != Kind::Undefined {
@@ -600,7 +602,7 @@ impl Vm {
                     None
                 };
                 let parsed = parse_url(self.heap.text(iv)?, base, &mut self.bytes, &mut self.fuel)?;
-                if method == "URL.canParse" {
+                if method == Bi::UrlCanParse {
                     if let Some(u) = &parsed {
                         self.bytes.release(u.capacity());
                     }
@@ -626,9 +628,9 @@ impl Vm {
                 *dest = slots;
                 Ok(uval)
             }
-            "URL.toString" | "URL.toJSON" => self.url_href_value(receiver),
-            "URLSearchParams" => self.new_search_params(a),
-            "URLSearchParams.toString" => self.url_params_string(receiver),
+            Bi::UrlToString | Bi::UrlToJson => self.url_href_value(receiver),
+            Bi::UrlSearchParams => self.new_search_params(a),
+            Bi::UrlSearchParamsToString => self.url_params_string(receiver),
             _ => self.params_method(method, receiver, a, b),
         }
     }
@@ -662,13 +664,13 @@ impl Vm {
             }
             Kind::Object(obj) => {
                 let len = match self.heap.get(obj)? {
-                    Cell::Object(f, _) => f.len(),
+                    Cell::Object(f, _, _) => f.len(),
                     _ => return Err(invalid()),
                 };
                 for i in 0..len {
                     self.fuel.consume(1)?;
                     let (k, rv) = match self.heap.get(obj)? {
-                        Cell::Object(f, _) => *f.get(i).ok_or_else(invalid)?,
+                        Cell::Object(f, _, _) => *f.get(i).ok_or_else(invalid)?,
                         _ => return Err(invalid()),
                     };
                     let ks = self.stringify(k)?;
@@ -686,22 +688,22 @@ impl Vm {
         }
         Ok(out)
     }
-    fn params_method(&mut self, method: &'static str, receiver: Value, a: Value, b: Value) -> Exec<Value> {
+    fn params_method(&mut self, method: Bi, receiver: Value, a: Value, b: Value) -> Exec<Value> {
         let Kind::UrlSearchParams(id) = receiver.kind else {
             return Err(exception("TypeError", "expected URLSearchParams"));
         };
         let label = self.heap.label(receiver)?;
         match method {
-            "URLSearchParams.keys" => self.params_view(receiver, 0),
-            "URLSearchParams.values" => self.params_view(receiver, 1),
-            "URLSearchParams.entries" => self.params_view(receiver, 2),
-            "URLSearchParams.get" | "URLSearchParams.getAll" | "URLSearchParams.has" => {
+            Bi::UrlSearchParamsKeys => self.params_view(receiver, 0),
+            Bi::UrlSearchParamsValues => self.params_view(receiver, 1),
+            Bi::UrlSearchParamsEntries => self.params_view(receiver, 2),
+            Bi::UrlSearchParamsGet | Bi::UrlSearchParamsGetAll | Bi::UrlSearchParamsHas => {
                 let key = self.stringify(a)?;
-                let fv = if method == "URLSearchParams.has" && b.kind != Kind::Undefined {
+                let fv = if method == Bi::UrlSearchParamsHas && b.kind != Kind::Undefined {
                     Some(self.stringify(b)?)
                 } else { None };
                 let rl = label.join(key.label).join(fv.map_or(Label::TRUSTED_LOCAL, |v| v.label));
-                let out = if method == "URLSearchParams.getAll" { Some(self.array()?.tagged(rl)) } else { None };
+                let out = if method == Bi::UrlSearchParamsGetAll { Some(self.array()?.tagged(rl)) } else { None };
                 for i in (1..self.heap.array(id)?.len()).step_by(2) {
                     self.fuel.consume(1)?;
                     let k = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
@@ -709,25 +711,25 @@ impl Vm {
                     let v = *self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
                     if let Some(arr) = out {
                         self.append(arr, v.tagged(rl))?;
-                    } else if method == "URLSearchParams.get" {
+                    } else if method == Bi::UrlSearchParamsGet {
                         return Ok(v.tagged(rl));
                     } else if fv.is_none() || self.heap.text(v)? == self.heap.text(fv.ok_or_else(invalid)?)? {
                         return Ok(Value::new(Kind::Bool(true)).tagged(rl));
                     }
                 }
                 Ok(out.unwrap_or_else(|| {
-                    Value::new(if method == "URLSearchParams.get" { Kind::Null } else { Kind::Bool(false) }).tagged(rl)
+                    Value::new(if method == Bi::UrlSearchParamsGet { Kind::Null } else { Kind::Bool(false) }).tagged(rl)
                 }))
             }
-            "URLSearchParams.append" => {
+            Bi::UrlSearchParamsAppend => {
                 let (k, v) = (self.stringify(a)?, self.stringify(b)?);
                 self.push_pair(id, k, v)?;
                 self.mark_url_dirty(id)?;
                 Ok(Value::UNDEFINED)
             }
-            "URLSearchParams.set" | "URLSearchParams.delete" => {
+            Bi::UrlSearchParamsSet | Bi::UrlSearchParamsDelete => {
                 let k = self.stringify(a)?;
-                let is_set = method == "URLSearchParams.set";
+                let is_set = method == Bi::UrlSearchParamsSet;
                 let v = if is_set { self.stringify(b)? } else { Value::UNDEFINED };
                 let fv = if !is_set && b.kind != Kind::Undefined {
                     Some(self.stringify(b)?)
@@ -764,7 +766,7 @@ impl Vm {
                 self.mark_url_dirty(id)?;
                 Ok(Value::UNDEFINED)
             }
-            "URLSearchParams.sort" => {
+            Bi::UrlSearchParamsSort => {
                 let len = self.heap.array(id)?.len();
                 let count = len.saturating_sub(1) / 2;
                 if count > 1 {

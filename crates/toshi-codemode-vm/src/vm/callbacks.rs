@@ -2,23 +2,53 @@
 //! One tick can request one callback, consume its result, or return.
 //! This also permits nested native algorithms and async mapper functions.
 use super::*;
+use super::iterators::IterDriver;
 
 #[derive(Debug)]
 pub(super) struct Driver {
-    name: &'static str,
-    source: Value,
-    output: Value,
-    callback: Value,
-    this: Value,
-    index: usize,
+    pub(super) name: Bi,
+    pub(super) source: Value,
+    pub(super) output: Value,
+    pub(super) callback: Value,
+    pub(super) this: Value,
+    pub(super) index: usize,
     end: usize,
-    current: Value,
+    pub(super) current: Value,
     // Preserve the decisions made by earlier callbacks, including a final
     // miss or an empty filtered result, across suspension and short circuits.
-    label: Label,
-    waiting: bool,
-    plan: Value,
+    pub(super) label: Label,
+    pub(super) waiting: bool,
+    pub(super) plan: Value,
     merge: Merge,
+    pub(super) iter: Option<IterDriver>,
+}
+
+impl Driver {
+    pub(super) fn for_iterator(
+        name: Bi,
+        source: Value,
+        output: Value,
+        callback: Value,
+        this: Value,
+        label: Label,
+        iter: IterDriver,
+    ) -> Self {
+        Self {
+            name,
+            source,
+            output,
+            callback,
+            this,
+            index: 0,
+            end: 0,
+            current: Value::UNDEFINED,
+            label,
+            waiting: false,
+            plan: Value::UNDEFINED,
+            merge: Merge::default(),
+            iter: Some(iter),
+        }
+    }
 }
 #[derive(Debug, Default)]
 struct Merge {
@@ -30,7 +60,7 @@ struct Merge {
 
 impl Driver {
     fn adjust_collection(&mut self, id: Id, removed: Option<usize>) {
-        if !matches!(self.name, "Map.forEach" | "Set.forEach") || self.source.id() != Some(id) {
+        if !matches!(self.name, Bi::MapForEach | Bi::SetForEach) || self.source.id() != Some(id) {
             return;
         }
         match removed {
@@ -50,6 +80,9 @@ impl Driver {
         ] {
             heap.mark(v.id())?;
         }
+        if let Some(iter) = &self.iter {
+            iter.trace(heap)?;
+        }
         Ok(())
     }
 }
@@ -61,43 +94,41 @@ fn argument(args: &[Value], index: usize) -> Value {
 }
 
 impl Vm {
-    pub(super) fn start_callback(
-        &mut self,
-        method: &'static str,
-        receiver: Value,
-        args: Id,
-    ) -> Exec<bool> {
-        let values = self.heap.array(args)?;
+    pub(super) fn start_callback(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<bool> {
+        let values = args.values(self)?;
         let (a, b, c) = (
             argument(values, 0),
             argument(values, 1),
             argument(values, 2),
         );
         let argc = values.len();
+        if self.start_iterator_driver(method, receiver, a, b, c, argc)? {
+            return Ok(true);
+        }
         let second = match method {
-            "String.replace" | "String.replaceAll" | "JSON.parse" | "JSON.stringify"
+            Bi::StringReplace | Bi::StringReplaceAll | Bi::JsonParse | Bi::JsonStringify
                 if callable(b) =>
             {
                 true
             }
-            "Array.from" if b.kind != Kind::Undefined => true,
-            "Object.groupBy" => true,
-            "Array.map"
-            | "Array.filter"
-            | "Array.find"
-            | "Array.findIndex"
-            | "Array.findLast"
-            | "Array.findLastIndex"
-            | "Array.forEach"
-            | "Array.flatMap"
-            | "Array.reduce"
-            | "Array.reduceRight"
-            | "Array.every"
-            | "Array.some"
-            | "Map.forEach"
-            | "Set.forEach"
-            | "URLSearchParams.forEach" => false,
-            "Array.sort" | "Array.toSorted" if a.kind != Kind::Undefined => false,
+            Bi::ArrayFrom if b.kind != Kind::Undefined => true,
+            Bi::ObjectGroupBy | Bi::MapGroupBy | Bi::MapGetOrInsertComputed => true,
+            Bi::ArrayMap
+            | Bi::ArrayFilter
+            | Bi::ArrayFind
+            | Bi::ArrayFindIndex
+            | Bi::ArrayFindLast
+            | Bi::ArrayFindLastIndex
+            | Bi::ArrayForEach
+            | Bi::ArrayFlatMap
+            | Bi::ArrayReduce
+            | Bi::ArrayReduceRight
+            | Bi::ArrayEvery
+            | Bi::ArraySome
+            | Bi::MapForEach
+            | Bi::SetForEach
+            | Bi::UrlSearchParamsForEach => false,
+            Bi::ArraySort | Bi::ArrayToSorted if a.kind != Kind::Undefined => false,
             _ => return Ok(false),
         };
         let callback = if second { b } else { a };
@@ -117,42 +148,65 @@ impl Vm {
             waiting: false,
             plan: Value::UNDEFINED,
             merge: Merge::default(),
+            iter: None,
         };
         match method {
-            "JSON.parse" | "JSON.stringify" => {
+            Bi::JsonParse | Bi::JsonStringify => {
                 d.plan = self.json_start(method, args)?;
             }
-            "String.replace" | "String.replaceAll" => {
+            Bi::StringReplace | Bi::StringReplaceAll => {
                 (d.plan, d.source) = self.matching_plan(method, receiver, args)?;
                 d.this = Value::UNDEFINED;
                 d.output = self.array()?;
             }
-            "Map.forEach" | "Set.forEach" => {
-                if (method == "Map.forEach") != matches!(receiver.kind, Kind::Map(_)) {
+            Bi::MapForEach | Bi::SetForEach => {
+                if (method == Bi::MapForEach) != matches!(receiver.kind, Kind::Map(_)) {
                     return Err(exception("TypeError", "incompatible collection receiver"));
                 }
                 d.source = receiver;
             }
-            "URLSearchParams.forEach" => {
+            Bi::UrlSearchParamsForEach => {
                 d.source = Value::new(Kind::Array(self.url_search_params_callbacks(receiver)?));
+                d.plan = receiver.tagged(self.heap.label(receiver)?);
             }
-            "Object.groupBy" => {
+            Bi::ObjectGroupBy => {
                 d.source = Value::new(Kind::Array(self.iterable(a)?)).tagged(a.label);
                 d.this = Value::UNDEFINED;
                 d.output = self.object()?.tagged(a.label);
             }
-            "Array.from" => {
+            Bi::MapGroupBy => {
+                d.source = Value::new(Kind::Array(self.iterable(a)?)).tagged(a.label);
+                d.this = Value::UNDEFINED;
+                let id = self.alloc(Cell::Array(Vec::new()))?;
+                d.output = Value::new(Kind::Map(id)).tagged(a.label);
+                d.label = a.label.join(d.callback.label);
+            }
+            Bi::MapGetOrInsertComputed => {
+                if !matches!(receiver.kind, Kind::Map(_)) {
+                    return Err(exception("TypeError", "incompatible collection receiver"));
+                }
+                d.source = receiver;
+                d.this = Value::UNDEFINED;
+                d.current = a;
+                d.end = 1;
+                d.label = receiver.label.join(a.label).join(d.callback.label);
+                if let Some(existing) = self.map_entry(receiver, a)? {
+                    d.output = existing;
+                    d.index = 1;
+                }
+            }
+            Bi::ArrayFrom => {
                 d.source = self.array_from(a)?;
                 d.this = c;
                 d.output = self.array()?;
             }
-            "Array.map" | "Array.flatMap" | "Array.filter" => d.output = self.array()?,
-            "Array.reduce" | "Array.reduceRight" => {
+            Bi::ArrayMap | Bi::ArrayFlatMap | Bi::ArrayFilter => d.output = self.array()?,
+            Bi::ArrayReduce | Bi::ArrayReduceRight => {
                 d.this = Value::UNDEFINED;
                 d.output = if argc < 2 { Value::new(Kind::Hole) } else { b };
             }
-            "Array.sort" | "Array.toSorted" => {
-                let to_sorted = method == "Array.toSorted";
+            Bi::ArraySort | Bi::ArrayToSorted => {
+                let to_sorted = method == Bi::ArrayToSorted;
                 d.this = Value::UNDEFINED;
                 d.plan = if to_sorted {
                     Value::UNDEFINED
@@ -194,8 +248,11 @@ impl Vm {
             }
             _ => {}
         }
-        if !method.starts_with("JSON.")
-            && !matches!(method, "Map.forEach" | "Set.forEach")
+        if method.family() != Family::Json
+            && !matches!(
+                method,
+                Bi::MapForEach | Bi::SetForEach | Bi::MapGetOrInsertComputed
+            )
         {
             let Kind::Array(src) = d.source.kind else {
                 return Err(exception("TypeError", "expected array"));
@@ -203,7 +260,7 @@ impl Vm {
             if d.merge.width == 0 {
                 d.end = self.heap.array(src)?.len();
             }
-            if method.starts_with("Array.") {
+            if method.family() == Family::Array {
                 d.label = self
                     .heap
                     .label(d.source)?
@@ -237,59 +294,77 @@ impl Vm {
             return Ok(Flow::Return(d.output.tagged(d.label)));
         };
         d.index += 1;
-        self.request_callback(d, args)
+        self.request_callback(d, &args)
     }
-    fn request_callback(&mut self, d: &mut Driver, args: Value) -> Exec<Flow> {
+    fn request_callback(&mut self, d: &mut Driver, args: &[Value]) -> Exec<Flow> {
         d.waiting = true;
-        self.push(d.this)?;
-        self.push(d.callback)?;
-        self.push(args)?;
+        self.bytes.grow_vec(&mut self.stack, args.len() + 2)?;
+        self.stack.extend_from_slice(&[d.this, d.callback]);
+        self.stack.extend_from_slice(args);
         Ok(Flow::Normal)
-    }
-    fn callback_args(&mut self, items: &[Value]) -> Exec<Value> {
-        let args = self.array()?;
-        for &v in items {
-            self.append(args, v)?;
-        }
-        Ok(args)
     }
     pub(super) fn tick(&mut self, chunk: &Chunk) -> Exec<Flow> {
         let mut d = self.frame.driver.take().ok_or_else(invalid)?;
-        let flow = self.tick_driver(&mut d);
+        let flow = self.tick_driver(chunk, &mut d);
         let invoke = d.waiting;
         // Restore ownership even on errors. Unwind releases the charge once.
         self.frame.driver = Some(d);
         let flow = flow?;
         if invoke {
-            self.call(chunk)?;
+            // A driver has no locals and consumes the prior result before
+            // staging [this, callback, ...args] above its base.
+            let argc = self
+                .stack
+                .len()
+                .checked_sub(self.frame.base + 2)
+                .ok_or_else(invalid)?;
+            let argc = u32::try_from(argc).map_err(|_| invalid())?;
+            self.invoke(chunk, false, Some(argc))?;
         }
         Ok(flow)
     }
-    fn tick_driver(&mut self, d: &mut Driver) -> Exec<Flow> {
+    fn tick_driver(&mut self, chunk: &Chunk, d: &mut Driver) -> Exec<Flow> {
         let answer = if d.waiting {
             d.waiting = false;
             Some(self.pop()?)
         } else {
             None
         };
-        if d.name.starts_with("JSON.") {
+        if d.iter.is_some() {
+            return self.tick_iter_driver(chunk, d, answer);
+        }
+        if d.name == Bi::MapGetOrInsertComputed {
+            if let Some(result) = answer {
+                let label = d.label.join(self.heap.label(result)?);
+                let value = result.tagged(label);
+                self.map_insert(d.source, d.current, value)?;
+                return Ok(Flow::Return(value));
+            }
+            if d.index >= d.end {
+                return Ok(Flow::Return(d.output.tagged(d.label)));
+            }
+            d.index += 1;
+            let key = d.current.tagged(d.label);
+            return self.request_callback(d, &[key]);
+        }
+        if d.name.family() == Family::Json {
             return match self.json_next(d.plan, answer)? {
                 Ok(result) => Ok(Flow::Return(result)),
                 Err((holder, args)) => {
                     d.this = holder;
-                    self.request_callback(d, args)
+                    self.request_callback(d, &args)
                 }
             };
         }
-        if matches!(d.name, "Array.sort" | "Array.toSorted") {
+        if matches!(d.name, Bi::ArraySort | Bi::ArrayToSorted) {
             return self.sort_tick(d, answer);
         }
         if let Some(result) = answer {
-            if d.name.starts_with("Array.") {
+            if d.name.family() == Family::Array {
                 d.label = d.label.join(self.heap.label(result)?);
             }
             match d.name {
-                "Array.map" | "Array.from" => {
+                Bi::ArrayMap | Bi::ArrayFrom => {
                     let label = self
                         .heap
                         .label(d.current)?
@@ -297,13 +372,13 @@ impl Vm {
                         .join(d.callback.label);
                     self.append(d.output, result.tagged(label))?;
                 }
-                "Array.flatMap" => self.append(d.output, result.tagged(d.label))?,
-                "String.replace" | "String.replaceAll" => self.append(d.output, result)?,
-                "Array.filter" if self.truthy(result)? => {
+                Bi::ArrayFlatMap => self.append(d.output, result.tagged(d.label))?,
+                Bi::StringReplace | Bi::StringReplaceAll => self.append(d.output, result)?,
+                Bi::ArrayFilter if self.truthy(result)? => {
                     self.append(d.output, d.current.tagged(d.label))?
                 }
-                "Array.reduce" | "Array.reduceRight" => d.output = result.tagged(d.label),
-                "Object.groupBy" => {
+                Bi::ArrayReduce | Bi::ArrayReduceRight => d.output = result.tagged(d.label),
+                Bi::ObjectGroupBy => {
                     let key = self.stringify(result)?;
                     let existing = self.get(d.output, key)?;
                     let group = if existing.kind == Kind::Undefined {
@@ -315,54 +390,73 @@ impl Vm {
                     };
                     self.append(group, d.current)?;
                 }
-                "Array.find" | "Array.findLast" if self.truthy(result)? => {
+                Bi::MapGroupBy => {
+                    let label = d
+                        .label
+                        .join(self.heap.label(result)?)
+                        .join(self.heap.label(d.current)?);
+                    let key = result.tagged(label);
+                    let group = match self.map_entry(d.output, key)? {
+                        Some(existing) => existing,
+                        None => {
+                            let arr = self.array()?.tagged(label);
+                            self.map_insert(d.output, key, arr)?;
+                            arr
+                        }
+                    };
+                    self.append(group, d.current.tagged(label))?;
+                    d.label = label;
+                }
+                Bi::ArrayFind | Bi::ArrayFindLast if self.truthy(result)? => {
                     return Ok(Flow::Return(d.current.tagged(d.label)));
                 }
-                "Array.findIndex" if self.truthy(result)? => {
+                Bi::ArrayFindIndex if self.truthy(result)? => {
                     return Ok(Flow::Return(
                         Value::number((d.index - 1) as f64).tagged(d.label),
                     ));
                 }
-                "Array.findLastIndex" if self.truthy(result)? => {
+                Bi::ArrayFindLastIndex if self.truthy(result)? => {
                     return Ok(Flow::Return(
                         Value::number((d.end - d.index) as f64).tagged(d.label),
                     ));
                 }
-                "Array.every" if !self.truthy(result)? => {
+                Bi::ArrayEvery if !self.truthy(result)? => {
                     return Ok(Flow::Return(Value::new(Kind::Bool(false)).tagged(d.label)));
                 }
-                "Array.some" if self.truthy(result)? => {
+                Bi::ArraySome if self.truthy(result)? => {
                     return Ok(Flow::Return(Value::new(Kind::Bool(true)).tagged(d.label)));
                 }
                 _ => {}
             }
         }
-        if matches!(d.name, "Map.forEach" | "Set.forEach") {
+        if matches!(d.name, Bi::MapForEach | Bi::SetForEach) {
             return self.collection_for_each_tick(d);
         }
         if d.index >= d.end {
             let result = match d.name {
                 // The aggregate stays on the backing array for length and
                 // serialization; selection by index uses just that entry.
-                "Array.map" | "Array.from" => {
+                Bi::ArrayMap | Bi::ArrayFrom => {
                     self.heap
                         .join_label(d.output.id().ok_or_else(invalid)?, d.label)?;
                     return Ok(Flow::Return(d.output.tagged(d.source.label)));
                 }
-                "Array.flatMap" => self.array_flat(d.output, 1)?,
-                "Array.findIndex" | "Array.findLastIndex" => Value::number(-1.),
-                "Array.every" | "Array.some" => Value::new(Kind::Bool(d.name == "Array.every")),
-                "Array.reduce" | "Array.reduceRight" if d.output.kind == Kind::Hole => {
+                Bi::ArrayFlatMap => self.array_flat(d.output, 1)?,
+                Bi::ArrayFindIndex | Bi::ArrayFindLastIndex => Value::number(-1.),
+                Bi::ArrayEvery | Bi::ArraySome => Value::new(Kind::Bool(d.name == Bi::ArrayEvery)),
+                Bi::ArrayReduce | Bi::ArrayReduceRight if d.output.kind == Kind::Hole => {
                     return Err(exception("TypeError", "empty array without initial value"));
                 }
-                "String.replace" | "String.replaceAll" => self.matching_finish(d.plan, d.output)?,
+                Bi::StringReplace | Bi::StringReplaceAll => {
+                    self.matching_finish(d.plan, d.output)?
+                }
                 _ => d.output,
             };
             return Ok(Flow::Return(result.tagged(d.label)));
         }
         let index = if matches!(
             d.name,
-            "Array.reduceRight" | "Array.findLast" | "Array.findLastIndex"
+            Bi::ArrayReduceRight | Bi::ArrayFindLast | Bi::ArrayFindLastIndex
         ) {
             d.end - 1 - d.index
         } else {
@@ -376,16 +470,16 @@ impl Vm {
             .copied()
             .unwrap_or(Value::new(Kind::Hole));
         let v = v.tagged(d.source.label);
-        if d.name.starts_with("Array.") {
+        if d.name.family() == Family::Array {
             d.label = d.label.join(self.heap.label(v)?);
         }
         if v.kind == Kind::Hole
             && !matches!(
                 d.name,
-                "Array.find" | "Array.findIndex" | "Array.findLast" | "Array.findLastIndex"
+                Bi::ArrayFind | Bi::ArrayFindIndex | Bi::ArrayFindLast | Bi::ArrayFindLastIndex
             )
         {
-            if d.name == "Array.map" {
+            if d.name == Bi::ArrayMap {
                 self.append(d.output, v)?;
             }
             return Ok(Flow::Normal);
@@ -396,23 +490,35 @@ impl Vm {
             v
         };
         let i = Value::number(index as f64);
-        let args = match d.name {
-            "Array.reduce" | "Array.reduceRight" if d.output.kind == Kind::Hole => {
+        match d.name {
+            Bi::ArrayReduce | Bi::ArrayReduceRight if d.output.kind == Kind::Hole => {
                 d.output = v;
-                return Ok(Flow::Normal);
+                Ok(Flow::Normal)
             }
-            "Array.reduce" | "Array.reduceRight" => {
-                self.callback_args(&[d.output, v, i, d.source])?
+            Bi::ArrayReduce | Bi::ArrayReduceRight => {
+                self.request_callback(d, &[d.output, v, i, d.source])
             }
-            "Map.forEach"
-            | "Set.forEach"
-            | "URLSearchParams.forEach"
-            | "String.replace"
-            | "String.replaceAll" => v,
-            "Array.from" | "Object.groupBy" => self.callback_args(&[d.current, i])?,
-            _ => self.callback_args(&[d.current, i, d.source])?,
-        };
-        self.request_callback(d, args)
+            Bi::UrlSearchParamsForEach => {
+                let pairs = self.heap.array(d.source.id().ok_or_else(invalid)?)?;
+                let key = *pairs.get(d.index).ok_or_else(invalid)?;
+                d.index += 1;
+                self.request_callback(d, &[v, key, d.plan])
+            }
+            Bi::StringReplace | Bi::StringReplaceAll => {
+                // These plans already contain variable-width argument arrays.
+                let items = self.heap.array(v.id().ok_or_else(invalid)?)?;
+                self.fuel.consume(items.len() as u64)?;
+                d.waiting = true;
+                self.bytes.grow_vec(&mut self.stack, items.len() + 2)?;
+                self.stack.extend_from_slice(&[d.this, d.callback]);
+                self.stack.extend_from_slice(items);
+                Ok(Flow::Normal)
+            }
+            Bi::ArrayFrom | Bi::ObjectGroupBy | Bi::MapGroupBy => {
+                self.request_callback(d, &[d.current, i])
+            }
+            _ => self.request_callback(d, &[d.current, i, d.source]),
+        }
     }
     // Each tick emits one element or starts one comparison. Both runs and
     // both buffers remain rooted while the callback is executing.
@@ -448,8 +554,7 @@ impl Vm {
             let items = self.heap.array(id)?;
             let lhs = *items.get(m.left).ok_or_else(invalid)?;
             let rhs = *items.get(m.right).ok_or_else(invalid)?;
-            let args = self.callback_args(&[lhs, rhs])?;
-            return self.request_callback(d, args);
+            return self.request_callback(d, &[lhs, rhs]);
         };
         let cursor = if right { &mut m.right } else { &mut m.left };
         let value = *self.heap.array(id)?.get(*cursor).ok_or_else(invalid)?;

@@ -7,22 +7,28 @@ mod object;
 impl Vm {
     pub(super) fn numeric_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let method = match obj.kind {
-            Kind::Number(_) if key == "toString" => "Number.toString",
-            Kind::Number(_) if key == "toLocaleString" => "Number.toLocaleString",
-            Kind::Number(_) if key == "valueOf" => "Number.valueOf",
-            Kind::Number(_) if key == "toFixed" => "Number.toFixed",
+            Kind::Number(_) if key == "toString" => Bi::NumberToString,
+            Kind::Number(_) if key == "toLocaleString" => Bi::NumberToLocaleString,
+            Kind::Number(_) if key == "valueOf" => Bi::NumberValueOf,
+            Kind::Number(_) if key == "toFixed" => Bi::NumberToFixed,
             Kind::Native(Native::Number) => match key {
-                "isNaN" => "Number.isNaN",
-                "isFinite" => "Number.isFinite",
-                "isInteger" => "Number.isInteger",
-                "isSafeInteger" => "Number.isSafeInteger",
+                "isNaN" => Bi::NumberIsNan,
+                "isFinite" => Bi::NumberIsFinite,
+                "isInteger" => Bi::NumberIsInteger,
+                "isSafeInteger" => Bi::NumberIsSafeInteger,
                 "MAX_SAFE_INTEGER" => return Ok(Some(Value::number(9007199254740991.))),
                 "MIN_SAFE_INTEGER" => return Ok(Some(Value::number(-9007199254740991.))),
-                "parseInt" => "Number.parseInt",
-                "parseFloat" => "Number.parseFloat",
+                "EPSILON" => return Ok(Some(Value::number(f64::EPSILON))),
+                "MAX_VALUE" => return Ok(Some(Value::number(f64::MAX))),
+                "MIN_VALUE" => return Ok(Some(Value::number(f64::from_bits(1)))),
+                "POSITIVE_INFINITY" => return Ok(Some(Value::number(f64::INFINITY))),
+                "NEGATIVE_INFINITY" => return Ok(Some(Value::number(f64::NEG_INFINITY))),
+                "NaN" => return Ok(Some(Value::number(f64::NAN))),
+                "parseInt" => Bi::NumberParseInt,
+                "parseFloat" => Bi::NumberParseFloat,
                 _ => return Ok(None),
             },
-            Kind::Native(Native::Builtin("Math")) => match key {
+            Kind::Native(Native::Builtin(Bi::Math)) => match key {
                 "E" => return Ok(Some(Value::number(std::f64::consts::E))),
                 "LN10" => return Ok(Some(Value::number(std::f64::consts::LN_10))),
                 "LN2" => return Ok(Some(Value::number(std::f64::consts::LN_2))),
@@ -31,59 +37,59 @@ impl Vm {
                 "PI" => return Ok(Some(Value::number(std::f64::consts::PI))),
                 "SQRT1_2" => return Ok(Some(Value::number(std::f64::consts::FRAC_1_SQRT_2))),
                 "SQRT2" => return Ok(Some(Value::number(std::f64::consts::SQRT_2))),
-                "abs" => "Math.abs",
-                "acos" => "Math.acos",
-                "acosh" => "Math.acosh",
-                "asin" => "Math.asin",
-                "asinh" => "Math.asinh",
-                "atan" => "Math.atan",
-                "atanh" => "Math.atanh",
-                "atan2" => "Math.atan2",
-                "cbrt" => "Math.cbrt",
-                "ceil" => "Math.ceil",
-                "clz32" => "Math.clz32",
-                "cos" => "Math.cos",
-                "cosh" => "Math.cosh",
-                "exp" => "Math.exp",
-                "expm1" => "Math.expm1",
-                "floor" => "Math.floor",
-                "fround" => "Math.fround",
-                "hypot" => "Math.hypot",
-                "imul" => "Math.imul",
-                "log" => "Math.log",
-                "log1p" => "Math.log1p",
-                "log2" => "Math.log2",
-                "log10" => "Math.log10",
-                "max" => "Math.max",
-                "min" => "Math.min",
-                "pow" => "Math.pow",
-                "random" => "Math.random",
-                "round" => "Math.round",
-                "sign" => "Math.sign",
-                "sin" => "Math.sin",
-                "sinh" => "Math.sinh",
-                "sqrt" => "Math.sqrt",
-                "tan" => "Math.tan",
-                "tanh" => "Math.tanh",
-                "trunc" => "Math.trunc",
+                "abs" => Bi::MathAbs,
+                "acos" => Bi::MathAcos,
+                "acosh" => Bi::MathAcosh,
+                "asin" => Bi::MathAsin,
+                "asinh" => Bi::MathAsinh,
+                "atan" => Bi::MathAtan,
+                "atanh" => Bi::MathAtanh,
+                "atan2" => Bi::MathAtan2,
+                "cbrt" => Bi::MathCbrt,
+                "ceil" => Bi::MathCeil,
+                "clz32" => Bi::MathClz32,
+                "cos" => Bi::MathCos,
+                "cosh" => Bi::MathCosh,
+                "exp" => Bi::MathExp,
+                "expm1" => Bi::MathExpm1,
+                "floor" => Bi::MathFloor,
+                "fround" => Bi::MathFround,
+                "hypot" => Bi::MathHypot,
+                "imul" => Bi::MathImul,
+                "log" => Bi::MathLog,
+                "log1p" => Bi::MathLog1p,
+                "log2" => Bi::MathLog2,
+                "log10" => Bi::MathLog10,
+                "max" => Bi::MathMax,
+                "min" => Bi::MathMin,
+                "pow" => Bi::MathPow,
+                "random" => Bi::MathRandom,
+                "round" => Bi::MathRound,
+                "sign" => Bi::MathSign,
+                "sin" => Bi::MathSin,
+                "sinh" => Bi::MathSinh,
+                "sqrt" => Bi::MathSqrt,
+                "tan" => Bi::MathTan,
+                "tanh" => Bi::MathTanh,
+                "trunc" => Bi::MathTrunc,
                 _ => return Ok(None),
             },
-            Kind::Native(Native::Builtin("Object")) => match key {
-                "keys" => "Object.keys",
-                "values" => "Object.values",
-                "entries" => "Object.entries",
-                "fromEntries" => "Object.fromEntries",
-                "assign" => "Object.assign",
-                "hasOwn" => "Object.hasOwn",
-                "create" => "Object.create",
-                "getOwnPropertyDescriptor" => "Object.getOwnPropertyDescriptor",
-                "getOwnPropertyNames" => "Object.getOwnPropertyNames",
-                "groupBy" => "Object.groupBy",
-                "is" => "Object.is",
+            Kind::Native(Native::Builtin(Bi::Object)) => match key {
+                "keys" => Bi::ObjectKeys,
+                "values" => Bi::ObjectValues,
+                "entries" => Bi::ObjectEntries,
+                "fromEntries" => Bi::ObjectFromEntries,
+                "assign" => Bi::ObjectAssign,
+                "hasOwn" => Bi::ObjectHasOwn,
+                "create" => Bi::ObjectCreate,
+                "getOwnPropertyDescriptor" => Bi::ObjectGetOwnPropertyDescriptor,
+                "getOwnPropertyNames" => Bi::ObjectGetOwnPropertyNames,
+                "groupBy" => Bi::ObjectGroupBy,
+                "is" => Bi::ObjectIs,
                 _ => return Ok(None),
             },
-            Kind::Native(Native::Builtin("Reflect")) => match key {
-                "ownKeys" => "Reflect.ownKeys",
+            Kind::Native(Native::Builtin(Bi::Reflect)) => match key {
+                "ownKeys" => Bi::ReflectOwnKeys,
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -91,58 +97,56 @@ impl Vm {
         Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
     }
 
-    pub(super) fn numeric_call(
-        &mut self,
-        method: &'static str,
-        receiver: Value,
-        args: Id,
-    ) -> Exec<Value> {
-        let values = self.heap.array(args)?;
+    pub(super) fn numeric_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
+        let values = args.values(self)?;
         let a = values.first().copied().unwrap_or(Value::UNDEFINED);
         let b = values.get(1).copied().unwrap_or(Value::UNDEFINED);
         match method {
-            "Object" => {
+            Bi::Object => {
                 if a.nullish() {
                     self.object()
                 } else {
                     Ok(a)
                 }
             }
-            "Math" => Err(exception("TypeError", "Math is not callable")),
-            "Object.hasOwnProperty" => self.object_call("Object.hasOwn", args, receiver, a),
-            "Object.toString" => self.object_tag(receiver),
-            "Number.toLocaleString" => self.locale_number(receiver),
-            "Number.toString" => self.number_string(receiver, a),
-            "Number.valueOf" => {
+            Bi::Math => Err(exception("TypeError", "Math is not callable")),
+            Bi::ObjectHasOwnProperty => self.object_call(Bi::ObjectHasOwn, args, receiver, a),
+            Bi::ObjectToString => self.object_tag(receiver),
+            Bi::NumberToLocaleString => self.locale_number(receiver),
+            Bi::NumberToString => self.number_string(receiver, a),
+            Bi::NumberValueOf => {
                 if !matches!(receiver.kind, Kind::Number(_)) {
                     return Err(exception("TypeError", "expected number"));
                 }
                 Ok(receiver)
             }
-            "Number.coerceNaN" | "Number.coerceFinite" => {
+            Bi::NumberCoerceNan | Bi::NumberCoerceFinite => {
                 let n = self.number(a)?;
-                let yes = if method == "Number.coerceNaN" {
+                let yes = if method == Bi::NumberCoerceNan {
                     n.is_nan()
                 } else {
                     n.is_finite()
                 };
                 Ok(Value::new(Kind::Bool(yes)).tagged(self.heap.label(a)?))
             }
-            "Number.isNaN" | "Number.isFinite" | "Number.isInteger" | "Number.isSafeInteger" => {
+            Bi::NumberIsNan
+            | Bi::NumberIsFinite
+            | Bi::NumberIsInteger
+            | Bi::NumberIsSafeInteger => {
                 let yes = match a.kind {
-                    Kind::Number(n) => match method {
-                        "Number.isNaN" => n.is_nan(),
-                        "Number.isFinite" => n.is_finite(),
-                        "Number.isSafeInteger" => n.fract() == 0. && n.abs() <= 9007199254740991.,
+                    Kind::Number(Num(n)) => match method {
+                        Bi::NumberIsNan => n.is_nan(),
+                        Bi::NumberIsFinite => n.is_finite(),
+                        Bi::NumberIsSafeInteger => n.fract() == 0. && n.abs() <= 9007199254740991.,
                         _ => n.fract() == 0.,
                     },
                     _ => false,
                 };
                 Ok(Value::new(Kind::Bool(yes)).tagged(a.label))
             }
-            "Number.parseInt" | "Number.parseFloat" => {
+            Bi::NumberParseInt | Bi::NumberParseFloat => {
                 let text = self.stringify(a)?;
-                let integer = method == "Number.parseInt";
+                let integer = method == Bi::NumberParseInt;
                 let radix = if integer {
                     coerce::to_int32(self.number(b)?)
                 } else {
@@ -161,8 +165,8 @@ impl Vm {
                 let v = Value::number(result).tagged(text.label);
                 Ok(if integer { v.tagged(b.label) } else { v })
             }
-            "Number.toFixed" => self.format_fixed(receiver, a),
-            "Math.random" => {
+            Bi::NumberToFixed => self.format_fixed(receiver, a),
+            Bi::MathRandom => {
                 // SplitMix64 accepts every seed, including zero. Use the high 53 bits.
                 self.random_state = self.random_state.wrapping_add(0x9e3779b97f4a7c15);
                 let mut z = self.random_state;
@@ -172,8 +176,8 @@ impl Vm {
                     ((z ^ (z >> 31)) >> 11) as f64 / 9007199254740992.,
                 ))
             }
-            "Math.min" | "Math.max" => {
-                let min = method == "Math.min";
+            Bi::MathMin | Bi::MathMax => {
+                let min = method == Bi::MathMin;
                 let len = values.len();
                 let mut best = if min {
                     f64::INFINITY
@@ -183,7 +187,7 @@ impl Vm {
                 let mut label = Label::TRUSTED_LOCAL;
                 for i in 0..len {
                     self.fuel.consume(1)?;
-                    let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     let (n, item_label) = self.number_labeled(item)?;
                     label = label.join(item_label);
                     // total_cmp orders -0 below +0. NaN wins in either direction.
@@ -195,62 +199,62 @@ impl Vm {
                 }
                 Ok(Value::number(best).tagged(label))
             }
-            "Math.hypot" => self.math_hypot(args, values.len()),
-            "Math.pow" | "Math.atan2" | "Math.imul" => {
+            Bi::MathHypot => self.math_hypot(args, values.len()),
+            Bi::MathPow | Bi::MathAtan2 | Bi::MathImul => {
                 let (first, first_label) = self.number_labeled(a)?;
                 let (second, second_label) = self.number_labeled(b)?;
                 let n = match method {
-                    "Math.pow" => {
+                    Bi::MathPow => {
                         if second.is_nan() || (first.abs() == 1. && second.is_infinite()) {
                             f64::NAN
                         } else {
                             first.powf(second)
                         }
                     }
-                    "Math.atan2" => first.atan2(second),
-                    "Math.imul" => {
+                    Bi::MathAtan2 => first.atan2(second),
+                    Bi::MathImul => {
                         coerce::to_int32(first).wrapping_mul(coerce::to_int32(second)) as f64
                     }
                     _ => return Err(invalid()),
                 };
                 Ok(Value::number(n).tagged(first_label.join(second_label)))
             }
-            _ if method.starts_with("Object.") || method.starts_with("Reflect.") => {
+            _ if method.family() == Family::Object && method != Bi::Reflect => {
                 self.object_call(method, args, a, b)
             }
             _ => {
                 let (x, label) = self.number_labeled(a)?;
                 let n = match method {
-                    "Math.abs" => x.abs(),
-                    "Math.acos" => x.acos(),
-                    "Math.acosh" => math_acosh(x),
-                    "Math.asin" => x.asin(),
-                    "Math.asinh" => math_asinh(x),
-                    "Math.atan" => x.atan(),
-                    "Math.atanh" => x.atanh(),
-                    "Math.cbrt" => x.cbrt(),
-                    "Math.ceil" => x.ceil(),
-                    "Math.clz32" => (coerce::to_int32(x) as u32).leading_zeros() as f64,
-                    "Math.cos" => x.cos(),
-                    "Math.cosh" => x.cosh(),
-                    "Math.exp" => x.exp(),
-                    "Math.expm1" => x.exp_m1(),
-                    "Math.floor" => x.floor(),
-                    "Math.fround" => (x as f32) as f64,
-                    "Math.log" => x.ln(),
-                    "Math.log1p" => x.ln_1p(),
-                    "Math.log2" => x.log2(),
-                    "Math.log10" => x.log10(),
-                    "Math.round" if x.fract() == -0.5 => x.ceil(),
-                    "Math.round" => x.round(),
-                    "Math.sign" if x == 0. => x,
-                    "Math.sign" => x.signum(),
-                    "Math.sin" => x.sin(),
-                    "Math.sinh" => x.sinh(),
-                    "Math.sqrt" => x.sqrt(),
-                    "Math.tan" => x.tan(),
-                    "Math.tanh" => x.tanh(),
-                    "Math.trunc" => x.trunc(),
+                    Bi::MathAbs => x.abs(),
+                    Bi::MathAcos => x.acos(),
+                    Bi::MathAcosh => math_acosh(x),
+                    Bi::MathAsin => x.asin(),
+                    Bi::MathAsinh => math_asinh(x),
+                    Bi::MathAtan => x.atan(),
+                    Bi::MathAtanh => x.atanh(),
+                    Bi::MathCbrt => x.cbrt(),
+                    Bi::MathCeil => x.ceil(),
+                    Bi::MathClz32 => (coerce::to_int32(x) as u32).leading_zeros() as f64,
+                    Bi::MathCos => x.cos(),
+                    Bi::MathCosh => x.cosh(),
+                    Bi::MathExp => x.exp(),
+                    Bi::MathExpm1 => x.exp_m1(),
+                    Bi::MathFloor => x.floor(),
+                    Bi::MathFround => (x as f32) as f64,
+                    Bi::MathLog => x.ln(),
+                    Bi::MathLog1p => x.ln_1p(),
+                    Bi::MathLog2 => x.log2(),
+                    Bi::MathLog10 => x.log10(),
+                    Bi::MathRound if x.fract() == -0.5 => x.ceil(),
+                    Bi::MathRound => x.round(),
+                    Bi::MathSign if x == 0. => x,
+                    Bi::MathSign => x.signum(),
+                    Bi::MathSin => x.sin(),
+                    Bi::MathSinh => x.sinh(),
+                    Bi::MathSqrt => x.sqrt(),
+                    Bi::MathTan => x.tan(),
+                    Bi::MathTanh => x.tanh(),
+                    Bi::MathTrunc => x.trunc(),
                     _ => return Err(invalid()),
                 };
                 Ok(Value::number(n).tagged(label))
@@ -258,7 +262,7 @@ impl Vm {
         }
     }
 
-    fn math_hypot(&mut self, args: Id, len: usize) -> Exec<Value> {
+    fn math_hypot(&mut self, args: Args, len: usize) -> Exec<Value> {
         // ECMA-262 §21.3.2.18: coerce every argument left-to-right before deciding
         // the result; any ±∞ dominates NaN, empty or all ±0 yields +0, and dynamic
         // max-rescaling with Neumaier compensation avoids overflow, underflow, and
@@ -271,7 +275,7 @@ impl Vm {
         let mut comp = 0.0_f64;
         for i in 0..len {
             self.fuel.consume(1)?;
-            let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+            let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
             let (n, item_label) = self.number_labeled(item)?;
             label = label.join(item_label);
             if n.is_infinite() {
@@ -310,7 +314,7 @@ impl Vm {
     }
 
     fn number_string(&mut self, receiver: Value, radix: Value) -> Exec<Value> {
-        let Kind::Number(n) = receiver.kind else {
+        let Kind::Number(Num(n)) = receiver.kind else {
             return Err(exception("TypeError", "expected number"));
         };
         let base = if radix.kind == Kind::Undefined {
@@ -367,18 +371,18 @@ impl Vm {
     // Deterministic en-US decimal format, independent of the host locale. Round
     // the shortest JS decimal (not its binary approximation) to three places.
     fn locale_number(&mut self, receiver: Value) -> Exec<Value> {
-        let Kind::Number(n) = receiver.kind else {
+        let Kind::Number(Num(n)) = receiver.kind else {
             return Err(exception("TypeError", "expected number"));
         };
         if !n.is_finite() {
             let text = if n.is_nan() {
-                "NaN"
+                Atom::Nan
             } else if n < 0. {
-                "-∞"
+                Atom::NegativeInfinity
             } else {
-                "∞"
+                Atom::PositiveInfinity
             };
-            return Ok(Value::new(Kind::Static(text)).tagged(receiver.label));
+            return Ok(Value::atom(text).tagged(receiver.label));
         }
         let mut buf = zmij_ecma::Buffer::new();
         let text = buf.format(n.abs());
@@ -431,7 +435,7 @@ impl Vm {
     }
 
     fn format_fixed(&mut self, receiver: Value, digits: Value) -> Exec<Value> {
-        let Kind::Number(n) = receiver.kind else {
+        let Kind::Number(Num(n)) = receiver.kind else {
             return Err(exception("TypeError", "toFixed requires a number"));
         };
         let d = self.number(digits)?.trunc();
@@ -591,10 +595,10 @@ mod tests {
         let id = args.id().ok_or_else(invalid)?;
         let bytes_before = vm.bytes.used();
         let fuel_before = vm.fuel.consumed();
-        let out = vm.math_hypot(id, 64)?;
+        let out = vm.math_hypot(Args::Heap(id), 64)?;
         assert_eq!(vm.bytes.used(), bytes_before);
         assert!(vm.fuel.consumed() >= fuel_before + 64);
-        assert_eq!(out.kind, Kind::Number(8.0));
+        assert_eq!(out.kind, Kind::Number(Num(8.0)));
 
         // Exhaust fuel inside math_hypot on a large argument list.
         let mut tight = Vm::new(VmConfig {
@@ -606,7 +610,7 @@ mod tests {
             tight.append(big, Value::number(3.0))?;
         }
         let err = tight
-            .math_hypot(big.id().ok_or_else(invalid)?, 32)
+            .math_hypot(Args::Heap(big.id().ok_or_else(invalid)?), 32)
             .expect_err("must exhaust fuel");
         assert!(matches!(err, VmError::FuelExhausted { .. }));
         Ok(())

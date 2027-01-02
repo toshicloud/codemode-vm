@@ -493,8 +493,8 @@ mod synchronous {
     #[test]
     fn not_a_function_type_error_names_runtime_kind() {
         let cases = [
-            ("const o = { a: 1 }; return o.map(x => x);", "undefined is not a function (on object)"),
-            ("const a = [1]; return a.missing();", "undefined is not a function (on array)"),
+            ("const o = { a: 1 }; return o.map(x => x);", "undefined is not a function (missing property 'map' on object)"),
+            ("const a = [1]; return a.missing();", "undefined is not a function (missing property 'missing' on array)"),
             ("const f = undefined; return f();", "undefined is not a function"),
             ("const f = null; return f();", "null is not a function"),
             ("const f = 42; return f();", "number is not a function"),
@@ -535,6 +535,9 @@ mod numeric;
 #[path = "integration/strings.rs"]
 mod strings;
 
+#[path = "integration/es2025_builtins.rs"]
+mod es2025_builtins;
+
 #[path = "integration/objects.rs"]
 mod objects;
 #[path = "integration/session.rs"]
@@ -549,5 +552,9 @@ mod date_url;
 mod performance;
 #[path = "integration/diagnostics.rs"]
 mod diagnostics;
+#[path = "integration/diagnostics_and_ifc.rs"]
+mod diagnostics_and_ifc;
 #[path = "integration/policy.rs"]
 mod policy;
+#[path = "integration/iterators_and_cache.rs"]
+mod iterators_and_cache;

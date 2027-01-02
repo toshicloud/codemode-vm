@@ -1,5 +1,7 @@
 //! VM-native structured concurrency (`CallNursery`) for host tool calls.
 
+use std::num::NonZeroUsize;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -15,7 +17,7 @@ mod tests;
 pub struct CallId(pub u64);
 
 impl CallId {
-    fn index(self) -> Option<usize> {
+    pub(crate) fn index(self) -> Option<usize> {
         usize::try_from(self.0.checked_sub(1)?).ok()
     }
 }
@@ -141,6 +143,19 @@ impl DrainReport {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct Links {
+    prev: Option<NonZeroUsize>,
+    next: Option<NonZeroUsize>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SlotList {
+    head: Option<NonZeroUsize>,
+    tail: Option<NonZeroUsize>,
+    len: usize,
+}
+
 #[derive(Debug, Clone)]
 struct NurserySlot {
     call: PendingCall,
@@ -149,21 +164,66 @@ struct NurserySlot {
     deadline_ms: Option<u64>,
     // Scratch membership for a single sibling cancellation request.
     selected: bool,
+    // Intrusive link in CallNursery::{queued, in_flight} (mutually exclusive).
+    active: Links,
+    // Intrusive link in CallNursery::draining (present iff deadline_ms.is_some()).
+    drain: Links,
 }
 
-impl NurserySlot {
-    fn expire(&mut self, now_ms: u64) {
-        if self.deadline_ms.is_some_and(|deadline| now_ms >= deadline) {
-            self.disposition = CallDisposition::OutcomeUnknown;
-            self.deadline_ms = None;
-        }
+fn active_links(slot: &mut NurserySlot) -> &mut Links {
+    &mut slot.active
+}
+
+fn drain_links(slot: &mut NurserySlot) -> &mut Links {
+    &mut slot.drain
+}
+
+fn list_push_back(
+    slots: &mut [NurserySlot],
+    list: &mut SlotList,
+    idx: usize,
+    links: fn(&mut NurserySlot) -> &mut Links,
+) {
+    let Some(tok) = NonZeroUsize::new(idx.saturating_add(1)) else {
+        return;
+    };
+    let tail = list.tail;
+    let node = links(&mut slots[idx]);
+    node.prev = tail;
+    node.next = None;
+    if let Some(tail_tok) = tail {
+        links(&mut slots[tail_tok.get() - 1]).next = Some(tok);
+    } else {
+        list.head = Some(tok);
     }
+    list.tail = Some(tok);
+    list.len += 1;
 }
 
-enum DrainScope {
-    All,
-    Selected,
-    Draining,
+fn list_remove(
+    slots: &mut [NurserySlot],
+    list: &mut SlotList,
+    idx: usize,
+    links: fn(&mut NurserySlot) -> &mut Links,
+) {
+    let (prev, next) = {
+        let node = links(&mut slots[idx]);
+        let pair = (node.prev, node.next);
+        node.prev = None;
+        node.next = None;
+        pair
+    };
+    if let Some(prev_tok) = prev {
+        links(&mut slots[prev_tok.get() - 1]).next = next;
+    } else {
+        list.head = next;
+    }
+    if let Some(next_tok) = next {
+        links(&mut slots[next_tok.get() - 1]).prev = prev;
+    } else {
+        list.tail = prev;
+    }
+    list.len -= 1;
 }
 
 /// Tracks every host call owned by a single VM run and enforces structured cancellation/drain.
@@ -171,6 +231,10 @@ enum DrainScope {
 pub struct CallNursery {
     // IDs are consecutive, one-based and never removed during a run.
     slots: Vec<NurserySlot>,
+    // Active intrusive FIFO lists avoid scanning historical settled calls.
+    queued: SlotList,
+    in_flight: SlotList,
+    draining: SlotList,
     quiesce_ms: Option<u64>,
 }
 
@@ -179,6 +243,57 @@ impl CallNursery {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn slot_index(&self, id: CallId) -> Result<usize, VmError> {
+        let idx = id.index().ok_or(VmError::UnknownCall(id.0))?;
+        if idx >= self.slots.len() {
+            return Err(VmError::UnknownCall(id.0));
+        }
+        Ok(idx)
+    }
+
+    fn transition_to_terminal(&mut self, idx: usize, disposition: CallDisposition) {
+        match self.slots[idx].disposition {
+            CallDisposition::Queued => {
+                list_remove(&mut self.slots, &mut self.queued, idx, active_links);
+            }
+            CallDisposition::InFlight => {
+                list_remove(&mut self.slots, &mut self.in_flight, idx, active_links);
+                if self.slots[idx].deadline_ms.take().is_some() {
+                    list_remove(&mut self.slots, &mut self.draining, idx, drain_links);
+                }
+            }
+            _ => return,
+        }
+        self.slots[idx].disposition = disposition;
+    }
+
+    fn set_deadline(&mut self, idx: usize, deadline: u64) {
+        let prev = self.slots[idx].deadline_ms;
+        self.slots[idx].deadline_ms = Some(prev.unwrap_or(deadline).min(deadline));
+        if prev.is_none() {
+            list_push_back(&mut self.slots, &mut self.draining, idx, drain_links);
+        }
+    }
+
+    fn expire_slot(&mut self, idx: usize, now_ms: u64) {
+        if self.slots[idx]
+            .deadline_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+        {
+            self.transition_to_terminal(idx, CallDisposition::OutcomeUnknown);
+        }
+    }
+
+    fn clear_selected(&mut self, ids: &[CallId]) {
+        for &id in ids {
+            if let Some(idx) = id.index()
+                && let Some(slot) = self.slots.get_mut(idx)
+            {
+                slot.selected = false;
+            }
+        }
     }
 
     /// Registers an owned, already byte-budgeted argument payload. Dispatch moves
@@ -206,16 +321,14 @@ impl CallNursery {
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<Vec<PendingCall>, VmError> {
-        fuel.consume(1 + 2 * self.slots.len() as u64)?;
+        fuel.consume(1 + 2 * self.queued.len as u64)?;
         let mut budget = bytes.clone();
         let mut batch = Vec::new();
-        let queued = || {
-            self.slots
-                .iter()
-                .filter(|s| s.disposition == CallDisposition::Queued)
-        };
-        budget.try_reserve_vec(&mut batch, queued().count())?;
-        for slot in queued() {
+        budget.try_reserve_vec(&mut batch, self.queued.len)?;
+        let mut cur = self.queued.head;
+        while let Some(tok) = cur {
+            let slot = &self.slots[tok.get() - 1];
+            cur = slot.active.next;
             let call = &slot.call;
             fuel.consume(1 + call.tool.len() as u64)?;
             batch.push(PendingCall {
@@ -226,14 +339,15 @@ impl CallNursery {
                 effect: call.effect,
             });
         }
-        for (slot, call) in self
-            .slots
-            .iter_mut()
-            .filter(|s| s.disposition == CallDisposition::Queued)
-            .zip(&mut batch)
-        {
-            call.args = slot.call.args.take();
-            slot.disposition = CallDisposition::InFlight;
+        for call in &mut batch {
+            let Some(tok) = self.queued.head else {
+                break;
+            };
+            let idx = tok.get() - 1;
+            list_remove(&mut self.slots, &mut self.queued, idx, active_links);
+            list_push_back(&mut self.slots, &mut self.in_flight, idx, active_links);
+            call.args = self.slots[idx].call.args.take();
+            self.slots[idx].disposition = CallDisposition::InFlight;
         }
         *bytes = budget;
         Ok(batch)
@@ -245,14 +359,14 @@ impl CallNursery {
         self.slots.get(id.index()?).map(|slot| slot.disposition)
     }
 
+    pub(crate) fn has_queued_calls(&self, fuel: &mut FuelBudget) -> Result<bool, VmError> {
+        fuel.consume(1)?;
+        Ok(self.queued.len > 0)
+    }
+
     pub(crate) fn has_active_calls(&self, fuel: &mut FuelBudget) -> Result<bool, VmError> {
-        fuel.consume(self.slots.len() as u64)?;
-        Ok(self.slots.iter().any(|slot| {
-            matches!(
-                slot.disposition,
-                CallDisposition::Queued | CallDisposition::InFlight
-            )
-        }))
+        fuel.consume(1)?;
+        Ok(self.queued.len > 0 || self.in_flight.len > 0)
     }
 
     fn slot_mut(&mut self, id: CallId) -> Result<&mut NurserySlot, VmError> {
@@ -271,12 +385,19 @@ impl CallNursery {
         fuel: &mut FuelBudget,
     ) -> Result<bool, VmError> {
         fuel.consume(1)?;
-        let slot = self.slot_mut(id)?;
-        slot.expire(now_ms);
-        if slot.disposition != CallDisposition::InFlight {
+        let idx = self.slot_index(id)?;
+        self.expire_slot(idx, now_ms);
+        if self.slots[idx].disposition != CallDisposition::InFlight {
             return Ok(false);
         }
-        self.settle(id, ok)?;
+        self.transition_to_terminal(
+            idx,
+            if ok {
+                CallDisposition::Completed
+            } else {
+                CallDisposition::Failed
+            },
+        );
         Ok(true)
     }
 
@@ -289,7 +410,20 @@ impl CallNursery {
     /// Earliest wake-up for the executor, or none if no mutations are draining.
     #[must_use]
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        self.slots.iter().filter_map(|s| s.deadline_ms).min()
+        let mut earliest: Option<u64> = None;
+        let mut cur = self.draining.head;
+        while let Some(tok) = cur {
+            let slot = &self.slots[tok.get() - 1];
+            cur = slot.drain.next;
+            if let Some(deadline) = slot.deadline_ms {
+                earliest = Some(earliest.map_or(deadline, |best| best.min(deadline)));
+            }
+        }
+        earliest
+    }
+
+    fn quiesce_deadline(&self, now_ms: u64, remaining_ms: u64) -> u64 {
+        now_ms.saturating_add(remaining_ms.min(self.quiesce_ms.unwrap_or(250)))
     }
 
     /// Abort only the supplied siblings. Repeated IDs are harmless; an unknown
@@ -302,14 +436,61 @@ impl CallNursery {
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<WaitSet, VmError> {
-        fuel.consume(ids.len() as u64 + self.slots.len() as u64)?;
-        for slot in &mut self.slots {
-            slot.selected = false;
+        fuel.consume(1 + 2 * ids.len() as u64)?;
+        for &id in ids {
+            self.slot_index(id)?;
+        }
+        let deadline = self.quiesce_deadline(now_ms, remaining_ms);
+        // Stage notifications first: a failed reservation must not lose a
+        // cancellation that the executor has not yet received.
+        let mut budget = bytes.clone();
+        let mut wait = WaitSet::default();
+        let stage = (|| {
+            for &id in ids {
+                let idx = self.slot_index(id)?;
+                let slot = &mut self.slots[idx];
+                if slot.selected {
+                    continue;
+                }
+                slot.selected = true;
+                if slot.disposition == CallDisposition::InFlight {
+                    if slot.call.effect.cancel_immediately() {
+                        budget.push(&mut wait.to_cancel, slot.call.id)?;
+                    } else if slot.deadline_ms.unwrap_or(deadline).min(deadline) > now_ms {
+                        budget.push(&mut wait.draining, slot.call.id)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = stage {
+            self.clear_selected(ids);
+            return Err(err);
         }
         for &id in ids {
-            self.slot_mut(id)?.selected = true;
+            let Some(idx) = id.index() else {
+                continue;
+            };
+            if !self.slots[idx].selected {
+                continue;
+            }
+            self.slots[idx].selected = false;
+            match self.slots[idx].disposition {
+                CallDisposition::Queued => {
+                    self.transition_to_terminal(idx, CallDisposition::NeverDispatched);
+                }
+                CallDisposition::InFlight if self.slots[idx].call.effect.cancel_immediately() => {
+                    self.transition_to_terminal(idx, CallDisposition::Cancelled);
+                }
+                CallDisposition::InFlight => {
+                    self.set_deadline(idx, deadline);
+                    self.expire_slot(idx, now_ms);
+                }
+                _ => {}
+            }
         }
-        self.drain(DrainScope::Selected, now_ms, remaining_ms, bytes, fuel)
+        *bytes = budget;
+        Ok(wait)
     }
 
     /// Begin shutdown, capping quiescence by the remaining run time.
@@ -320,7 +501,36 @@ impl CallNursery {
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<WaitSet, VmError> {
-        self.drain(DrainScope::All, now_ms, remaining_ms, bytes, fuel)
+        fuel.consume(1 + 2 * (self.queued.len + self.in_flight.len) as u64)?;
+        let deadline = self.quiesce_deadline(now_ms, remaining_ms);
+        let mut budget = bytes.clone();
+        let mut wait = WaitSet::default();
+        let mut cur = self.in_flight.head;
+        while let Some(tok) = cur {
+            let slot = &self.slots[tok.get() - 1];
+            cur = slot.active.next;
+            if slot.call.effect.cancel_immediately() {
+                budget.push(&mut wait.to_cancel, slot.call.id)?;
+            } else if slot.deadline_ms.unwrap_or(deadline).min(deadline) > now_ms {
+                budget.push(&mut wait.draining, slot.call.id)?;
+            }
+        }
+        while let Some(tok) = self.queued.head {
+            self.transition_to_terminal(tok.get() - 1, CallDisposition::NeverDispatched);
+        }
+        let mut cur = self.in_flight.head;
+        while let Some(tok) = cur {
+            let idx = tok.get() - 1;
+            cur = self.slots[idx].active.next;
+            if self.slots[idx].call.effect.cancel_immediately() {
+                self.transition_to_terminal(idx, CallDisposition::Cancelled);
+            } else {
+                self.set_deadline(idx, deadline);
+                self.expire_slot(idx, now_ms);
+            }
+        }
+        *bytes = budget;
+        Ok(wait)
     }
 
     /// Advance existing barriers without cancelling unrelated calls.
@@ -330,52 +540,25 @@ impl CallNursery {
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<WaitSet, VmError> {
-        self.drain(DrainScope::Draining, now_ms, u64::MAX, bytes, fuel)
-    }
-
-    fn drain(
-        &mut self,
-        scope: DrainScope,
-        now_ms: u64,
-        remaining_ms: u64,
-        bytes: &mut ByteBudget,
-        fuel: &mut FuelBudget,
-    ) -> Result<WaitSet, VmError> {
-        fuel.consume(1 + 2 * self.slots.len() as u64)?;
-        let deadline = match scope {
-            DrainScope::Draining => u64::MAX,
-            _ => now_ms.saturating_add(remaining_ms.min(self.quiesce_ms.unwrap_or(250))),
-        };
-        let selected = |slot: &NurserySlot| match scope {
-            DrainScope::All => true,
-            DrainScope::Selected => slot.selected,
-            DrainScope::Draining => slot.deadline_ms.is_some(),
-        };
-        // Stage notifications first: a failed reservation must not lose a
-        // cancellation that the executor has not yet received.
+        fuel.consume(1 + 2 * self.draining.len as u64)?;
         let mut budget = bytes.clone();
         let mut wait = WaitSet::default();
-        for slot in self.slots.iter().filter(|s| selected(s)) {
-            if slot.disposition == CallDisposition::InFlight {
-                if slot.call.effect.cancel_immediately() {
-                    budget.push(&mut wait.to_cancel, slot.call.id)?;
-                } else if slot.deadline_ms.unwrap_or(deadline).min(deadline) > now_ms {
-                    budget.push(&mut wait.draining, slot.call.id)?;
-                }
+        let mut cur = self.draining.head;
+        while let Some(tok) = cur {
+            let slot = &self.slots[tok.get() - 1];
+            cur = slot.drain.next;
+            if slot.disposition == CallDisposition::InFlight
+                && !slot.call.effect.cancel_immediately()
+                && slot.deadline_ms.is_some_and(|deadline| deadline > now_ms)
+            {
+                budget.push(&mut wait.draining, slot.call.id)?;
             }
         }
-        for slot in self.slots.iter_mut().filter(|s| selected(s)) {
-            match slot.disposition {
-                CallDisposition::Queued => slot.disposition = CallDisposition::NeverDispatched,
-                CallDisposition::InFlight if slot.call.effect.cancel_immediately() => {
-                    slot.disposition = CallDisposition::Cancelled;
-                }
-                CallDisposition::InFlight => {
-                    slot.deadline_ms = Some(slot.deadline_ms.unwrap_or(deadline).min(deadline));
-                    slot.expire(now_ms);
-                }
-                _ => {}
-            }
+        let mut cur = self.draining.head;
+        while let Some(tok) = cur {
+            let idx = tok.get() - 1;
+            cur = self.slots[idx].drain.next;
+            self.expire_slot(idx, now_ms);
         }
         *bytes = budget;
         Ok(wait)
@@ -389,16 +572,14 @@ impl CallNursery {
         bytes: &mut ByteBudget,
         fuel: &mut FuelBudget,
     ) -> Result<Option<DrainReport>, VmError> {
-        fuel.consume(1 + self.slots.len() as u64)?;
-        let mut pending = false;
-        for slot in &mut self.slots {
-            slot.expire(now_ms);
-            pending |= matches!(
-                slot.disposition,
-                CallDisposition::Queued | CallDisposition::InFlight
-            );
+        fuel.consume(1 + self.draining.len as u64)?;
+        let mut cur = self.draining.head;
+        while let Some(tok) = cur {
+            let idx = tok.get() - 1;
+            cur = self.slots[idx].drain.next;
+            self.expire_slot(idx, now_ms);
         }
-        if pending {
+        if self.queued.len > 0 || self.in_flight.len > 0 {
             return Ok(None);
         }
         let mut budget = bytes.clone();
@@ -426,7 +607,8 @@ impl CallNursery {
         args_label: Label,
         effect: EffectClass,
     ) -> CallId {
-        let id = CallId(self.slots.len() as u64 + 1);
+        let idx = self.slots.len();
+        let id = CallId(idx as u64 + 1);
         let call = PendingCall {
             id,
             tool: tool.into(),
@@ -440,7 +622,10 @@ impl CallNursery {
             awaited: false,
             deadline_ms: None,
             selected: false,
+            active: Links::default(),
+            drain: Links::default(),
         });
+        list_push_back(&mut self.slots, &mut self.queued, idx, active_links);
         id
     }
 
@@ -453,12 +638,14 @@ impl CallNursery {
 
     /// Transitions all `Queued` calls to `InFlight` and returns them for host dispatch.
     pub fn take_dispatchable(&mut self) -> Vec<PendingCall> {
-        let mut out = Vec::new();
-        for slot in &mut self.slots {
-            if slot.disposition == CallDisposition::Queued {
-                slot.disposition = CallDisposition::InFlight;
-                out.push(slot.call.clone());
-            }
+        let mut out = Vec::with_capacity(self.queued.len);
+        while let Some(tok) = self.queued.head {
+            let idx = tok.get() - 1;
+            list_remove(&mut self.slots, &mut self.queued, idx, active_links);
+            list_push_back(&mut self.slots, &mut self.in_flight, idx, active_links);
+            let slot = &mut self.slots[idx];
+            slot.disposition = CallDisposition::InFlight;
+            out.push(slot.call.clone());
         }
         out
     }
@@ -466,17 +653,19 @@ impl CallNursery {
     /// Records definitive settlement from the host for an in-flight call.
     /// Does not clobber an already terminal disposition.
     pub fn settle(&mut self, id: CallId, ok: bool) -> Result<(), VmError> {
-        let slot = self.slot_mut(id)?;
+        let idx = self.slot_index(id)?;
         if matches!(
-            slot.disposition,
+            self.slots[idx].disposition,
             CallDisposition::InFlight | CallDisposition::Queued
         ) {
-            slot.deadline_ms = None;
-            slot.disposition = if ok {
-                CallDisposition::Completed
-            } else {
-                CallDisposition::Failed
-            };
+            self.transition_to_terminal(
+                idx,
+                if ok {
+                    CallDisposition::Completed
+                } else {
+                    CallDisposition::Failed
+                },
+            );
         }
         Ok(())
     }
@@ -487,19 +676,19 @@ impl CallNursery {
     /// - `InFlight` `Mutating`/`Exec`/`Network`/`Spawn` -> returned in `WaitSet::draining` for bounded quiesce
     pub fn begin_shutdown_drain(&mut self) -> WaitSet {
         let mut wait = WaitSet::default();
-        for slot in &mut self.slots {
-            match slot.disposition {
-                CallDisposition::Queued => {
-                    slot.disposition = CallDisposition::NeverDispatched;
-                }
-                CallDisposition::InFlight if slot.call.effect.cancel_immediately() => {
-                    slot.disposition = CallDisposition::Cancelled;
-                    wait.to_cancel.push(slot.call.id);
-                }
-                CallDisposition::InFlight => {
-                    wait.draining.push(slot.call.id);
-                }
-                _ => {}
+        while let Some(tok) = self.queued.head {
+            self.transition_to_terminal(tok.get() - 1, CallDisposition::NeverDispatched);
+        }
+        let mut cur = self.in_flight.head;
+        while let Some(tok) = cur {
+            let idx = tok.get() - 1;
+            cur = self.slots[idx].active.next;
+            let id = self.slots[idx].call.id;
+            if self.slots[idx].call.effect.cancel_immediately() {
+                self.transition_to_terminal(idx, CallDisposition::Cancelled);
+                wait.to_cancel.push(id);
+            } else {
+                wait.draining.push(id);
             }
         }
         wait
@@ -508,19 +697,20 @@ impl CallNursery {
     /// Finalizes any remaining in-flight calls after the quiesce deadline expires as `OutcomeUnknown`
     /// and returns the complete [`DrainReport`].
     pub fn finish_drain(&mut self) -> DrainReport {
+        while let Some(tok) = self.queued.head {
+            self.transition_to_terminal(tok.get() - 1, CallDisposition::NeverDispatched);
+        }
+        while let Some(tok) = self.in_flight.head {
+            let idx = tok.get() - 1;
+            let next = if self.slots[idx].call.effect.cancel_immediately() {
+                CallDisposition::Cancelled
+            } else {
+                CallDisposition::OutcomeUnknown
+            };
+            self.transition_to_terminal(idx, next);
+        }
         let mut entries = Vec::with_capacity(self.slots.len());
-        for slot in &mut self.slots {
-            match slot.disposition {
-                CallDisposition::Queued => slot.disposition = CallDisposition::NeverDispatched,
-                CallDisposition::InFlight if slot.call.effect.cancel_immediately() => {
-                    slot.disposition = CallDisposition::Cancelled;
-                }
-                CallDisposition::InFlight => {
-                    slot.deadline_ms = None;
-                    slot.disposition = CallDisposition::OutcomeUnknown;
-                }
-                _ => {}
-            }
+        for slot in &self.slots {
             entries.push(DrainEntry {
                 id: slot.call.id,
                 tool: slot.call.tool.clone(),

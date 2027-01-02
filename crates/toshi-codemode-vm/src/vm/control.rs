@@ -9,7 +9,7 @@ pub(super) struct Frame {
     pub executor: Option<(Id, u32)>,
     pub callback: Option<(Id, Option<Reply>)>,
     pub env: Option<Id>,
-    pub args: Option<Id>,
+    pub args: Args,
     pub receiver: Value,
     pub callee: Value,
     pub(super) base: usize,
@@ -18,7 +18,7 @@ pub(super) struct Frame {
 #[test]
 fn compact_frame() {
     eprintln!("Frame={}", size_of::<Frame>());
-    assert!(size_of::<Frame>() <= 192);
+    assert!(size_of::<Frame>() <= 112);
 }
 
 #[cfg(test)]
@@ -90,6 +90,77 @@ fn constant_pressure_reclaims_garbage_before_mutation() -> Exec {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn only_captured_loop_bindings_allocate_environments() -> Exec {
+    let compile = |source| crate::compile_script(source, &Default::default());
+    let flat = compile("let sum=0; for(let i=0;i<3;i++){ const n=i; sum+=n } return sum")?;
+    assert_eq!(flat.chunk.locals, 3);
+    assert!(
+        !flat
+            .chunk
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::Capture | Op::Declare(_) | Op::Fork(_) | Op::Exit))
+    );
+
+    let mixed = compile("let get; for(let i=0,j=2;i<j;i++){ get=()=>i } return get()")?;
+    assert_eq!(mixed.chunk.locals, 2);
+    assert_eq!(
+        mixed
+            .chunk
+            .code
+            .iter()
+            .filter(|op| matches!(op, Op::Declare(_)))
+            .count(),
+        1
+    );
+    assert!(
+        mixed
+            .chunk
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::Fork(true)))
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn resumed_locals_survive_root_return_and_abrupt_block_exit() -> Exec {
+    let source = r#"
+        async function run(n) {
+            const result = [];
+            for (let i=0; i<n; i++) {
+                try {
+                    if (i) x = 1;
+                    const x = await 7;
+                    result.push(x);
+                    continue;
+                } catch (e) {
+                    result.push(e.name);
+                } finally {
+                    result.push(i + await 10);
+                }
+            }
+            try { result = []; } catch (e) { result.push(e.name); }
+            return result;
+        }
+        const count = 2;
+        return run(count);
+    "#;
+    let mut vm = Vm::new(VmConfig::default());
+    vm.load(crate::compile_script(source, &Default::default())?);
+    let StepResult::Completed(out) = vm.step()? else {
+        panic!("expected completion");
+    };
+    assert_eq!(
+        out.value,
+        serde_json::json!([7, 10, "ReferenceError", 11, "TypeError"])
+    );
+    Ok(())
+}
+
 impl Default for Frame {
     fn default() -> Self {
         Self {
@@ -99,7 +170,7 @@ impl Default for Frame {
             executor: None,
             callback: None,
             env: None,
-            args: None,
+            args: Args::Empty,
             receiver: Value::UNDEFINED,
             callee: Value::UNDEFINED,
             base: 0,
@@ -126,6 +197,18 @@ pub(super) struct Handler {
     pub pending: Flow,
 }
 impl Frame {
+    pub(super) fn start(&self) -> usize {
+        match self.args {
+            Args::Stack(n) => self.base - n as usize - 2,
+            _ => self.base,
+        }
+    }
+
+    pub(super) fn argument(&self, vm: &Vm, i: u32) -> Exec<Value> {
+        let values = self.args.values_at(vm, self.base)?;
+        Ok(values.get(i as usize).copied().unwrap_or(Value::UNDEFINED))
+    }
+
     pub(super) fn trace(&self, heap: &mut Arena) -> Exec {
         heap.mark(self.env)?;
         if let Some(d) = &self.driver {
@@ -133,7 +216,9 @@ impl Frame {
         }
         heap.mark(self.callee.id())?;
         heap.mark(self.receiver.id())?;
-        heap.mark(self.args)?;
+        if let Args::Heap(id) = self.args {
+            heap.mark(Some(id))?;
+        }
         heap.mark(self.output)?;
         heap.mark(self.executor.map(|(id, _)| id))?;
         if let Some((id, prior)) = self.callback {
@@ -156,32 +241,64 @@ impl Vm {
     // Only collect at instruction boundaries. Once an opcode has popped
     // values, its Rust locals can be the sole roots for live arena cells.
     // Retry the budget check once, never the instruction itself.
+    #[inline]
     pub(super) fn ensure_bytes(&mut self, chunk: &Chunk, op: Op) -> Exec {
-        let slot = self.heap.slot_cost();
         let push = if self.stack.len() == self.stack.capacity() {
             size_of::<Value>()
         } else {
             0
         };
         let needed = match op {
-            Op::Constant(i) => {
+            Op::Constant(i)
+            | Op::GetProp(crate::bytecode::PropSite { key: i, .. })
+            | Op::GetMethodProp(crate::bytecode::PropSite { key: i, .. })
+            | Op::SetProp(crate::bytecode::PropSite { key: i, .. }) => {
+                let push = if matches!(op, Op::SetProp(_) | Op::GetProp(_)) {
+                    0
+                } else {
+                    push
+                };
                 let i = i as usize;
                 match chunk.pool.get(i) {
                     Some(Constant::Text(s))
                         if !matches!(self.text_constants.get(i), Some(Some(_))) =>
                     {
                         let entries = (i + 1).saturating_sub(self.text_constants.capacity());
-                        push + slot + s.len() + entries * size_of::<Option<Id>>()
+                        push + self.heap.slot_cost() + s.len() + entries * size_of::<Option<Id>>()
                     }
                     _ => push,
                 }
             }
-            Op::Array | Op::Object | Op::Closure(_) => push + slot,
-            Op::Enter | Op::Fork(_) | Op::Call | Op::Construct | Op::Tick => slot,
-            Op::Undefined | Op::Null | Op::Boolean(_) | Op::Hole | Op::Read(_) | Op::Dup => push,
-            _ => 0,
+            Op::Array | Op::Rest(_) | Op::Object | Op::Closure(_) => push + self.heap.slot_cost(),
+            Op::Capture
+            | Op::Fork(_)
+            | Op::Call
+            | Op::CallN(_)
+            | Op::Construct
+            | Op::ConstructN(_)
+            | Op::Tick => self.heap.slot_cost(),
+            Op::Enter | Op::Locals(_) => {
+                let count = if let Op::Locals(n) = op {
+                    n
+                } else {
+                    chunk.locals
+                };
+                (self.stack.len() + usize::from(count)).saturating_sub(self.stack.capacity())
+                    * size_of::<Value>()
+            }
+            Op::Undefined
+            | Op::Null
+            | Op::Boolean(_)
+            | Op::Hole
+            | Op::Read(..)
+            | Op::Argument(_)
+            | Op::GetLocal(_)
+            | Op::SaveOldProp
+            | Op::Dup => push,
+            _ => return Ok(()),
         };
         if self.bytes.remaining() < needed {
+            std::hint::cold_path();
             self.collect()?;
         }
         Ok(())
@@ -227,6 +344,10 @@ impl Vm {
         for v in &self.stack {
             self.heap.mark(v.id())?;
         }
+        self.fuel.consume(self.method_keys.len() as u64)?;
+        for &(_, _, key) in &self.method_keys {
+            self.heap.mark(key.id())?;
+        }
         self.heap.sweep(&mut self.bytes, &mut self.fuel)
     }
     pub(super) fn handler(&mut self, op: Op, pending: Flow) -> Exec {
@@ -244,15 +365,65 @@ impl Vm {
         self.frames.push(std::mem::take(&mut self.frame));
         Ok(())
     }
-    pub(super) fn call(&mut self, chunk: &Chunk) -> Exec {
-        self.invoke(chunk, false)
+    pub(super) fn record_method_key(
+        &mut self,
+        depth: usize,
+        slot: usize,
+        key: Value,
+        callee: Value,
+    ) -> Exec {
+        if matches!(callee.kind, Kind::Function(_) | Kind::Native(_)) {
+            return Ok(());
+        }
+        self.prune_method_keys(depth, slot);
+        if self.method_keys.len() < self.config.max_call_depth {
+            self.bytes.push(&mut self.method_keys, (depth, slot, key))?;
+        }
+        Ok(())
     }
-    pub(super) fn invoke(&mut self, chunk: &Chunk, construct: bool) -> Exec {
+
+    pub(super) fn prune_method_keys(&mut self, depth: usize, slot: usize) {
+        self.method_keys
+            .retain(|&(d, s, _)| d < depth || (d == depth && s < slot));
+    }
+
+    fn take_method_key(&mut self, depth: usize, slot: usize) -> Option<Value> {
+        let found = self
+            .method_keys
+            .iter()
+            .position(|&(d, s, _)| d == depth && s == slot)
+            .map(|i| self.method_keys[i].2);
+        self.prune_method_keys(depth, slot);
+        found
+    }
+
+    pub(super) fn rest(&mut self, i: u32) -> Exec<Value> {
+        self.frame
+            .args
+            .materialize(self, self.frame.base, i as usize)
+    }
+
+    pub(super) fn invoke(&mut self, chunk: &Chunk, mut construct: bool, argc: Option<u32>) -> Exec {
         self.fuel.consume(1)?;
-        let mut args = self.pop()?.id().ok_or_else(invalid)?;
-        let mut callee = self.pop()?;
-        let mut receiver = self.pop()?;
-        let mut construct = construct;
+        let mut args = match argc {
+            Some(n) => Args::Stack(n),
+            None => Args::Heap(self.pop()?.id().ok_or_else(invalid)?),
+        };
+        let base = self
+            .stack
+            .len()
+            .checked_sub(argc.unwrap_or(0) as usize + 2)
+            .ok_or_else(invalid)?;
+        let mut receiver = self.stack[base];
+        let mut callee = self.stack[base + 1];
+        let mut method_key = if self.method_keys.is_empty() {
+            None
+        } else {
+            self.take_method_key(self.frames.len(), base + 1)
+        };
+        if argc.is_none() {
+            self.stack.truncate(base);
+        }
         let mut depth = self.frames.len();
         loop {
             self.fuel.consume(1)?;
@@ -264,60 +435,58 @@ impl Vm {
             depth += 1;
             match callee.kind {
                 Kind::Native(Native::Promise) if construct => {
-                    let executor = self
-                        .heap
-                        .array(args)?
-                        .first()
-                        .copied()
-                        .unwrap_or(Value::UNDEFINED);
+                    let executor = args.first(self)?;
                     if !matches!(executor.kind, Kind::Function(_) | Kind::Native(_)) {
                         return Err(exception("TypeError", "Promise executor must be callable"));
                     }
                     // A synthetic caller ignores the executor's return and
                     // handles its throw without unwinding the surrounding JS.
                     let out = self.promise()?;
-                    let argv = self.array()?;
-                    for n in [
-                        Native::PromiseResolve(out, 0),
-                        Native::PromiseReject(out, 0),
-                    ] {
-                        self.append(argv, Value::new(Kind::Native(n)))?;
-                    }
+                    self.stack.truncate(base);
                     self.save_frame()?;
                     self.frame = Frame {
                         executor: Some((out, 0)),
-                        base: self.stack.len(),
+                        base,
                         ..Frame::default()
                     };
                     callee = executor;
                     receiver = Value::UNDEFINED;
-                    args = argv.id().ok_or_else(invalid)?;
+                    self.push(receiver)?;
+                    self.push(callee)?;
+                    self.push(Value::new(Kind::Native(Native::PromiseResolve(out, 0))))?;
+                    self.push(Value::new(Kind::Native(Native::PromiseReject(out, 0))))?;
+                    args = Args::Stack(2);
                     construct = false;
                 }
                 Kind::Function(id) if let Cell::Bound(bound) = self.heap.get(id)? => {
-                    let crate::arena::BoundData { target, receiver: this, args: prefix } = **bound;
+                    let crate::arena::BoundData {
+                        target,
+                        receiver: this,
+                        args: prefix,
+                    } = **bound;
                     let argv = self.array()?;
                     self.extend(argv, prefix, 0)?;
-                    self.extend(argv, args, 0)?;
-                    args = argv.id().ok_or_else(invalid)?;
+                    args.append_to(self, argv, self.stack.len(), 0)?;
+                    self.stack.truncate(base);
+                    args = Args::Heap(argv.id().ok_or_else(invalid)?);
                     callee = target;
                     receiver = this;
+                    method_key = None;
                 }
                 Kind::Native(Native::Builtin(
-                    name @ ("Function.call" | "Function.apply" | "Function.bind"),
+                    name @ (Bi::FunctionCall | Bi::FunctionApply | Bi::FunctionBind),
                 )) => {
                     callee = receiver;
-                    receiver = self
-                        .heap
-                        .array(args)?
-                        .first()
-                        .copied()
-                        .unwrap_or(Value::UNDEFINED);
+                    method_key = None;
+                    receiver = args.first(self)?;
+                    if name == Bi::FunctionCall {
+                        args = Args::Stack(args.forward(self, base, receiver, callee)?);
+                        continue;
+                    }
                     let argv = self.array()?;
-                    if name == "Function.apply" {
-                        let list = self
-                            .heap
-                            .array(args)?
+                    if name == Bi::FunctionApply {
+                        let list = args
+                            .values(self)?
                             .get(1)
                             .copied()
                             .unwrap_or(Value::UNDEFINED);
@@ -328,7 +497,7 @@ impl Vm {
                                     "apply expects an array-like object",
                                 ));
                             }
-                            let length = self.get(list, Value::new(Kind::Static("length")))?;
+                            let length = self.get(list, Value::atom(Atom::Length))?;
                             let len = self.number(length)? as usize;
                             for i in 0..len {
                                 self.fuel.consume(1)?;
@@ -337,16 +506,18 @@ impl Vm {
                             }
                         }
                     } else {
-                        self.extend(argv, args, 1)?;
+                        args.append_to(self, argv, self.stack.len(), 1)?;
                     }
-                    args = argv.id().ok_or_else(invalid)?;
-                    if name == "Function.bind" {
+                    self.stack.truncate(base);
+                    let id = argv.id().ok_or_else(invalid)?;
+                    args = Args::Heap(id);
+                    if name == Bi::FunctionBind {
                         use crate::arena::BoundData;
                         self.bytes.try_alloc(size_of::<BoundData>())?;
                         let bound = self.alloc(Cell::Bound(Box::new(BoundData {
                             target: callee,
                             receiver,
-                            args,
+                            args: id,
                         })))?;
                         let label = callee
                             .label
@@ -369,79 +540,26 @@ impl Vm {
                     return Err(invalid());
                 };
                 let f = chunk.functions.get(template as usize).ok_or_else(invalid)?;
-                let frame = Frame {
+                let output = if f.asynchronous {
+                    Some(self.promise()?)
+                } else {
+                    None
+                };
+                self.save_frame()?;
+                self.frame = Frame {
                     pc: f.entry,
-                    driver: None,
-                    output: if f.asynchronous {
-                        Some(self.promise()?)
-                    } else {
-                        None
-                    },
-                    callback: None,
-                    executor: None,
+                    output,
                     env,
-                    args: Some(args),
+                    args,
                     callee,
                     base: self.stack.len(),
                     receiver: if f.arrow { lexical } else { receiver },
+                    ..Frame::default()
                 };
-                self.save_frame()?;
-                self.frame = frame;
                 Ok(())
             }
-            Kind::Native(Native::Define) => {
-                let value = self.define(chunk, args)?;
-                self.push(value)
-            }
-            #[cfg(feature = "indirect-eval")]
-            Kind::Native(Native::Eval) => {
-                if !self.config.allow_eval {
-                    return Err(exception("ReferenceError", "eval is not defined"));
-                }
-                let v = self
-                    .heap
-                    .array(args)?
-                    .first()
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
-                if v.string() {
-                    self.session.eval = Some(v);
-                    Ok(())
-                } else {
-                    self.push(v)
-                }
-            }
-            Kind::Native(n) => {
-                if let Native::Builtin(name) = n {
-                    if !construct && name == "Date" {
-                        let v = self.date_call_as_function()?;
-                        return self.push(v);
-                    }
-                    if !construct
-                        && matches!(
-                            name,
-                            "Map"
-                                | "Set"
-                                | "URL"
-                                | "URLSearchParams"
-                                | "Uint8Array"
-                                | "TextEncoder"
-                                | "TextDecoder"
-                        )
-                    {
-                        return Err(exception("TypeError", "constructor requires new"));
-                    }
-                    if self.start_callback(name, receiver, args)? {
-                        return Ok(());
-                    }
-                }
-                let v = self.native(chunk, n, receiver, args)?;
-                self.push(v)
-            }
-            other => Err(exception(
-                "TypeError",
-                not_a_function_message(other, receiver.kind),
-            )),
+            Kind::Native(n) => self.invoke_native(chunk, n, receiver, args, construct, base),
+            other => Err(self.not_a_function_error(callee, other, receiver, method_key)?),
         }
     }
     pub(super) fn unwind(&mut self, chunk: &Chunk, mut flow: Flow) -> Exec<Option<StepResult>> {
@@ -453,6 +571,7 @@ impl Vm {
                 self.handlers.pop();
                 self.frame.env = h.env;
                 self.stack.truncate(h.base);
+                self.prune_method_keys(self.frames.len(), self.stack.len());
                 match (h.op, flow) {
                     (Op::Catch(pc), Flow::Throw(v)) => {
                         self.frame.pc = pc;
@@ -492,7 +611,8 @@ impl Vm {
                 if reply.rejected {
                     self.resolve_once(out, token, reply)?;
                 }
-                self.stack.truncate(self.frame.base);
+                self.stack.truncate(self.frame.start());
+                self.prune_method_keys(self.frames.len(), self.stack.len());
                 self.restore_caller(Value::new(Kind::Promise(out)))?;
                 return Ok(None);
             }
@@ -507,8 +627,9 @@ impl Vm {
             match flow {
                 Flow::Return(v) => {
                     if let Some(caller) = self.frames.pop() {
-                        self.stack.truncate(self.frame.base);
+                        self.stack.truncate(self.frame.start());
                         self.frame = caller;
+                        self.prune_method_keys(self.frames.len(), self.stack.len());
                         self.push(v)?;
                         return Ok(None);
                     }
@@ -525,12 +646,97 @@ impl Vm {
                     {
                         return self.failure(chunk, v).map(Some);
                     }
-                    self.stack.truncate(self.frame.base);
+                    self.stack.truncate(self.frame.start());
                     self.frame = self.frames.pop().ok_or_else(invalid)?;
+                    self.prune_method_keys(self.frames.len(), self.stack.len());
                 }
                 _ => return Err(invalid()),
             }
         }
+    }
+}
+
+impl Vm {
+    fn not_a_function_error(
+        &mut self,
+        callee: Value,
+        callee_kind: Kind,
+        receiver: Value,
+        method_key: Option<Value>,
+    ) -> Exec<VmError> {
+        if let Some(key) = method_key
+            && key.string()
+        {
+            let raw = self.heap.text(key)?;
+            let name = &raw[..raw.floor_char_boundary(64)];
+            self.fuel.consume(name.len() as u64)?;
+            let label = callee.label.join(receiver.label).join(key.label);
+            let on = receiver_kind_name(receiver.kind);
+            let message = if matches!(
+                callee_kind,
+                Kind::Undefined | Kind::Hole | Kind::Uninitialized
+            ) {
+                if let Some(on) = on {
+                    format!("undefined is not a function (missing property '{name}' on {on})")
+                } else {
+                    format!("undefined is not a function (missing property '{name}')")
+                }
+            } else {
+                let kind_name = non_callable_kind_name(callee_kind);
+                if let Some(on) = on {
+                    format!("{kind_name} is not a function (property '{name}' on {on})")
+                } else {
+                    format!("{kind_name} is not a function (property '{name}')")
+                }
+            };
+            return Ok(exception_owned("TypeError", message, label));
+        }
+        let message = not_a_function_message(callee_kind, receiver.kind);
+        let label = callee.label.join(receiver.label);
+        Ok(VmError::Exception {
+            kind: "TypeError",
+            message: Cow::Borrowed(message),
+            label,
+        })
+    }
+}
+
+fn receiver_kind_name(receiver: Kind) -> Option<&'static str> {
+    Some(match receiver {
+        Kind::Object(_) => "object",
+        Kind::Array(_) => "array",
+        Kind::Static(_) | Kind::Text(_) => "string",
+        Kind::Number(_) => "number",
+        Kind::Bool(_) => "boolean",
+        Kind::Promise(_) => "promise",
+        Kind::Map(_) => "Map",
+        Kind::Set(_) => "Set",
+        Kind::RegExp(_) => "RegExp",
+        Kind::Date(_) => "Date",
+        Kind::Url(_) => "URL",
+        Kind::UrlSearchParams(_) => "URLSearchParams",
+        Kind::Uint8Array(_) => "Uint8Array",
+        _ => return None,
+    })
+}
+
+fn non_callable_kind_name(callee: Kind) -> &'static str {
+    match callee {
+        Kind::Null => "null",
+        Kind::Bool(_) => "boolean",
+        Kind::Number(_) => "number",
+        Kind::Static(_) | Kind::Text(_) => "string",
+        Kind::Array(_) => "array",
+        Kind::Object(_) => "object",
+        Kind::Promise(_) => "promise",
+        Kind::Map(_) => "Map",
+        Kind::Set(_) => "Set",
+        Kind::RegExp(_) => "RegExp",
+        Kind::Date(_) => "Date",
+        Kind::Url(_) => "URL",
+        Kind::UrlSearchParams(_) => "URLSearchParams",
+        Kind::Uint8Array(_) => "Uint8Array",
+        _ => "value",
     }
 }
 

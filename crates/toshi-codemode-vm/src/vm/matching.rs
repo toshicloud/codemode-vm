@@ -63,6 +63,14 @@ fn syntax(pattern: &str, flags: &str, e: VmError, label: Label) -> VmError {
     }
 }
 
+fn push_hex(out: &mut String, value: u32, digits: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..digits).rev() {
+        let nibble = ((value >> (shift * 4)) & 0xf) as usize;
+        out.push(char::from(HEX[nibble]));
+    }
+}
+
 fn arguments(args: &[Value]) -> (Value, Value) {
     (
         args.first().copied().unwrap_or(Value::UNDEFINED),
@@ -82,22 +90,27 @@ pub(super) fn fields(heap: &Arena, obj: Value) -> Exec<(Value, Value, Value)> {
 
 impl Vm {
     pub(super) fn matching_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
-        let method = if obj.string() {
+        let method = if matches!(obj.kind, Kind::Native(Native::Builtin(Bi::RegExp))) {
             match key {
-                "match" => "String.match",
-                "matchAll" => "String.matchAll",
-                "search" => "String.search",
-                "split" => "String.split",
-                "replace" => "String.replace",
-                "replaceAll" => "String.replaceAll",
+                "escape" => Bi::RegExpEscape,
+                _ => return Ok(None),
+            }
+        } else if obj.string() {
+            match key {
+                "match" => Bi::StringMatch,
+                "matchAll" => Bi::StringMatchAll,
+                "search" => Bi::StringSearch,
+                "split" => Bi::StringSplit,
+                "replace" => Bi::StringReplace,
+                "replaceAll" => Bi::StringReplaceAll,
                 _ => return Ok(None),
             }
         } else if matches!(obj.kind, Kind::RegExp(_)) {
             let (source, flags, last) = fields(&self.heap, obj)?;
             match key {
-                "exec" => "RegExp.exec",
-                "test" => "RegExp.test",
-                "toString" => "RegExp.toString",
+                "exec" => Bi::RegExpExec,
+                "test" => Bi::RegExpTest,
+                "toString" => Bi::RegExpToString,
                 "source" => return self.escaped_source(source).map(Some),
                 "flags" => return Ok(Some(flags)),
                 "lastIndex" => return Ok(Some(last)),
@@ -137,10 +150,74 @@ impl Vm {
         Ok(true)
     }
 
+    fn regexp_escape(&mut self, input: Value) -> Exec<Value> {
+        if !input.string() {
+            return Err(exception("TypeError", "RegExp.escape requires a string"));
+        }
+        let label = self.heap.label(input)?;
+        let mut out = String::new();
+        {
+            let raw = self.heap.text(input)?;
+            self.fuel.consume_bytes(raw.len())?;
+            let mut first = true;
+            for c in raw.chars() {
+                self.fuel.consume(1)?;
+                let leading = first;
+                first = false;
+                let cp = c as u32;
+                if matches!(
+                    c,
+                    '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}'
+                        | '|' | '/'
+                ) {
+                    self.bytes.grow_string(&mut out, 2)?;
+                    out.push('\\');
+                    out.push(c);
+                } else if matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r') {
+                    self.bytes.grow_string(&mut out, 2)?;
+                    out.push('\\');
+                    out.push(match c {
+                        '\t' => 't',
+                        '\n' => 'n',
+                        '\u{b}' => 'v',
+                        '\u{c}' => 'f',
+                        _ => 'r',
+                    });
+                } else if c.is_ascii_alphanumeric() && leading {
+                    self.bytes.grow_string(&mut out, 4)?;
+                    out.push_str("\\x");
+                    push_hex(&mut out, cp, 2);
+                } else if c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()) {
+                    if cp <= 0xff {
+                        self.bytes.grow_string(&mut out, 4)?;
+                        out.push_str("\\x");
+                        push_hex(&mut out, cp, 2);
+                    } else {
+                        self.bytes.grow_string(&mut out, 6)?;
+                        out.push_str("\\u");
+                        push_hex(&mut out, cp, 4);
+                    }
+                } else if matches!(
+                    c,
+                    '!' | '"' | '#' | '%' | '&' | '\'' | ',' | '-' | ':' | ';' | '<' | '=' | '>'
+                        | '@' | '`' | '~'
+                ) {
+                    self.bytes.grow_string(&mut out, 4)?;
+                    out.push_str("\\x");
+                    push_hex(&mut out, cp, 2);
+                } else {
+                    self.bytes.grow_string(&mut out, c.len_utf8())?;
+                    out.push(c);
+                }
+            }
+        }
+        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+    }
+
     fn escaped_source(&mut self, source: Value) -> Exec<Value> {
         let raw = self.heap.text(source)?;
         if raw.is_empty() {
-            return Ok(Value::new(Kind::Static("(?:)")).tagged(source.label));
+            return Ok(Value::atom(Atom::EmptyPattern).tagged(source.label));
         }
         self.fuel.consume(raw.len() as u64)?;
         if !raw.contains(['/', '\n', '\r', '\u{2028}', '\u{2029}']) {
@@ -226,7 +303,7 @@ impl Vm {
     }
 
     fn new_regexp(&mut self, pattern: Value, flags: Value) -> Exec<Value> {
-        let empty = Value::new(Kind::Static(""));
+        let empty = Value::atom(Atom::Empty);
         let (source, inherited) = match pattern.kind {
             Kind::RegExp(_) => {
                 let (s, f, _) = fields(&self.heap, pattern)?;
@@ -260,27 +337,23 @@ impl Vm {
             .tagged(source.label.join(flags.label)))
     }
 
-    pub(super) fn matching_call(
-        &mut self,
-        method: &'static str,
-        receiver: Value,
-        args: Id,
-    ) -> Exec<Value> {
-        let (a, b) = arguments(self.heap.array(args)?);
+    pub(super) fn matching_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
+        let (a, b) = arguments(args.values(self)?);
         match method {
-            "RegExp" => self.new_regexp(a, b),
-            "RegExp.toString" => self.regexp_string(receiver),
-            "RegExp.test" | "RegExp.exec" => {
+            Bi::RegExp => self.new_regexp(a, b),
+            Bi::RegExpEscape => self.regexp_escape(a),
+            Bi::RegExpToString => self.regexp_string(receiver),
+            Bi::RegExpTest | Bi::RegExpExec => {
                 let input = self.stringify(a)?;
                 self.run_match(method, input, receiver)
             }
-            "String.match" | "String.matchAll" | "String.search" => {
+            Bi::StringMatch | Bi::StringMatchAll | Bi::StringSearch => {
                 let input = self.match_input(receiver)?;
                 let pattern = if matches!(a.kind, Kind::RegExp(_)) {
                     a
                 } else {
-                    let flags = if method == "String.matchAll" {
-                        Value::new(Kind::Static("g"))
+                    let flags = if method == Bi::StringMatchAll {
+                        Value::atom(Atom::G)
                     } else {
                         Value::UNDEFINED
                     };
@@ -288,8 +361,8 @@ impl Vm {
                 };
                 self.run_match(method, input, pattern)
             }
-            "String.split" => self.match_split(receiver, a, b),
-            "String.replace" | "String.replaceAll" => self.replace_text(method, receiver, a, b),
+            Bi::StringSplit => self.match_split(receiver, a, b),
+            Bi::StringReplace | Bi::StringReplaceAll => self.replace_text(method, receiver, a, b),
             _ => Err(invalid()),
         }
     }
@@ -352,11 +425,11 @@ impl Vm {
         Ok(groups)
     }
 
-    fn run_match(&mut self, method: &str, input: Value, pattern: Value) -> Exec<Value> {
+    fn run_match(&mut self, method: Bi, input: Value, pattern: Value) -> Exec<Value> {
         let mut scan = Scan::new(self, method, input, pattern)?;
         let input = scan.input;
-        let all = method == "String.matchAll";
-        let global = method == "String.match" && scan.global;
+        let all = method == Bi::StringMatchAll;
+        let global = method == Bi::StringMatch && scan.global;
         let mut out = if all {
             self.array()?
         } else {
@@ -364,8 +437,8 @@ impl Vm {
         };
         while let Some(hit) = scan.next(self)? {
             match method {
-                "RegExp.test" => out = Value::new(Kind::Bool(true)),
-                "String.search" => out = scan.index(self, hit.start)?,
+                Bi::RegExpTest => out = Value::new(Kind::Bool(true)),
+                Bi::StringSearch => out = scan.index(self, hit.start)?,
                 _ if global => {
                     if out.kind == Kind::Null {
                         out = self.array()?
@@ -390,8 +463,8 @@ impl Vm {
         }
         if out.kind == Kind::Null {
             out = match method {
-                "RegExp.test" => Value::new(Kind::Bool(false)),
-                "String.search" => Value::number(-1.),
+                Bi::RegExpTest => Value::new(Kind::Bool(false)),
+                Bi::StringSearch => Value::number(-1.),
                 _ => out,
             };
         }
@@ -413,7 +486,7 @@ impl Vm {
             self.append(out, input)?;
             return Ok(out);
         }
-        let mut scan = Scan::new(self, "String.split", input, separator)?;
+        let mut scan = Scan::new(self, Bi::StringSplit, input, separator)?;
         let input = scan.input;
         if let Some(lit) = scan.literal
             && self.heap.text(lit)?.is_empty()

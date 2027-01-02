@@ -56,11 +56,28 @@ impl Vm {
         Ok(())
     }
 
-    pub(super) fn error_stack(
+    pub(super) fn capture_call_site(&mut self, chunk: &Chunk) -> Exec<String> {
+        let mut out = String::new();
+        for frame in std::iter::once(&self.frame)
+            .chain(self.frames.iter().rev())
+            .take(STOP_FRAMES)
+        {
+            let (name, loc) = site(&self.heap, chunk, frame)?;
+            let name = &name[..name.floor_char_boundary(STOP_NAME_BYTES)];
+            self.fuel.consume(1 + name.len() as u64)?;
+            self.bytes.grow_string(&mut out, 5)?;
+            out.push_str("\n    ");
+            append_site(&mut self.bytes, &mut out, name, loc)?;
+        }
+        Ok(out)
+    }
+
+    pub(super) fn error_stack_with_site(
         &mut self,
         chunk: Option<&Chunk>,
         kind: &str,
         message: Value,
+        call_site: Option<&str>,
     ) -> Exec<Value> {
         let text = self.heap.text(message)?;
         self.fuel.consume((kind.len() + text.len()) as u64)?;
@@ -72,7 +89,8 @@ impl Vm {
             stack.push_str(": ");
             stack.push_str(text);
         }
-        // Host rejections arrive between slices, outside a guest call.
+        // Host rejections arrive between slices, outside a guest call; use the
+        // call site captured when the tool was dispatched when available.
         if let Some(chunk) = chunk {
             for frame in std::iter::once(&self.frame).chain(self.frames.iter().rev()) {
                 let (name, loc) = site(&self.heap, chunk, frame)?;
@@ -81,6 +99,10 @@ impl Vm {
                 stack.push_str("\n    ");
                 append_site(&mut self.bytes, &mut stack, name, loc)?;
             }
+        } else if let Some(site_text) = call_site {
+            self.fuel.consume(site_text.len() as u64)?;
+            self.bytes.grow_string(&mut stack, site_text.len())?;
+            stack.push_str(site_text);
         }
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(stack))?)).tagged(message.label))
     }
@@ -109,6 +131,31 @@ impl Vm {
         {
             write!(message, "not implemented: {what}").map_err(|_| invalid())?;
             ("TypeError", None)
+        } else if let VmError::Runtime(ref rt) = cause {
+            let kind_end = rt.kind.floor_char_boundary(STOP_NAME_BYTES);
+            let msg_end = rt.message.floor_char_boundary(160);
+            message.push_str(&rt.message[..msg_end]);
+            let kind = self.bytes.copy(&rt.kind[..kind_end])?;
+            let mut error = RuntimeError::new(kind, message);
+            let frames = std::iter::once(&self.frame)
+                .chain(self.frames.iter().rev())
+                .take(STOP_FRAMES);
+            self.bytes
+                .grow_vec(&mut error.stack, frames.clone().count())?;
+            for frame in frames {
+                let (name, loc) = site(&self.heap, chunk, frame)?;
+                let name = &name[..name.floor_char_boundary(STOP_NAME_BYTES)];
+                let mut line = String::new();
+                append_site(&mut self.bytes, &mut line, name, loc)?;
+                error.stack.push(line);
+            }
+            return Ok(FailureReport {
+                error,
+                resource_error: Some(cause),
+                console: std::mem::take(&mut self.console),
+                drain: DrainReport::default(),
+                fuel_consumed: self.fuel.consumed(),
+            });
         } else {
             message.push_str("execution stopped");
             ("ExecutionError", None)

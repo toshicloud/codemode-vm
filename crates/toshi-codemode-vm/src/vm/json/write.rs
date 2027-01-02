@@ -4,7 +4,7 @@ pub(super) fn gap(vm: &mut Vm, space: Value) -> Exec<Value> {
     let mut buf = [0; 40];
     let mut n = 0;
     match space.kind {
-        Kind::Number(width) => {
+        Kind::Number(Num(width)) => {
             n = (width as usize).min(10);
             buf.fill(b' ');
         }
@@ -71,7 +71,7 @@ pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
     if filter.kind != Kind::Undefined {
         return Ok(filter);
     }
-    let Cell::Object(fields, _) = vm.heap.get(id)? else {
+    let Cell::Object(fields, _, _) = vm.heap.get(id)? else {
         return Err(invalid());
     };
     let mut keys = Vec::new();
@@ -189,7 +189,9 @@ impl Writer {
     pub fn value(&mut self, vm: &mut Vm, v: Value) -> Exec {
         match v.kind {
             Kind::Static(_) | Kind::Text(_) => self.quote(vm, v),
-            Kind::Number(n) if n.is_finite() => self.push(vm, zmij_ecma::Buffer::new().format(n)),
+            Kind::Number(n) if n.0.is_finite() => {
+                self.push(vm, zmij_ecma::Buffer::new().format(n.0))
+            }
             Kind::Bool(true) => self.push(vm, "true"),
             Kind::Bool(false) => self.push(vm, "false"),
             Kind::Object(_) | Kind::Uint8Array(_) => self.push(vm, "{"),

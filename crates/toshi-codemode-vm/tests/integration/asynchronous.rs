@@ -447,6 +447,76 @@ fn record_snapshots_false_releases_sequential_tool_replies() {
 }
 
 #[test]
+fn deferred_with_resolvers_race_cancels_nested_host_call() {
+    let mut vm = load(
+        r#"
+        const a = Promise.withResolvers();
+        const b = Promise.withResolvers();
+        const winner = tools.write("w");
+        const race = Promise.race([a.promise, winner]);
+        a.resolve(b.promise);
+        b.resolve(tools.read("r"));
+        return race;
+        "#,
+    );
+    let batch = wait(&mut vm);
+    assert_eq!(batch.to_dispatch.len(), 2);
+    let winner = batch.to_dispatch[0].id;
+    let nested_read = batch.to_dispatch[1].id;
+    vm.resume(winner, json!("ok"), Label::TRUSTED_LOCAL)
+        .unwrap();
+    let cancel = wait(&mut vm);
+    assert_eq!(cancel.to_cancel, [nested_read]);
+    assert_eq!(value(&mut vm), json!("ok"));
+}
+
+#[test]
+fn async_fanout_and_sequential_scale_linearly() {
+    let fanout_fuel = |n: usize| {
+        let mut vm = load(&format!(
+            "const calls = []; for (let i = 0; i < {n}; i++) calls.push(tools.read({{i}})); return await Promise.all(calls);"
+        ));
+        let batch = wait(&mut vm);
+        assert_eq!(batch.to_dispatch.len(), n);
+        for (i, call) in batch.to_dispatch.into_iter().enumerate() {
+            vm.resume(call.id, json!(i), Label::TRUSTED_LOCAL).unwrap();
+        }
+        let StepResult::Completed(out) = drive(&mut vm) else {
+            panic!("expected completion for fanout {n}");
+        };
+        assert_eq!(out.value, json!((0..n).collect::<Vec<_>>()));
+        out.fuel_consumed
+    };
+    let (f50, f500) = (fanout_fuel(50), fanout_fuel(500));
+    assert!(
+        f500 < f50 * 14,
+        "fanout fuel grew super-linearly: 50={f50}, 500={f500}"
+    );
+
+    let seq_fuel = |n: usize| {
+        let mut vm = load(&format!(
+            "const out = []; for (let i = 0; i < {n}; i++) out.push(await tools.read({{i}})); return out;"
+        ));
+        for i in 0..n {
+            let batch = wait(&mut vm);
+            assert_eq!(batch.to_dispatch.len(), 1);
+            vm.resume(batch.to_dispatch[0].id, json!(i), Label::TRUSTED_LOCAL)
+                .unwrap();
+        }
+        let StepResult::Completed(out) = drive(&mut vm) else {
+            panic!("expected completion for sequential {n}");
+        };
+        assert_eq!(out.value, json!((0..n).collect::<Vec<_>>()));
+        out.fuel_consumed
+    };
+    let (s50, s500) = (seq_fuel(50), seq_fuel(500));
+    assert!(
+        s500 < s50 * 14,
+        "sequential fuel grew super-linearly: 50={s50}, 500={s500}"
+    );
+}
+
+#[test]
 fn promise_with_resolvers_settles_once() {
     let mut vm = load(
         r#"

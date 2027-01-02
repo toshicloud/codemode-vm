@@ -1,5 +1,7 @@
 //! Promise resolution never invokes user code inline. Every reaction runs as
 //! a FIFO job, even when its input is already settled.
+use std::num::NonZeroUsize;
+
 use super::tasks::{Action, Reaction, Reply};
 use super::*;
 use crate::{CallDisposition, CallId};
@@ -14,24 +16,50 @@ pub(crate) struct Promise {
     pub(super) result: Option<Reply>,
     pub(super) observed: bool,
     resolving: bool,
+    // True once this promise directly wraps a host call or links a host dependency.
+    pub(super) has_host: bool,
+    // Scratch membership flag for O(V + E) call-graph walks.
+    visited: bool,
     // Active resolver-pair token and provenance for thenable assimilation.
     token: u32,
     pair_label: Label,
     pub(super) host: Option<CallId>,
+    // Position + 1 in Tasks::waiter_promises while waiters is non-empty.
+    waiter_slot: Option<NonZeroUsize>,
     // A chain or aggregate keeps links to its dependencies until settlement
     // so shutdown can distinguish awaited calls from floating mutations.
     pub(super) sources: Vec<Id>,
+    pub(super) waiters: Vec<Action>,
     pub(super) group: Option<Group>,
 }
 
 #[derive(Debug)]
 pub(super) struct Group {
-    values: Value,
-    remaining: usize,
-    method: &'static str,
+    pub(super) values: Value,
+    pub(super) remaining: usize,
+    pub(super) method: PromiseMethod,
+    pub(super) from_async: Option<FromAsync>,
 }
 
-fn callable(v: Value) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FromAsyncStage {
+    Start,
+    Item,
+    Mapped,
+}
+
+#[derive(Debug)]
+pub(super) struct FromAsync {
+    pub(super) input: Value,
+    pub(super) callback: Value,
+    pub(super) this: Value,
+    pub(super) current: Value,
+    pub(super) index: usize,
+    pub(super) stage: FromAsyncStage,
+    pub(super) label: Label,
+}
+
+pub(super) fn callable(v: Value) -> bool {
     matches!(v.kind, Kind::Function(_) | Kind::Native(_))
 }
 fn object_like(kind: Kind) -> bool {
@@ -55,7 +83,7 @@ fn object_like(kind: Kind) -> bool {
 
 impl Promise {
     pub(crate) fn bytes(&self) -> usize {
-        self.sources.capacity() * size_of::<Id>()
+        self.sources.capacity() * size_of::<Id>() + self.waiters.capacity() * size_of::<Action>()
     }
     pub(crate) fn edges(&self, i: usize) -> Option<[Option<Id>; 2]> {
         if i == 0 {
@@ -64,7 +92,22 @@ impl Promise {
                 self.group.as_ref().and_then(|g| g.values.id()),
             ]);
         }
-        Some([Some(*self.sources.get(i - 1)?), None])
+        let cursor = if let Some(state) = self.group.as_ref().and_then(|g| g.from_async.as_ref()) {
+            match i {
+                1 => return Some([state.input.id(), state.callback.id()]),
+                2 => return Some([state.this.id(), state.current.id()]),
+                _ => 3,
+            }
+        } else {
+            1
+        };
+        let i = i - cursor;
+        if let Some(&source) = self.sources.get(i) {
+            return Some([Some(source), None]);
+        }
+        let wi = i - self.sources.len();
+        let &action = self.waiters.get(wi / 2)?;
+        Some(action.edge_pair(wi % 2))
     }
 }
 
@@ -86,13 +129,62 @@ impl Vm {
         }
     }
     pub(super) fn link(&mut self, out: Id, source: Id) -> Exec {
+        let source_has_host = self.state_of(source)?.has_host;
         let Cell::Promise(p) = self.heap.get_mut(out)? else {
             return Err(invalid());
         };
-        self.bytes.push(&mut p.sources, source)
+        self.bytes.push(&mut p.sources, source)?;
+        if source_has_host {
+            self.mark_has_host(out)?;
+        }
+        Ok(())
+    }
+    fn mark_has_host(&mut self, root: Id) -> Exec {
+        let p = self.state_mut(root)?;
+        if p.has_host {
+            return Ok(());
+        }
+        p.has_host = true;
+        if p.waiters.is_empty() {
+            return Ok(());
+        }
+        let mut work = Vec::new();
+        let result = (|| {
+            self.bytes.push(&mut work, root)?;
+            let mut i = 0;
+            while let Some(&id) = work.get(i) {
+                self.fuel.consume(1)?;
+                i += 1;
+                let waiter_count = self.state_of(id)?.waiters.len();
+                for wi in 0..waiter_count {
+                    self.fuel.consume(1)?;
+                    if let Some(target) = self.state_of(id)?.waiters[wi].target_promise() {
+                        let tp = self.state_mut(target)?;
+                        if !tp.has_host {
+                            tp.has_host = true;
+                            if !tp.waiters.is_empty() {
+                                self.bytes.push(&mut work, target)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.bytes.release(work.capacity() * size_of::<Id>());
+        result
     }
     pub(super) fn observe(&mut self, id: Id) -> Exec {
-        self.state_mut(id)?.observed = true;
+        let p = self.state_mut(id)?;
+        p.observed = true;
+        if !p.has_host {
+            return Ok(());
+        }
+        if let Some(call) = p.host
+            && p.sources.is_empty()
+        {
+            return self.nursery.mark_awaited(call);
+        }
         self.visit_calls(CallRoots::Promise(id), |vm, call| {
             vm.nursery.mark_awaited(call)
         })
@@ -117,9 +209,27 @@ impl Vm {
         })
     }
 
+    fn mark_visit(&mut self, id: Id, work: &mut Vec<Id>) -> Exec {
+        let p = self.state_mut(id)?;
+        if p.visited {
+            return Ok(());
+        }
+        p.visited = true;
+        if let Err(err) = self.bytes.push(work, id) {
+            self.state_mut(id)?.visited = false;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn visit_calls(&mut self, roots: CallRoots, f: impl FnMut(&mut Vm, CallId) -> Exec) -> Exec {
         let mut work = Vec::new();
         let result = self.walk_calls(roots, &mut work, f);
+        for &id in &work {
+            if let Ok(p) = self.state_mut(id) {
+                p.visited = false;
+            }
+        }
         self.bytes.release(work.capacity() * size_of::<Id>());
         result
     }
@@ -134,23 +244,51 @@ impl Vm {
         // Stop at that group even when reached through another promise.
         let skip = match roots {
             CallRoots::Promise(id) => {
-                self.bytes.push(work, id)?;
+                self.mark_visit(id, work)?;
                 None
             }
             CallRoots::OtherConsumers(out) => {
-                for reaction in self.heap.tasks.reactions() {
+                for i in 0..self.heap.tasks.waiter_promises.len() {
                     self.fuel.consume(1)?;
-                    if let Action::Member { out: group, .. } = reaction.action
+                    let source = self.heap.tasks.waiter_promises[i];
+                    if !self.state_of(source)?.has_host {
+                        continue;
+                    }
+                    let waiter_count = self.state_of(source)?.waiters.len();
+                    for wi in 0..waiter_count {
+                        self.fuel.consume(1)?;
+                        let action = self.state_of(source)?.waiters[wi];
+                        if let Action::Member { out: group, .. } | Action::FromAsync { out: group } =
+                            action
+                            && (group == out || self.state_of(group)?.result.is_some())
+                        {
+                            continue;
+                        }
+                        self.mark_visit(source, work)?;
+                        break;
+                    }
+                }
+                let head = self.heap.tasks.head;
+                let ready_len = self.heap.tasks.ready.len();
+                for i in head..ready_len {
+                    self.fuel.consume(1)?;
+                    let reaction = self.heap.tasks.ready[i].0;
+                    if !self.state_of(reaction.source)?.has_host {
+                        continue;
+                    }
+                    if let Action::Member { out: group, .. } | Action::FromAsync { out: group } =
+                        reaction.action
                         && (group == out || self.state_of(group)?.result.is_some())
                     {
                         continue;
                     }
-                    self.bytes.push(work, reaction.source)?;
+                    self.mark_visit(reaction.source, work)?;
                 }
                 if let Some(reply) = self.heap.tasks.completed
                     && let Kind::Promise(id) = reply.value.kind
+                    && self.state_of(id)?.has_host
                 {
-                    self.bytes.push(work, id)?;
+                    self.mark_visit(id, work)?;
                 }
                 Some(out)
             }
@@ -162,18 +300,22 @@ impl Vm {
             if Some(next) == skip {
                 continue;
             }
-            if let Some(call) = self.state_of(next)?.host {
+            let (host, settled, has_host, source_count) = {
+                let p = self.state_of(next)?;
+                (p.host, p.result.is_some(), p.has_host, p.sources.len())
+            };
+            if let Some(call) = host {
                 f(self, call)?;
             }
             // Settled promises retain historical links, not live dependencies.
-            if self.state_of(next)?.result.is_some() {
+            if settled || !has_host {
                 continue;
             }
-            for n in 0..self.state_of(next)?.sources.len() {
-                self.fuel.consume(work.len() as u64)?;
+            for n in 0..source_count {
+                self.fuel.consume(1)?;
                 let dependency = *self.state_of(next)?.sources.get(n).ok_or_else(invalid)?;
-                if !work.contains(&dependency) {
-                    self.bytes.push(work, dependency)?;
+                if self.state_of(dependency)?.has_host {
+                    self.mark_visit(dependency, work)?;
                 }
             }
         }
@@ -181,12 +323,25 @@ impl Vm {
     }
     pub(super) fn subscribe(&mut self, id: Id, action: Action) -> Exec {
         self.observe(id)?;
-        let reaction = Reaction { source: id, action };
         if let Some(reply) = self.state_of(id)?.result {
-            self.enqueue(reaction, reply)
-        } else {
-            self.bytes.push(&mut self.heap.tasks.waiting, reaction)
+            return self.enqueue(Reaction { source: id, action }, reply);
         }
+        let need_slot = self.state_of(id)?.waiter_slot.is_none();
+        if need_slot {
+            self.bytes
+                .grow_vec(&mut self.heap.tasks.waiter_promises, 1)?;
+        }
+        let Cell::Promise(p) = self.heap.get_mut(id)? else {
+            return Err(invalid());
+        };
+        self.bytes.push(&mut p.waiters, action)?;
+        if need_slot {
+            let pos = self.heap.tasks.waiter_promises.len();
+            self.heap.tasks.waiter_promises.push(id);
+            let slot = NonZeroUsize::new(pos.saturating_add(1)).ok_or_else(invalid)?;
+            self.state_mut(id)?.waiter_slot = Some(slot);
+        }
+        Ok(())
     }
     // Resolving with another pending promise also consumes the resolver pair.
     // A token distinguishes nested thenable jobs that adopt the same promise.
@@ -215,49 +370,44 @@ impl Vm {
                 Kind::Promise(source) => {
                     if source == id {
                         let label = self.state_of(id)?.pair_label.join(reply.value.label);
-                        let err = self.make_error(
-                            None,
-                            "TypeError",
-                            Value::new(Kind::Static("promise cannot resolve to itself")),
-                        )?;
+                        let err =
+                            self.make_error(None, "TypeError", Value::atom(Atom::SelfResolution))?;
                         reply = Reply::err(err.tagged(label));
                     } else {
                         self.link(id, source)?;
                         return self.subscribe(source, Action::Forward(id, None));
                     }
                 }
-                kind if object_like(kind) => {
-                    match self.get(reply.value, Value::new(Kind::Static("then"))) {
-                        Ok(then) => {
-                            if callable(then) {
-                                let label = self
-                                    .state_of(id)?
-                                    .pair_label
-                                    .join(self.heap.label(reply.value)?)
-                                    .join(self.heap.label(then)?);
-                                let token = self.begin_thenable(id, label)?;
-                                let action = Action::Thenable {
-                                    out: id,
-                                    value: reply.value,
-                                    then,
-                                    token,
-                                };
-                                return self.enqueue(
-                                    Reaction { source: id, action },
-                                    Reply::ok(Value::UNDEFINED),
-                                );
-                            }
+                kind if object_like(kind) => match self.get(reply.value, Value::atom(Atom::Then)) {
+                    Ok(then) => {
+                        if callable(then) {
+                            let label = self
+                                .state_of(id)?
+                                .pair_label
+                                .join(self.heap.label(reply.value)?)
+                                .join(self.heap.label(then)?);
+                            let token = self.begin_thenable(id, label)?;
+                            let action = Action::Thenable {
+                                out: id,
+                                value: reply.value,
+                                then,
+                                token,
+                            };
+                            return self.enqueue(
+                                Reaction { source: id, action },
+                                Reply::ok(Value::UNDEFINED),
+                            );
                         }
-                        Err(VmError::Exception {
-                            kind,
-                            message,
-                            label,
-                        }) => {
-                            reply = Reply::err(self.exception_reason(kind, message, label)?);
-                        }
-                        Err(e) => return Err(e),
                     }
-                }
+                    Err(VmError::Exception {
+                        kind,
+                        message,
+                        label,
+                    }) => {
+                        reply = Reply::err(self.exception_reason(kind, message, label)?);
+                    }
+                    Err(e) => return Err(e),
+                },
                 _ => {}
             }
         }
@@ -268,7 +418,7 @@ impl Vm {
         if !object_like(v.kind) {
             return Ok(None);
         }
-        match self.get(v, Value::new(Kind::Static("then"))) {
+        match self.get(v, Value::atom(Atom::Then)) {
             Ok(then) if callable(then) => {
                 let id = self.promise()?;
                 let label = self.heap.label(v)?.join(self.heap.label(then)?);
@@ -303,14 +453,14 @@ impl Vm {
         state.pair_label = label;
         Ok(state.token)
     }
-    fn exception_reason(
+    pub(super) fn exception_reason(
         &mut self,
         kind: &'static str,
         message: std::borrow::Cow<'static, str>,
         label: Label,
     ) -> Exec<Value> {
         let msg = match message {
-            std::borrow::Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
+            std::borrow::Cow::Borrowed(s) => self.text(s)?.tagged(label),
             std::borrow::Cow::Owned(s) => {
                 self.fuel.consume(s.len() as u64)?;
                 self.bytes.try_alloc(s.capacity())?;
@@ -323,49 +473,72 @@ impl Vm {
     // Pay for every queue update before publishing the result. A host call
     // must still be in flight if this runs out of memory or fuel.
     pub(super) fn prepare_settlement(&mut self, id: Id, reply: Reply) -> Exec {
-        let unobserved = reply.rejected && !self.state_of(id)?.observed;
+        let (unobserved, count) = {
+            let p = self.state_of(id)?;
+            (reply.rejected && !p.observed, p.waiters.len())
+        };
         let tasks = &mut self.heap.tasks;
         if unobserved {
             self.bytes.grow_vec(&mut tasks.rejections, 1)?;
         }
-        self.fuel.consume(tasks.waiting.len() as u64)?;
-        let count = tasks.waiting.iter().filter(|r| r.source == id).count();
         if count > 0 {
-            self.fuel.consume(tasks.waiting.len() as u64)?;
+            self.fuel.consume(count as u64)?;
             self.bytes.grow_vec(&mut tasks.ready, count)?;
         }
         Ok(())
     }
 
     pub(super) fn commit_settlement(&mut self, id: Id, reply: Reply) -> Exec {
-        let p = self.state_mut(id)?;
-        p.result = Some(reply);
-        let unobserved = reply.rejected && !p.observed;
+        let (unobserved, waiters, sources, waiter_slot) = {
+            let p = self.state_mut(id)?;
+            p.result = Some(reply);
+            (
+                reply.rejected && !p.observed,
+                std::mem::take(&mut p.waiters),
+                std::mem::take(&mut p.sources),
+                p.waiter_slot.take(),
+            )
+        };
+        let waiters_cap = waiters.capacity();
+        let sources_cap = sources.capacity();
+        if let Some(slot) = waiter_slot {
+            let pos = slot.get() - 1;
+            let moved = {
+                let list = &mut self.heap.tasks.waiter_promises;
+                list.swap_remove(pos);
+                list.get(pos).copied()
+            };
+            if let Some(moved_id) = moved {
+                self.state_mut(moved_id)?.waiter_slot = Some(slot);
+            }
+        }
         let tasks = &mut self.heap.tasks;
         if unobserved {
             tasks.rejections.push(id);
         }
-        tasks.waiting.retain(|r| {
-            if r.source != id {
-                return true;
-            }
-            tasks.ready.push((*r, reply));
-            false
-        });
+        for action in waiters {
+            tasks.ready.push((Reaction { source: id, action }, reply));
+        }
+        self.bytes
+            .release(waiters_cap * size_of::<Action>() + sources_cap * size_of::<Id>());
         Ok(())
     }
     pub(super) fn promise_method(obj: Value, name: &str) -> Value {
-        let methods: &[&'static str] = if matches!(obj.kind, Kind::Promise(_)) {
-            &["then", "catch", "finally"]
-        } else {
-            &["resolve", "reject", "all", "allSettled", "race", "any", "withResolvers"]
+        let method = match (matches!(obj.kind, Kind::Promise(_)), name) {
+            (true, "then") => PromiseMethod::Then,
+            (true, "catch") => PromiseMethod::Catch,
+            (true, "finally") => PromiseMethod::Finally,
+            (false, "resolve") => PromiseMethod::Resolve,
+            (false, "reject") => PromiseMethod::Reject,
+            (false, "all") => PromiseMethod::All,
+            (false, "allSettled") => PromiseMethod::AllSettled,
+            (false, "race") => PromiseMethod::Race,
+            (false, "any") => PromiseMethod::Any,
+            (false, "withResolvers") => PromiseMethod::WithResolvers,
+            (false, "try") => PromiseMethod::Try,
+            _ => return Value::UNDEFINED,
         };
-        methods
-            .iter()
-            .find(|m| **m == name)
-            .map_or(Value::UNDEFINED, |m| {
-                Value::new(Kind::Native(Native::PromiseMethod(m)))
-            })
+        Value::new(Kind::Native(Native::PromiseMethod(method)))
     }
     pub(super) fn as_promise(&mut self, v: Value) -> Exec<Id> {
         if let Kind::Promise(id) = v.kind {
@@ -390,19 +563,11 @@ impl Vm {
             ..Default::default()
         };
         self.heap.tasks.idle = false;
-        let args = self.array()?;
-        self.append(
-            args,
-            Value::new(Kind::Native(Native::PromiseResolve(out, token))).tagged(label),
-        )?;
-        self.append(
-            args,
-            Value::new(Kind::Native(Native::PromiseReject(out, token))).tagged(label),
-        )?;
         self.push(value)?;
         self.push(then)?;
-        self.push(args)?;
-        if let Err(e) = self.call(chunk) {
+        self.push(Value::new(Kind::Native(Native::PromiseResolve(out, token))).tagged(label))?;
+        self.push(Value::new(Kind::Native(Native::PromiseReject(out, token))).tagged(label))?;
+        if let Err(e) = self.invoke(chunk, false, Some(2)) {
             if let VmError::Exception {
                 kind,
                 message,
@@ -423,42 +588,46 @@ impl Vm {
     pub(super) fn promise_call(
         &mut self,
         chunk: &Chunk,
-        method: &'static str,
+        method: PromiseMethod,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let args = self.heap.array(args)?;
+        let args = args.values(self)?;
         let first = args.first().copied().unwrap_or(Value::UNDEFINED);
         let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-        if method == "resolve" {
+        if method == PromiseMethod::Resolve {
             return Ok(Value::new(Kind::Promise(self.as_promise(first)?)));
         }
         let out = self.promise()?;
         match method {
-            "withResolvers" => {
+            PromiseMethod::WithResolvers => {
                 let obj = self.object()?;
-                self.set(obj, Value::new(Kind::Static("promise")), Value::new(Kind::Promise(out)))?;
                 self.set(
                     obj,
-                    Value::new(Kind::Static("resolve")),
+                    Value::atom(Atom::PromiseKey),
+                    Value::new(Kind::Promise(out)),
+                )?;
+                self.set(
+                    obj,
+                    Value::atom(Atom::Resolve),
                     Value::new(Kind::Native(Native::PromiseResolve(out, 0))),
                 )?;
                 self.set(
                     obj,
-                    Value::new(Kind::Static("reject")),
+                    Value::atom(Atom::Reject),
                     Value::new(Kind::Native(Native::PromiseReject(out, 0))),
                 )?;
                 return Ok(obj);
             }
-            "reject" => self.resolve(out, Reply::err(first))?,
-            "then" | "catch" | "finally" => {
+            PromiseMethod::Reject => self.resolve(out, Reply::err(first))?,
+            PromiseMethod::Then | PromiseMethod::Catch | PromiseMethod::Finally => {
                 let Kind::Promise(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected a promise"));
                 };
                 self.link(out, id)?;
                 let (ok, err) = match method {
-                    "catch" => (Value::UNDEFINED, first),
-                    "finally" => (first, first),
+                    PromiseMethod::Catch => (Value::UNDEFINED, first),
+                    PromiseMethod::Finally => (first, first),
                     _ => (first, second),
                 };
                 self.subscribe(
@@ -467,7 +636,7 @@ impl Vm {
                         out,
                         ok,
                         err,
-                        finally: method == "finally",
+                        finally: method == PromiseMethod::Finally,
                     },
                 )?;
             }
@@ -489,7 +658,7 @@ impl Vm {
         }
         Ok(Value::new(Kind::Promise(out)))
     }
-    fn aggregate(&mut self, out: Id, method: &'static str, first: Value) -> Exec {
+    fn aggregate(&mut self, out: Id, method: PromiseMethod, first: Value) -> Exec {
         let input = self.iterable(first)?;
         let len = self.heap.array(input)?.len();
         let values = self.array()?;
@@ -497,11 +666,12 @@ impl Vm {
             values,
             remaining: len,
             method,
+            from_async: None,
         });
         if len == 0 {
             let result = match method {
-                "race" => return Ok(()),
-                "any" => self.aggregate_error(values)?,
+                PromiseMethod::Race => return Ok(()),
+                PromiseMethod::Any => self.aggregate_error(values)?,
                 _ => Reply::ok(values),
             };
             return self.resolve(out, result);
@@ -521,12 +691,8 @@ impl Vm {
         Ok(())
     }
     fn aggregate_error(&mut self, errors: Value) -> Exec<Reply> {
-        let v = self.make_error(
-            None,
-            "AggregateError",
-            Value::new(Kind::Static("All promises were rejected")),
-        )?;
-        self.set(v, Value::new(Kind::Static("errors")), errors)?;
+        let v = self.make_error(None, "AggregateError", Value::atom(Atom::AllRejected))?;
+        self.set(v, Value::atom(Atom::Errors), errors)?;
         Ok(Reply::err(v))
     }
     pub(super) fn member(&mut self, out: Id, index: usize, reply: Reply) -> Exec {
@@ -536,26 +702,22 @@ impl Vm {
         let group = self.state_mut(out)?.group.as_mut().ok_or_else(invalid)?;
         group.remaining = group.remaining.checked_sub(1).ok_or_else(invalid)?;
         let (method, values, remaining) = (group.method, group.values, group.remaining);
-        if method == "race"
-            || (method == "any" && !reply.rejected)
-            || (method == "all" && reply.rejected)
+        if method == PromiseMethod::Race
+            || (method == PromiseMethod::Any && !reply.rejected)
+            || (method == PromiseMethod::All && reply.rejected)
         {
             self.cancel_group(out)?;
             return self.resolve(out, reply);
         }
-        let value = if method == "allSettled" {
+        let value = if method == PromiseMethod::AllSettled {
             let record = self.object()?;
             let (status, key) = if reply.rejected {
-                ("rejected", "reason")
+                (Atom::Rejected, Atom::Reason)
             } else {
-                ("fulfilled", "value")
+                (Atom::Fulfilled, Atom::Value)
             };
-            self.set(
-                record,
-                Value::new(Kind::Static("status")),
-                Value::new(Kind::Static(status)),
-            )?;
-            self.set(record, Value::new(Kind::Static(key)), reply.value)?;
+            self.set(record, Value::atom(Atom::Status), Value::atom(status))?;
+            self.set(record, Value::atom(key), reply.value)?;
             record
         } else {
             reply.value
@@ -565,7 +727,7 @@ impl Vm {
         };
         *items.get_mut(index).ok_or_else(invalid)? = value;
         if remaining == 0 {
-            let result = if method == "any" {
+            let result = if method == PromiseMethod::Any {
                 self.aggregate_error(values)?
             } else {
                 Reply::ok(values)

@@ -63,7 +63,7 @@ impl Vm {
         Ok(out)
     }
 
-    fn search(&mut self, method: &str, text: Value, needle: Value, pos: usize) -> Exec<Value> {
+    fn search(&mut self, method: Bi, text: Value, needle: Value, pos: usize) -> Exec<Value> {
         let (i, split) = self.heap.seek(&mut self.fuel, text, pos)?;
         let s = self.heap.text(text)?;
         let needle = self.heap.text(needle)?;
@@ -71,17 +71,17 @@ impl Vm {
         let yes = |b| Ok(Value::new(Kind::Bool(b)));
         if needle.is_empty() {
             return match method {
-                "String.indexOf" | "String.lastIndexOf" => Ok(Value::number(pos as f64)),
+                Bi::StringIndexOf | Bi::StringLastIndexOf => Ok(Value::number(pos as f64)),
                 _ => yes(true),
             };
         }
         // Count from the known position to the match, not from the start.
         let index = match method {
-            "String.endsWith" => {
+            Bi::StringEndsWith => {
                 let prefix = s.get(..i).ok_or_else(invalid)?;
                 return yes(!split && prefix.ends_with(needle));
             }
-            "String.lastIndexOf" => {
+            Bi::StringLastIndexOf => {
                 // Bound the match start, not its end. Include overlapping matches.
                 let end = s.floor_char_boundary(i.saturating_add(needle.len()));
                 let found = s.get(..end).ok_or_else(invalid)?.rfind(needle);
@@ -94,12 +94,12 @@ impl Vm {
             _ => {
                 let at = if split { i + 4 } else { i };
                 let suffix = s.get(at..).ok_or_else(invalid)?;
-                if method == "String.startsWith" {
+                if method == Bi::StringStartsWith {
                     return yes(!split && suffix.starts_with(needle));
                 }
                 let found = suffix.find(needle);
                 self.fuel.consume_bytes(found.unwrap_or(suffix.len()))?;
-                if method == "String.includes" {
+                if method == Bi::StringIncludes {
                     return yes(found.is_some());
                 }
                 let Some(n) = found else {
@@ -114,9 +114,9 @@ impl Vm {
     pub(super) fn strings_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         if obj.kind == Kind::Native(Native::String) {
             let name = match key {
-                "raw" => "String.raw",
-                "fromCharCode" => "String.fromCharCode",
-                "fromCodePoint" => "String.fromCodePoint",
+                "raw" => Bi::StringRaw,
+                "fromCharCode" => Bi::StringFromCharCode,
+                "fromCodePoint" => Bi::StringFromCodePoint,
                 _ => return Ok(None),
             };
             return Ok(Some(Value::new(Kind::Native(Native::Builtin(name)))));
@@ -125,35 +125,37 @@ impl Vm {
             return Ok(None);
         }
         let method = match key {
-            "toString" => "String.toString",
-            "localeCompare" => "String.localeCompare",
-            "valueOf" => "String.valueOf",
-            "slice" => "String.slice",
-            "substring" => "String.substring",
-            "trim" => "String.trim",
-            "trimStart" => "String.trimStart",
-            "trimEnd" => "String.trimEnd",
-            "toLowerCase" => "String.toLowerCase",
-            "toUpperCase" => "String.toUpperCase",
-            "startsWith" => "String.startsWith",
-            "endsWith" => "String.endsWith",
-            "includes" => "String.includes",
-            "indexOf" => "String.indexOf",
-            "lastIndexOf" => "String.lastIndexOf",
-            "padStart" => "String.padStart",
-            "padEnd" => "String.padEnd",
-            "repeat" => "String.repeat",
-            "charAt" => "String.charAt",
-            "charCodeAt" => "String.charCodeAt",
-            "codePointAt" => "String.codePointAt",
-            "at" => "String.at",
+            "toString" => Bi::StringToString,
+            "localeCompare" => Bi::StringLocaleCompare,
+            "valueOf" => Bi::StringValueOf,
+            "slice" => Bi::StringSlice,
+            "substring" => Bi::StringSubstring,
+            "trim" => Bi::StringTrim,
+            "trimStart" => Bi::StringTrimStart,
+            "trimEnd" => Bi::StringTrimEnd,
+            "toLowerCase" => Bi::StringToLowerCase,
+            "toUpperCase" => Bi::StringToUpperCase,
+            "startsWith" => Bi::StringStartsWith,
+            "endsWith" => Bi::StringEndsWith,
+            "includes" => Bi::StringIncludes,
+            "indexOf" => Bi::StringIndexOf,
+            "lastIndexOf" => Bi::StringLastIndexOf,
+            "padStart" => Bi::StringPadStart,
+            "padEnd" => Bi::StringPadEnd,
+            "repeat" => Bi::StringRepeat,
+            "charAt" => Bi::StringCharAt,
+            "charCodeAt" => Bi::StringCharCodeAt,
+            "codePointAt" => Bi::StringCodePointAt,
+            "at" => Bi::StringAt,
+            "isWellFormed" => Bi::StringIsWellFormed,
+            "toWellFormed" => Bi::StringToWellFormed,
             _ => return Ok(None),
         };
         Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
     }
 
-    fn string_raw(&mut self, args: Id) -> Exec<Value> {
-        let args_ref = self.heap.array(args)?;
+    fn string_raw(&mut self, args: Args) -> Exec<Value> {
+        let args_ref = args.values(self)?;
         let sub_count = args_ref.len().saturating_sub(1);
         let template = args_ref.first().copied().unwrap_or(Value::UNDEFINED);
         if template.nullish() {
@@ -162,14 +164,14 @@ impl Vm {
                 "cannot convert undefined or null to object",
             ));
         }
-        let raw = self.get(template, Value::new(Kind::Static("raw")))?;
+        let raw = self.get(template, Value::atom(Atom::Raw))?;
         if raw.nullish() {
             return Err(exception(
                 "TypeError",
                 "cannot convert undefined or null to object",
             ));
         }
-        let len_val = self.get(raw, Value::new(Kind::Static("length")))?;
+        let len_val = self.get(raw, Value::atom(Atom::Length))?;
         let len_num = self.number(len_val)?;
         let literal_count = if len_num.is_nan() || len_num <= 0. {
             0usize
@@ -178,7 +180,7 @@ impl Vm {
         };
         let mut label = template.label.join(raw.label).join(len_val.label);
         if literal_count == 0 {
-            return Ok(Value::new(Kind::Static("")).tagged(label));
+            return Ok(Value::atom(Atom::Empty).tagged(label));
         }
         let mut out = String::new();
         for next_index in 0..literal_count {
@@ -193,11 +195,7 @@ impl Vm {
                 break;
             }
             if next_index < sub_count {
-                let sub = *self
-                    .heap
-                    .array(args)?
-                    .get(next_index + 1)
-                    .ok_or_else(invalid)?;
+                let sub = *args.values(self)?.get(next_index + 1).ok_or_else(invalid)?;
                 let sub_text = self.stringify(sub)?;
                 label = label.join(sub.label).join(sub_text.label);
                 let ss = self.heap.text(sub_text)?;
@@ -208,24 +206,19 @@ impl Vm {
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
     }
 
-    pub(super) fn strings_call(
-        &mut self,
-        method: &'static str,
-        receiver: Value,
-        args: Id,
-    ) -> Exec<Value> {
-        if matches!(method, "String.fromCharCode" | "String.fromCodePoint") {
-            let count = self.heap.array(args)?.len();
+    pub(super) fn strings_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
+        if matches!(method, Bi::StringFromCharCode | Bi::StringFromCodePoint) {
+            let count = args.values(self)?.len();
             let mut text = String::new();
             self.bytes.grow_string(&mut text, count.saturating_mul(4))?;
             let mut label = Label::TRUSTED_LOCAL;
             let mut high: Option<u32> = None;
             for i in 0..count {
                 self.fuel.consume(1)?;
-                let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
                 label = label.join(self.heap.label(item)?);
                 let n = self.number(item)?;
-                let mut code = if method == "String.fromCharCode" {
+                let mut code = if method == Bi::StringFromCharCode {
                     n.trunc().rem_euclid(65536.) as u32
                 } else if n.fract() == 0. && (0.0..=1114111.0).contains(&n) {
                     n as u32
@@ -250,10 +243,10 @@ impl Vm {
             }
             return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(text))?)).tagged(label));
         }
-        if method == "String.raw" {
+        if method == Bi::StringRaw {
             return self.string_raw(args);
         }
-        if matches!(method, "String.toString" | "String.valueOf") {
+        if matches!(method, Bi::StringToString | Bi::StringValueOf) {
             if !receiver.string() {
                 return Err(exception("TypeError", "expected string"));
             }
@@ -263,13 +256,18 @@ impl Vm {
             return Err(exception("TypeError", "missing string receiver"));
         }
         let text = self.stringify(receiver)?;
-        let args = self.heap.array(args)?;
+        let args = args.values(self)?;
         let first = args.first().copied().unwrap_or(Value::UNDEFINED);
         let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let mut label = text.label.join(first.label);
         let mut out = String::new();
         match method {
-            "String.localeCompare" => {
+            Bi::StringIsWellFormed => {
+                // Arena strings are valid UTF-8, so they never contain lone surrogates.
+                return Ok(Value::new(Kind::Bool(true)).tagged(text.label));
+            }
+            Bi::StringToWellFormed => return Ok(text),
+            Bi::StringLocaleCompare => {
                 let other = self.stringify(first)?;
                 let (a, b) = (self.heap.text(text)?, self.heap.text(other)?);
                 self.fuel.consume_bytes(a.len().saturating_add(b.len()))?;
@@ -281,7 +279,7 @@ impl Vm {
                     .then_with(|| b.cmp(a));
                 return Ok(Value::number(order as i8 as f64).tagged(label.join(other.label)));
             }
-            "String.slice" | "String.substring" => {
+            Bi::StringSlice | Bi::StringSubstring => {
                 label = label.join(second.label);
                 let len = self.heap.units(&mut self.fuel, text)?;
                 let a = self.number(first)?.trunc();
@@ -290,7 +288,7 @@ impl Vm {
                 } else {
                     self.number(second)?.trunc()
                 };
-                let (start, end) = if method == "String.slice" {
+                let (start, end) = if method == Bi::StringSlice {
                     (relative(a, len), relative(b, len))
                 } else {
                     let a = (a as usize).min(len);
@@ -299,9 +297,9 @@ impl Vm {
                 };
                 out = self.copy_units(text, start, end)?;
             }
-            "String.at" | "String.charAt" => {
+            Bi::StringAt | Bi::StringCharAt => {
                 let mut n = self.number(first)?.trunc();
-                if method == "String.at" && n < 0. {
+                if method == Bi::StringAt && n < 0. {
                     n += self.heap.units(&mut self.fuel, text)? as f64;
                 }
                 let found = if n < 0. {
@@ -311,12 +309,12 @@ impl Vm {
                 };
                 let value = match found {
                     Some(value) => value,
-                    None if method == "String.at" => Value::UNDEFINED,
-                    None => Value::new(Kind::Static("")),
+                    None if method == Bi::StringAt => Value::UNDEFINED,
+                    None => Value::atom(Atom::Empty),
                 };
                 return Ok(value.tagged(label));
             }
-            "String.charCodeAt" | "String.codePointAt" => {
+            Bi::StringCharCodeAt | Bi::StringCodePointAt => {
                 let n = self.number(first)?.trunc();
                 let found = if n < 0. {
                     None
@@ -324,7 +322,7 @@ impl Vm {
                     self.heap.char_at(&mut self.fuel, text, n as usize)?
                 };
                 let value = match found {
-                    Some((c, false)) if method == "String.codePointAt" => {
+                    Some((c, false)) if method == Bi::StringCodePointAt => {
                         Value::number(u32::from(c).into())
                     }
                     Some((c, split)) => {
@@ -332,25 +330,25 @@ impl Vm {
                         let unit = c.encode_utf16(&mut pair).get(usize::from(split));
                         Value::number((*unit.ok_or_else(invalid)?).into())
                     }
-                    None if method == "String.codePointAt" => Value::UNDEFINED,
+                    None if method == Bi::StringCodePointAt => Value::UNDEFINED,
                     None => Value::number(f64::NAN),
                 };
                 return Ok(value.tagged(label));
             }
-            "String.trim" | "String.trimStart" | "String.trimEnd" => {
+            Bi::StringTrim | Bi::StringTrimStart | Bi::StringTrimEnd => {
                 let s = self.heap.text(text)?;
                 self.fuel.consume_bytes(s.len())?;
                 let trimmed = match method {
-                    "String.trimStart" => s.trim_start_matches(whitespace),
-                    "String.trimEnd" => s.trim_end_matches(whitespace),
+                    Bi::StringTrimStart => s.trim_start_matches(whitespace),
+                    Bi::StringTrimEnd => s.trim_end_matches(whitespace),
                     _ => s.trim_matches(whitespace),
                 };
                 out = self.bytes.copy(trimmed)?;
             }
-            "String.toUpperCase" | "String.toLowerCase" => {
+            Bi::StringToUpperCase | Bi::StringToLowerCase => {
                 let s = self.heap.text(text)?;
                 self.fuel.consume_bytes(s.len())?;
-                let upper = method == "String.toUpperCase";
+                let upper = method == Bi::StringToUpperCase;
                 let mut previous_cased = false;
                 for (i, c) in s.char_indices() {
                     let mut append = |ch: char| -> Exec {
@@ -372,14 +370,17 @@ impl Vm {
                     }
                 }
             }
-            "String.startsWith" | "String.endsWith" | "String.includes" | "String.indexOf"
-            | "String.lastIndexOf" => {
+            Bi::StringStartsWith
+            | Bi::StringEndsWith
+            | Bi::StringIncludes
+            | Bi::StringIndexOf
+            | Bi::StringLastIndexOf => {
                 let needle = self.stringify(first)?;
                 label = label.join(needle.label).join(second.label);
                 let n = self.number(second)?;
                 let len = self.heap.units(&mut self.fuel, text)?;
-                let pos = if (method == "String.endsWith" && second.kind == Kind::Undefined)
-                    || (method == "String.lastIndexOf" && n.is_nan())
+                let pos = if (method == Bi::StringEndsWith && second.kind == Kind::Undefined)
+                    || (method == Bi::StringLastIndexOf && n.is_nan())
                 {
                     len
                 } else {
@@ -387,7 +388,7 @@ impl Vm {
                 };
                 return Ok(self.search(method, text, needle, pos)?.tagged(label));
             }
-            "String.repeat" => {
+            Bi::StringRepeat => {
                 let n = self.number(first)?.trunc();
                 if n < 0. || n.is_infinite() {
                     return Err(range_error());
@@ -403,14 +404,14 @@ impl Vm {
                     }
                 }
             }
-            "String.padStart" | "String.padEnd" => {
+            Bi::StringPadStart | Bi::StringPadEnd => {
                 let len = self.heap.units(&mut self.fuel, text)?;
                 let target = self.number(first)? as usize;
                 if target <= len {
                     return Ok(text.tagged(label));
                 }
                 let fill = if second.kind == Kind::Undefined {
-                    Value::new(Kind::Static(" "))
+                    Value::atom(Atom::Space)
                 } else {
                     self.stringify(second)?
                 };
@@ -434,14 +435,14 @@ impl Vm {
                     .and_then(|n| n.checked_add(s.len()))
                     .ok_or_else(range_error)?;
                 self.bytes.grow_string(&mut out, size)?;
-                if method == "String.padEnd" {
+                if method == Bi::StringPadEnd {
                     out.push_str(s);
                 }
                 for _ in 0..copies {
                     out.push_str(fill);
                 }
                 out.extend(units(fill, 0, remainder));
-                if method == "String.padStart" {
+                if method == Bi::StringPadStart {
                     out.push_str(s);
                 }
             }

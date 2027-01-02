@@ -404,7 +404,7 @@ impl Vm {
         };
         match self.heap.array(id)?.first().copied() {
             Some(Value {
-                kind: Kind::Number(n),
+                kind: Kind::Number(Num(n)),
                 ..
             }) => Ok(n),
             _ => Err(invalid()),
@@ -429,29 +429,29 @@ impl Vm {
 
     pub(super) fn date_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let method = match obj.kind {
-            Kind::Native(Native::Builtin("Date")) => match key {
-                "now" => "Date.now",
-                "parse" => "Date.parse",
-                "UTC" => "Date.UTC",
+            Kind::Native(Native::Builtin(Bi::Date)) => match key {
+                "now" => Bi::DateNow,
+                "parse" => Bi::DateParse,
+                "UTC" => Bi::DateUtc,
                 _ => return Ok(None),
             },
             Kind::Date(_) => match key {
-                "constructor" => "Date",
-                "getTime" => "Date.getTime",
-                "valueOf" => "Date.valueOf",
-                "toISOString" => "Date.toISOString",
-                "toJSON" => "Date.toJSON",
-                "toUTCString" => "Date.toUTCString",
-                "toString" => "Date.toString",
-                "getUTCFullYear" | "getFullYear" => "Date.getUTCFullYear",
-                "getUTCMonth" | "getMonth" => "Date.getUTCMonth",
-                "getUTCDate" | "getDate" => "Date.getUTCDate",
-                "getUTCDay" | "getDay" => "Date.getUTCDay",
-                "getUTCHours" | "getHours" => "Date.getUTCHours",
-                "getUTCMinutes" | "getMinutes" => "Date.getUTCMinutes",
-                "getUTCSeconds" | "getSeconds" => "Date.getUTCSeconds",
-                "getUTCMilliseconds" | "getMilliseconds" => "Date.getUTCMilliseconds",
-                "getTimezoneOffset" => "Date.getTimezoneOffset",
+                "constructor" => Bi::Date,
+                "getTime" => Bi::DateGetTime,
+                "valueOf" => Bi::DateValueOf,
+                "toISOString" => Bi::DateToIsoString,
+                "toJSON" => Bi::DateToJson,
+                "toUTCString" => Bi::DateToUtcString,
+                "toString" => Bi::DateToString,
+                "getUTCFullYear" | "getFullYear" => Bi::DateGetUtcFullYear,
+                "getUTCMonth" | "getMonth" => Bi::DateGetUtcMonth,
+                "getUTCDate" | "getDate" => Bi::DateGetUtcDate,
+                "getUTCDay" | "getDay" => Bi::DateGetUtcDay,
+                "getUTCHours" | "getHours" => Bi::DateGetUtcHours,
+                "getUTCMinutes" | "getMinutes" => Bi::DateGetUtcMinutes,
+                "getUTCSeconds" | "getSeconds" => Bi::DateGetUtcSeconds,
+                "getUTCMilliseconds" | "getMilliseconds" => Bi::DateGetUtcMilliseconds,
+                "getTimezoneOffset" => Bi::DateGetTimezoneOffset,
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -459,21 +459,16 @@ impl Vm {
         Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
     }
 
-    pub(super) fn date_call(
-        &mut self,
-        method: &'static str,
-        receiver: Value,
-        args: Id,
-    ) -> Exec<Value> {
+    pub(super) fn date_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
         match method {
-            "Date" => {
-                let argc = self.heap.array(args)?.len();
+            Bi::Date => {
+                let argc = args.values(self)?.len();
                 if argc == 0 {
                     let now = self.host_now_ms()?;
                     return self.make_date(now, Label::TRUSTED_LOCAL);
                 }
                 if argc == 1 {
-                    let arg = *self.heap.array(args)?.first().ok_or_else(invalid)?;
+                    let arg = *args.values(self)?.first().ok_or_else(invalid)?;
                     let label = arg.label;
                     let tv = match arg.kind {
                         Kind::Date(_) => self.date_time(arg)?,
@@ -491,28 +486,23 @@ impl Vm {
                 let count = argc.min(7);
                 for (i, slot) in nums.iter_mut().take(count).enumerate() {
                     self.fuel.consume(1)?;
-                    let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     label = label.join(v.label);
                     *slot = self.number(v)?;
                 }
                 let tv = make_utc(&nums[..count]);
                 self.make_date(tv, label)
             }
-            "Date.now" => Ok(Value::number(self.host_now_ms()?)),
-            "Date.parse" => {
-                let arg = self
-                    .heap
-                    .array(args)?
-                    .first()
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
+            Bi::DateNow => Ok(Value::number(self.host_now_ms()?)),
+            Bi::DateParse => {
+                let arg = args.first(self)?;
                 let s = self.stringify(arg)?;
                 let text = self.heap.text(s)?;
                 self.fuel.consume(text.len() as u64)?;
                 Ok(Value::number(parse_iso(text)).tagged(s.label))
             }
-            "Date.UTC" => {
-                let argc = self.heap.array(args)?.len();
+            Bi::DateUtc => {
+                let argc = args.values(self)?.len();
                 if argc == 0 {
                     return Ok(Value::number(f64::NAN));
                 }
@@ -521,7 +511,7 @@ impl Vm {
                 let count = argc.min(7);
                 for (i, slot) in nums.iter_mut().take(count).enumerate() {
                     self.fuel.consume(1)?;
-                    let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     label = label.join(v.label);
                     *slot = self.number(v)?;
                 }
@@ -531,24 +521,24 @@ impl Vm {
                 let tv = self.date_time(receiver)?;
                 let label = receiver.label;
                 match method {
-                    "Date.getTime" | "Date.valueOf" => Ok(Value::number(tv).tagged(label)),
-                    "Date.toISOString" => match format_iso(tv) {
+                    Bi::DateGetTime | Bi::DateValueOf => Ok(Value::number(tv).tagged(label)),
+                    Bi::DateToIsoString => match format_iso(tv) {
                         Some(s) => Ok(self.text(&s)?.tagged(label)),
                         None => Err(exception("RangeError", "Invalid time value")),
                     },
-                    "Date.toJSON" => match format_iso(tv) {
+                    Bi::DateToJson => match format_iso(tv) {
                         Some(s) => Ok(self.text(&s)?.tagged(label)),
                         None => Ok(Value::new(Kind::Null).tagged(label)),
                     },
-                    "Date.toUTCString" => {
+                    Bi::DateToUtcString => {
                         let s = format_utc_string(tv);
                         Ok(self.text(&s)?.tagged(label))
                     }
-                    "Date.toString" => {
+                    Bi::DateToString => {
                         let s = format_to_string(tv);
                         Ok(self.text(&s)?.tagged(label))
                     }
-                    "Date.getTimezoneOffset" => {
+                    Bi::DateGetTimezoneOffset => {
                         let val = if tv.is_finite() { 0.0 } else { f64::NAN };
                         Ok(Value::number(val).tagged(label))
                     }
@@ -557,14 +547,14 @@ impl Vm {
                             return Ok(Value::number(f64::NAN).tagged(label));
                         };
                         let n = match method {
-                            "Date.getUTCFullYear" => f.year as f64,
-                            "Date.getUTCMonth" => f.month as f64,
-                            "Date.getUTCDate" => f.day as f64,
-                            "Date.getUTCDay" => f.weekday as f64,
-                            "Date.getUTCHours" => f.hour as f64,
-                            "Date.getUTCMinutes" => f.minute as f64,
-                            "Date.getUTCSeconds" => f.second as f64,
-                            "Date.getUTCMilliseconds" => f.ms as f64,
+                            Bi::DateGetUtcFullYear => f.year as f64,
+                            Bi::DateGetUtcMonth => f.month as f64,
+                            Bi::DateGetUtcDate => f.day as f64,
+                            Bi::DateGetUtcDay => f.weekday as f64,
+                            Bi::DateGetUtcHours => f.hour as f64,
+                            Bi::DateGetUtcMinutes => f.minute as f64,
+                            Bi::DateGetUtcSeconds => f.second as f64,
+                            Bi::DateGetUtcMilliseconds => f.ms as f64,
                             _ => return Err(invalid()),
                         };
                         Ok(Value::number(n).tagged(label))

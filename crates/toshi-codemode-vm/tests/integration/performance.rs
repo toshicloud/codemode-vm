@@ -1,6 +1,7 @@
 use serde_json::json;
-use std::time::Duration;
-use toshi_codemode_vm::{EffectClass, Label, StepResult, Vm, VmConfig, VmError, compile_script};
+use toshi_codemode_vm::{
+    BaseImage, EffectClass, Label, Outcome, StepResult, Vm, VmConfig, compile_script,
+};
 
 fn loaded(source: &str, config: VmConfig) -> Vm {
     let program = compile_script(source, &config.compile).unwrap();
@@ -9,7 +10,7 @@ fn loaded(source: &str, config: VmConfig) -> Vm {
     vm
 }
 
-fn finish(vm: &mut Vm) -> toshi_codemode_vm::Outcome {
+pub fn finish(vm: &mut Vm) -> Outcome {
     loop {
         match vm.step().unwrap() {
             StepResult::Yielded => continue,
@@ -21,6 +22,9 @@ fn finish(vm: &mut Vm) -> toshi_codemode_vm::Outcome {
 
 #[test]
 fn active_time_pauses_for_tool_waits() {
+    use std::time::Duration;
+    use toshi_codemode_vm::VmError;
+
     let limit = Duration::from_millis(100);
     let mut vm = loaded(
         "return await tools.read({})",
@@ -168,5 +172,258 @@ fn regex_loops_over_large_text_fit_the_default_fuel() {
         vm.set_global_json("text", json!(text), Label::TRUSTED_LOCAL)
             .unwrap();
         assert_eq!(finish(&mut vm).value, json!(lines * each), "{source}");
+    }
+}
+
+// Shared with the Criterion harness so wall time and fuel cover identical scripts.
+// Each row holds the benchmark name, source, expected result and v0.1.8 fuel.
+pub const CPU_CASES: &[(&str, &str, i64, u64)] = &[
+    (
+        "locals_tight_loop",
+        r#"
+        function run() {
+            let a=0, b=0, c=0, d=0, e=0, f=0, g=0, h=0, j=0, k=0;
+            for (let i=0; i<5000; i++) {
+                a+=1; b+=2; c+=3; d+=4; e+=5;
+                f+=6; g+=7; h+=8; j+=9; k+=10;
+            }
+            return a+b+c+d+e+f+g+h+j+k;
+        }
+        return run();
+        "#,
+        275_000,
+        1_253_563,
+    ),
+    (
+        "locals_tight_loop/for_let",
+        "let sum=0; for (let i=0; i<5000; i++) sum+=i; return sum;",
+        12_497_500,
+        195_045,
+    ),
+    (
+        "locals_tight_loop/for_let_captured",
+        r#"
+        let sum=0, previous=()=>0;
+        for (let i=0; i<5000; i++) {
+            sum+=previous();
+            previous=()=>i;
+        }
+        return sum+previous();
+        "#,
+        12_497_500,
+        430_062,
+    ),
+    (
+        "calls_fixed_arity/0",
+        r#"
+        function one() { return 1; }
+        let sum=0;
+        for (let i=0; i<5000; i++) sum+=one();
+        return sum;
+        "#,
+        5_000,
+        253_393,
+    ),
+    (
+        "calls_fixed_arity/1",
+        r#"
+        function inc(x) { return x+1; }
+        let sum=0;
+        for (let i=0; i<5000; i++) sum+=inc(i);
+        return sum;
+        "#,
+        12_502_500,
+        308_394,
+    ),
+    (
+        "calls_fixed_arity/3",
+        r#"
+        function add(x,y,z) { return x+y+z; }
+        let sum=0;
+        for (let i=0; i<5000; i++) sum+=add(i,1,2);
+        return sum;
+        "#,
+        12_512_500,
+        428_396,
+    ),
+    (
+        "calls_fixed_arity/array_map",
+        r#"
+        const data=[];
+        for (let i=0; i<1000; i++) data.push(i);
+        const mapped=data.map(x=>x+1);
+        let sum=0;
+        for (const x of mapped) sum+=x;
+        return sum;
+        "#,
+        500_500,
+        106_707,
+    ),
+    (
+        "object_props_homogeneous",
+        r#"
+        const rows=[];
+        for (let i=0; i<20; i++) rows.push({a:i,b:1,c:2,d:3,e:4,f:5});
+        let sum=0;
+        for (let i=0; i<2000; i++) {
+            const row=rows[i%20];
+            row.a+=row.b;
+            row.c+=row.d;
+            row.e+=row.f;
+            sum+=row.a+row.c+row.e;
+        }
+        return sum;
+        "#,
+        940_000,
+        411_508,
+    ),
+    (
+        "object_props_homogeneous/indexed_50",
+        r#"
+        const obj={}, keys=[];
+        for (let i=0; i<50; i++) {
+            const key="key"+i;
+            keys.push(key);
+            obj[key]=i;
+        }
+        let sum=0;
+        for (let i=0; i<2000; i++) sum+=obj[keys[i%50]];
+        return sum;
+        "#,
+        49_000,
+        289_033,
+    ),
+];
+
+// Number of calls per dispatch distinguishes fanout from historical nursery slots.
+pub const ASYNC_CASES: &[(&str, &str, usize, u64)] = &[
+    (
+        "async_fanout_promise_all",
+        r#"
+        const calls=[];
+        for (let i=0; i<200; i++) calls.push(tools.read({i}));
+        return await Promise.all(calls);
+        "#,
+        200,
+        104_104,
+    ),
+    (
+        "async_sequential_nursery",
+        r#"
+        const replies=[];
+        for (let i=0; i<200; i++) replies.push(await tools.read({i}));
+        return replies;
+        "#,
+        1,
+        124_231,
+    ),
+];
+
+pub fn run_reads(source: &str, batch: usize) -> Outcome {
+    let mut vm = loaded(source, VmConfig::default());
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    let mut dispatched = 0;
+    loop {
+        match vm.step().unwrap() {
+            StepResult::Yielded => continue,
+            StepResult::Suspended(wait) => {
+                assert_eq!(wait.to_dispatch.len(), batch);
+                dispatched += batch;
+                for call in wait.to_dispatch {
+                    let index = call.args["i"].as_u64().expect("integer read index");
+                    vm.resume(call.id, json!(index), Label::TRUSTED_LOCAL)
+                        .unwrap();
+                }
+            }
+            StepResult::Completed(out) => {
+                assert_eq!(dispatched, 200);
+                return out;
+            }
+            step => panic!("unexpected read result: {step:?}"),
+        }
+    }
+}
+
+pub const AGENT_SCRIPT: &str = r#"const changes = [
+    {path: "src/lib.rs", added: 12, removed: 3},
+    {path: "src/vm.rs", added: 31, removed: 7},
+    {path: "tests/vm.rs", added: 18, removed: 2},
+    {path: "docs/api.md", added: 3, removed: 0},
+    {path: "target/build.rs", added: 90, removed: 0},
+];
+const ignored = ["target/", "vendor/"];
+const limit = 2;
+function keep(file) {
+    return !ignored.some(prefix => file.path.startsWith(prefix));
+}
+function summarize(file) {
+    const lines = file.added + file.removed;
+    const parts = file.path.split("/");
+    const directory = parts[0];
+    const name = parts[parts.length - 1];
+    return {directory, name, lines};
+}
+const files = changes.filter(keep).map(summarize);
+const totals = {};
+let changed = 0;
+for (const file of files) {
+    const key = file.directory;
+    const previous = totals[key] || 0;
+    totals[key] = previous + file.lines;
+    changed += file.lines;
+}
+const ranked = Object.keys(totals)
+    .map(directory => ({directory, lines: totals[directory]}))
+    .sort((a, b) => b.lines - a.lines);
+const top = ranked.slice(0, limit);
+const report = [];
+for (const row of top) {
+    const percent = Math.round(100 * row.lines / changed);
+    report.push(`${row.directory}: ${row.lines} (${percent}%)`);
+}
+const title = `${files.length} files, ${changed} lines`;
+report.unshift(title);
+return report.join("\n");"#;
+
+pub fn compile_and_spawn(image: &BaseImage, source: &str) -> Outcome {
+    let program = compile_script(source, &Default::default()).unwrap();
+    let mut vm = image.spawn();
+    vm.load(program);
+    finish(&mut vm)
+}
+
+#[test]
+fn workload_fuel() {
+    // Permit cheaper implementations and up to 10% drift from v0.1.8 (with snapshots).
+    fn check(name: &str, out: &Outcome, baseline: u64) {
+        let fuel = out.fuel_consumed;
+        println!("{name}: fuel_consumed={fuel} (v0.1.8: {baseline})");
+        assert!(
+            fuel > 0 && fuel <= baseline + baseline / 10,
+            "{name}: consumed {fuel} fuel, baseline {baseline}"
+        );
+    }
+
+    for &(name, source, expected, baseline) in CPU_CASES {
+        let out = finish(&mut loaded(source, VmConfig::default()));
+        assert_eq!(out.value, expected, "{name}");
+        check(name, &out, baseline);
+    }
+
+    let expected = json!((0..200).collect::<Vec<_>>());
+    for &(name, source, batch, baseline) in ASYNC_CASES {
+        let out = run_reads(source, batch);
+        assert_eq!(out.value, expected, "{name}");
+        check(name, &out, baseline);
+    }
+
+    let image = BaseImage::default();
+    for _ in 0..2 {
+        let out = compile_and_spawn(&image, AGENT_SCRIPT);
+        assert_eq!(
+            out.value,
+            "4 files, 76 lines\nsrc: 53 (70%)\ntests: 20 (26%)"
+        );
+        check("compile_and_spawn", &out, 5_000);
     }
 }

@@ -56,6 +56,15 @@ fn flows(setup: &str, cases: &[(&str, Value)]) {
 }
 
 #[test]
+fn hot_property_sites_use_each_receivers_stored_labels() {
+    flows(
+        "function put(o,v){o.field=v} function read(o){return o.field}
+         const a={field:0}, b={field:1}; put(a,2); read(a); put(b,x);",
+        &[("read(b)", json!("7"))],
+    );
+}
+
+#[test]
 fn primitive_methods_preserve_receiver_labels() {
     flows(
         "",

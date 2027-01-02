@@ -22,36 +22,37 @@ impl Vm {
     pub(super) fn arrays_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let name = match obj.kind {
             Kind::Native(Native::Array) => match key {
-                "from" => "Array.from",
-                "of" => "Array.of",
-                "isArray" => "Array.isArray",
+                "from" => Bi::ArrayFrom,
+                "fromAsync" => Bi::ArrayFromAsync,
+                "of" => Bi::ArrayOf,
+                "isArray" => Bi::ArrayIsArray,
                 _ => return Ok(None),
             },
             Kind::Array(_) => match key {
-                "at" => "Array.at",
-                "keys" => "Array.keys",
-                "entries" => "Array.entries",
-                "values" => "Array.values",
-                "includes" => "Array.includes",
-                "indexOf" => "Array.indexOf",
-                "lastIndexOf" => "Array.lastIndexOf",
-                "slice" => "Array.slice",
-                "splice" => "Array.splice",
-                "concat" => "Array.concat",
-                "join" => "Array.join",
-                "toString" => "Array.toString",
-                "pop" => "Array.pop",
-                "shift" => "Array.shift",
-                "unshift" => "Array.unshift",
-                "reverse" => "Array.reverse",
-                "toReversed" => "Array.toReversed",
-                "toSorted" => "Array.toSorted",
-                "toSpliced" => "Array.toSpliced",
-                "with" => "Array.with",
-                "copyWithin" => "Array.copyWithin",
-                "fill" => "Array.fill",
-                "sort" => "Array.sort",
-                "flat" => "Array.flat",
+                "at" => Bi::ArrayAt,
+                "keys" => Bi::ArrayKeys,
+                "entries" => Bi::ArrayEntries,
+                "values" => Bi::ArrayValues,
+                "includes" => Bi::ArrayIncludes,
+                "indexOf" => Bi::ArrayIndexOf,
+                "lastIndexOf" => Bi::ArrayLastIndexOf,
+                "slice" => Bi::ArraySlice,
+                "splice" => Bi::ArraySplice,
+                "concat" => Bi::ArrayConcat,
+                "join" => Bi::ArrayJoin,
+                "toString" => Bi::ArrayToString,
+                "pop" => Bi::ArrayPop,
+                "shift" => Bi::ArrayShift,
+                "unshift" => Bi::ArrayUnshift,
+                "reverse" => Bi::ArrayReverse,
+                "toReversed" => Bi::ArrayToReversed,
+                "toSorted" => Bi::ArrayToSorted,
+                "toSpliced" => Bi::ArrayToSpliced,
+                "with" => Bi::ArrayWith,
+                "copyWithin" => Bi::ArrayCopyWithin,
+                "fill" => Bi::ArrayFill,
+                "sort" => Bi::ArraySort,
+                "flat" => Bi::ArrayFlat,
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -59,23 +60,19 @@ impl Vm {
         Ok(Some(Value::new(Kind::Native(Native::Builtin(name)))))
     }
 
-    pub(super) fn arrays_call(
-        &mut self,
-        method: &'static str,
-        receiver: Value,
-        args: Id,
-    ) -> Exec<Value> {
-        let values = self.heap.array(args)?;
+    pub(super) fn arrays_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
+        let values = args.values(self)?;
         let argc = values.len();
         let arg = |i: usize| values.get(i).copied().unwrap_or(Value::UNDEFINED);
         let (a, b, c) = (arg(0), arg(1), arg(2));
         match method {
-            "Array.of" => return Ok(Value::new(Kind::Array(args))),
-            "Array.isArray" => {
+            Bi::ArrayOf => return args.into_array(self),
+            Bi::ArrayIsArray => {
                 return Ok(Value::new(Kind::Bool(matches!(a.kind, Kind::Array(_)))).tagged(a.label));
             }
-            "Array.from" if b.kind == Kind::Undefined => return self.array_from(a),
-            "Array.from" => return Err(exception("TypeError", "expected mapping function")),
+            Bi::ArrayFrom if b.kind == Kind::Undefined => return self.array_from(a),
+            Bi::ArrayFrom => return Err(exception("TypeError", "expected mapping function")),
+            Bi::ArrayFromAsync => return self.start_array_from_async(a, b, c),
             _ => {}
         }
         let Kind::Array(id) = receiver.kind else {
@@ -83,15 +80,15 @@ impl Vm {
         };
         let len = self.heap.array(id)?.len();
         let result = match method {
-            "Array.keys" | "Array.entries" | "Array.values" => {
+            Bi::ArrayKeys | Bi::ArrayEntries | Bi::ArrayValues => {
                 let out = self.array()?.tagged(receiver.label);
                 for i in 0..len {
                     self.fuel.consume(1)?;
                     let value = read_item(*self.heap.array(id)?.get(i).ok_or_else(invalid)?);
                     let key = Value::number(i as f64).tagged(self.heap.label(value)?);
                     let entry = match method {
-                        "Array.keys" => key,
-                        "Array.values" => value,
+                        Bi::ArrayKeys => key,
+                        Bi::ArrayValues => value,
                         _ => {
                             let pair = self.array()?;
                             self.append(pair, key)?;
@@ -105,7 +102,7 @@ impl Vm {
                     .join_label(out.id().ok_or_else(invalid)?, self.heap.label(receiver)?)?;
                 out
             }
-            "Array.at" => {
+            Bi::ArrayAt => {
                 let index = relative(self.number(a)?, len);
                 let items = self.heap.array(id)?;
                 read_item(
@@ -116,17 +113,17 @@ impl Vm {
                 )
                 .tagged(a.label)
             }
-            "Array.includes" | "Array.indexOf" | "Array.lastIndexOf" => {
+            Bi::ArrayIncludes | Bi::ArrayIndexOf | Bi::ArrayLastIndexOf => {
                 self.array_search(id, method, a, if argc > 1 { Some(b) } else { None })?
             }
-            "Array.slice" => {
+            Bi::ArraySlice => {
                 let start = self.array_bound(a, len, 0)?;
                 let end = self.array_bound(b, len, len)?;
                 let out = self.array()?;
                 self.array_copy(out, id, start..end)?;
                 out.tagged(a.label.join(b.label))
             }
-            "Array.splice" => {
+            Bi::ArraySplice => {
                 let start = self.array_bound(a, len, 0)?;
                 let count = match argc {
                     0 => 0,
@@ -138,12 +135,12 @@ impl Vm {
                 self.array_replace(receiver, args, 2, start, count)?;
                 removed.tagged(a.label.join(b.label))
             }
-            "Array.concat" => {
+            Bi::ArrayConcat => {
                 let out = self.array()?;
                 self.array_copy(out, id, 0..len)?;
                 self.fuel.consume(argc as u64)?;
                 for i in 0..argc {
-                    let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     if let Kind::Array(src) = v.kind {
                         self.array_copy(out, src, 0..self.heap.array(src)?.len())?;
                     } else {
@@ -152,9 +149,9 @@ impl Vm {
                 }
                 out
             }
-            "Array.pop" | "Array.shift" => {
+            Bi::ArrayPop | Bi::ArrayShift => {
                 let items = self.array_items_mut(id)?;
-                if method == "Array.pop" {
+                if method == Bi::ArrayPop {
                     read_item(items.pop().unwrap_or(Value::UNDEFINED))
                 } else if items.is_empty() {
                     Value::UNDEFINED
@@ -163,16 +160,16 @@ impl Vm {
                     read_item(self.array_items_mut(id)?.remove(0))
                 }
             }
-            "Array.unshift" => {
+            Bi::ArrayUnshift => {
                 self.array_replace(receiver, args, 0, 0, 0)?;
                 Value::number(self.heap.array(id)?.len() as f64)
             }
-            "Array.reverse" => {
+            Bi::ArrayReverse => {
                 self.fuel.consume(len as u64)?;
                 self.array_items_mut(id)?.reverse();
                 receiver
             }
-            "Array.toReversed" => {
+            Bi::ArrayToReversed => {
                 let out = self.array()?;
                 self.fuel.consume(len as u64)?;
                 for i in (0..len).rev() {
@@ -181,7 +178,7 @@ impl Vm {
                 }
                 out
             }
-            "Array.toSpliced" => {
+            Bi::ArrayToSpliced => {
                 let start = self.array_bound(a, len, 0)?;
                 let count = match argc {
                     0 => 0,
@@ -202,7 +199,7 @@ impl Vm {
                     self.append(out, read_item(item))?;
                 }
                 for i in 2..argc {
-                    let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     self.append(out, item)?;
                 }
                 for i in (start + count)..len {
@@ -211,7 +208,7 @@ impl Vm {
                 }
                 out.tagged(a.label.join(b.label))
             }
-            "Array.with" => {
+            Bi::ArrayWith => {
                 let n = self.number(a)?.trunc();
                 let n = if n.is_nan() { 0. } else { n };
                 let actual = if n < 0. { len as f64 + n } else { n };
@@ -231,7 +228,7 @@ impl Vm {
                 }
                 out.tagged(a.label)
             }
-            "Array.copyWithin" => {
+            Bi::ArrayCopyWithin => {
                 let to = self.array_bound(a, len, 0)?;
                 let from = self.array_bound(b, len, 0)?;
                 let end = self.array_bound(c, len, len)?;
@@ -242,7 +239,7 @@ impl Vm {
                 }
                 receiver.tagged(a.label.join(b.label).join(c.label))
             }
-            "Array.fill" => {
+            Bi::ArrayFill => {
                 let start = self.array_bound(b, len, 0)?;
                 let end = self.array_bound(c, len, len)?.max(start);
                 self.fuel.consume((end - start) as u64)?;
@@ -254,7 +251,7 @@ impl Vm {
                     .join_label(id, a.label.join(b.label).join(c.label))?;
                 receiver
             }
-            "Array.flat" => {
+            Bi::ArrayFlat => {
                 let depth = if a.kind == Kind::Undefined {
                     1
                 } else {
@@ -262,13 +259,13 @@ impl Vm {
                 };
                 self.array_flat(receiver, depth)?.tagged(a.label)
             }
-            "Array.join" => self.array_join(id, a)?,
-            "Array.toString" => self.stringify(receiver)?,
-            "Array.sort" if a.kind == Kind::Undefined => {
+            Bi::ArrayJoin => self.array_join(id, a)?,
+            Bi::ArrayToString => self.stringify(receiver)?,
+            Bi::ArraySort if a.kind == Kind::Undefined => {
                 self.array_sort(id)?;
                 receiver
             }
-            "Array.toSorted" if a.kind == Kind::Undefined => {
+            Bi::ArrayToSorted if a.kind == Kind::Undefined => {
                 let out = self.array()?;
                 self.fuel.consume(len as u64)?;
                 for i in 0..len {
@@ -278,7 +275,7 @@ impl Vm {
                 self.array_sort(out.id().ok_or_else(invalid)?)?;
                 out
             }
-            "Array.sort" | "Array.toSorted" => {
+            Bi::ArraySort | Bi::ArrayToSorted => {
                 return Err(exception("TypeError", "expected comparator function"));
             }
             _ => return Err(invalid()),
@@ -310,20 +307,20 @@ impl Vm {
     fn array_replace(
         &mut self,
         arr: Value,
-        args: Id,
+        args: Args,
         skip: usize,
         start: usize,
         count: usize,
     ) -> Exec {
         let id = arr.id().ok_or_else(invalid)?;
-        let insert = self.heap.array(args)?.len().saturating_sub(skip);
+        let insert = args.values(self)?.len().saturating_sub(skip);
         if count == 0 && insert == 0 {
             return Ok(());
         }
         let len = self.heap.array(id)?.len();
         self.fuel.consume((len - start) as u64)?;
         self.array_items_mut(id)?.drain(start..start + count);
-        self.extend(arr, args, skip)?;
+        args.append_to(self, arr, self.stack.len(), skip)?;
         let tail = self
             .array_items_mut(id)?
             .get_mut(start..)
@@ -333,6 +330,15 @@ impl Vm {
     }
 
     pub(super) fn array_from(&mut self, src: Value) -> Exec<Value> {
+        if matches!(src.kind, Kind::Iterator(_)) {
+            return match self.drain_iterator_sync(src)? {
+                Some(arr) => Ok(arr.tagged(src.label)),
+                None => Err(exception(
+                    "TypeError",
+                    "iterator requires callback support here",
+                )),
+            };
+        }
         if matches!(src.kind, Kind::Map(_) | Kind::Set(_)) {
             return Ok(Value::new(Kind::Array(self.collection_items(src)?)).tagged(src.label));
         }
@@ -346,7 +352,7 @@ impl Vm {
         if let Kind::Array(id) = src.kind {
             self.extend(out, id, 0)?;
         } else {
-            let length = self.get(src, Value::new(Kind::Static("length")))?;
+            let length = self.get(src, Value::atom(Atom::Length))?;
             let len = self.number(length)? as usize;
             if len > u32::MAX as usize {
                 return Err(exception("RangeError", "invalid array length"));
@@ -363,13 +369,13 @@ impl Vm {
     fn array_search(
         &mut self,
         id: Id,
-        method: &str,
+        method: Bi,
         needle: Value,
         from: Option<Value>,
     ) -> Exec<Value> {
         let len = self.heap.array(id)?.len();
-        let backwards = method == "Array.lastIndexOf";
-        let includes = method == "Array.includes";
+        let backwards = method == Bi::ArrayLastIndexOf;
+        let includes = method == Bi::ArrayIncludes;
         let mut label = needle.label;
         let mut cursor = if backwards { len } else { 0 };
         if len != 0
@@ -400,7 +406,7 @@ impl Vm {
             label = label.join(v.label);
             if self.equal(read_item(v), needle, false)?
                 || (includes
-                    && matches!((v.kind,needle.kind),(Kind::Number(x),Kind::Number(y)) if x.is_nan() && y.is_nan()))
+                    && matches!((v.kind,needle.kind),(Kind::Number(x),Kind::Number(y)) if x.0.is_nan() && y.0.is_nan()))
             {
                 found = Some(i);
                 break;

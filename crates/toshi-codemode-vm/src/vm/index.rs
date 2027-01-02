@@ -79,7 +79,7 @@ impl Keys {
     fn at(self, heap: &Arena, id: Id, pos: usize) -> Exec<Value> {
         match self {
             Self::Fields => {
-                let Cell::Object(fields, _) = heap.get(id)? else {
+                let Cell::Object(fields, _, _) = heap.get(id)? else {
                     return Err(invalid());
                 };
                 fields.get(pos).map(|p| p.0).ok_or_else(invalid)
@@ -102,7 +102,7 @@ impl Vm {
                 self.fuel.consume(s.len() as u64)?;
                 seed.hash_one(s)
             }
-            Kind::Number(n) => {
+            Kind::Number(Num(n)) => {
                 let bits = if n == 0. {
                     0
                 } else if n.is_nan() {
@@ -120,7 +120,7 @@ impl Vm {
     }
 
     fn key_equal(&mut self, a: Value, b: Value) -> Exec<bool> {
-        if matches!((a.kind, b.kind), (Kind::Number(x), Kind::Number(y)) if x.is_nan() && y.is_nan())
+        if matches!((a.kind, b.kind), (Kind::Number(x), Kind::Number(y)) if x.0.is_nan() && y.0.is_nan())
         {
             return Ok(true);
         }
@@ -145,7 +145,7 @@ impl Vm {
         }
         // Append-only changes are indexed lazily. Deletes invalidate the
         // offsets, so the next lookup rebuilds them from the ordered storage.
-        let mut index = match self.heap.index(id)?.take() {
+        let mut index = match self.heap.take_index(id)? {
             Some(index) => index,
             None => {
                 self.bytes.try_alloc(size_of::<KeyIndex>())?;
@@ -153,7 +153,7 @@ impl Vm {
             }
         };
         let found = self.lookup_index(&mut index, id, keys, len, key);
-        *self.heap.index(id)? = Some(index);
+        self.heap.put_index(&mut self.bytes, id, index)?;
         found
     }
 
@@ -189,7 +189,7 @@ impl Vm {
     }
 
     pub(super) fn invalidate_keys(&mut self, id: Id) -> Exec {
-        if let Some(index) = self.heap.index(id)?.take() {
+        if let Some(index) = self.heap.take_index(id)? {
             self.bytes.release(index.bytes());
         }
         Ok(())

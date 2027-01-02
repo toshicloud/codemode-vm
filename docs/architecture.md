@@ -39,8 +39,8 @@ Every untrusted script runs inside hard, caller-configurable bounds:
 3. **Byte-budgeted allocations (`ByteBudget`):** Dynamic allocations inside the arena, strings, collections, `Uint8Array`, `JSON.stringify`, regexes, and snapshot encoder charge `ByteBudget` (default `64 MiB`) and fail cleanly with `VmError::OutOfMemory` instead of aborting the host process.
 4. **Deterministic CPU bounds (`FuelBudget` & `cpu_budget`):** Loops, call frames, and linear builtins (`repeat`, `join`, `JSON.stringify`, string/regex scans) consume `FuelBudget` (default `50_000_000`). A regex search pays for all the text left. Repeated searches over large text (`/g`, `split`, an `exec` loop) can pay less: an estimate from the text each one reads and the size of the pattern. Optional `VmConfig::cpu_budget` bounds elapsed time across active execution slices while excluding host waits.
 5. **Stackless execution:** JS calls, `async`/`await` suspensions, array/string callbacks, and `structuredClone`/`JSON.stringify` traversals run on explicit VM stacks bounded by `max_call_depth` (default `128`), never via unbounded native Rust recursion.
-6. **Bounded console capture:** `console.*` output is capped at `max_console_bytes` (default `64 KiB`).
-7. **Deterministic replay hooks:** Hosts control `rng_seed` and `clock_ms` via `VmConfig`, keeping runs reproducible without ambient wall-clock or OS entropy access.
+6. **Bounded console capture:** `console.*` output is capped at `max_console_bytes` (default `64 KiB`) and stops formatting nested containers past depth 64 to prevent stack overflows and runaway output.
+7. **Deterministic replay hooks & suspension limit:** Hosts control `rng_seed` and `clock_ms` via `VmConfig`. `Date.now()` defaults to `SystemTime::now()` unless a deterministic `clock_ms` callback is configured. Optional `VmConfig::max_suspensions` bounds the number of host-work suspensions per run.
 
 ## Execution Lifecycle
 
@@ -51,7 +51,7 @@ Driving `vm.step()` yields one of four `StepResult` variants:
 - `StepResult::Yielded` — cooperative fuel slice boundary; call `step()` again.
 - `StepResult::Suspended(WaitSet)` — the script is awaiting host work (`to_dispatch`, `to_cancel`, `draining`), holding zero parked OS threads. Reply with resolved or rejected call results and continue stepping.
 - `StepResult::Completed(Outcome)` — normal completion with JSON return value, captured console entries, updated per-key `state` entries, provenance labels, and `DrainReport`.
-- `StepResult::Failed(FailureReport)` — compile/runtime/resource failure with typed error, stack trace (when available), console output, and `DrainReport`.
+- `StepResult::Failed(FailureReport)` — uncaught runtime failure (or resource stop once a host call has been registered, with `resource_error: Some(...)` so `CallNursery` can finish draining) with typed error, stack trace (when available), console output, and `DrainReport`. Compile errors from `compile_script` and budget/resource errors before any host call is registered may return `Err(VmError)` directly rather than `StepResult::Failed(FailureReport)`.
 
 ## Structured Concurrency (`CallNursery`)
 

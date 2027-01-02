@@ -5,30 +5,34 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::arena::{Arena, Binding, Cell, exception, exception_owned, invalid, utf16_len};
+use crate::arena::{Arena, Cell, exception, exception_owned, invalid, utf16_len};
 use crate::budget::{ByteBudget, DEFAULT_MAX_FUEL, DEFAULT_MAX_HEAP_BYTES, FuelBudget};
-use crate::bytecode::{Chunk, Constant, Op, Test};
+use crate::bytecode::{Chunk, Constant, Op, Store, Test};
 use crate::compiler::{CompileOptions, Program};
 use crate::error::{RuntimeError, VmError};
 use crate::host::Label;
 use crate::nursery::{CallNursery, DrainReport, WaitSet};
 use crate::regex_engine::RegexEngine;
-use crate::value::{Id, Kind, Native, Value};
+use crate::value::*;
 
 mod arrays;
+mod async_builtins;
 mod bridge;
 mod builtins;
 mod callbacks;
 mod collections;
 mod date;
+mod dispatch;
 mod encoding;
 mod import;
 pub(crate) mod index;
+pub(crate) mod iterators;
 mod json;
 mod matching;
 mod numeric;
 mod objects;
 mod session;
+mod shapes;
 #[cfg(feature = "snapshots")]
 mod snapshot;
 use session::Session;
@@ -44,6 +48,7 @@ mod control;
 mod diagnostics;
 mod output;
 mod properties;
+use builtins::Args;
 use control::{Flow, Frame, Handler};
 
 type Exec<T = ()> = Result<T, VmError>;
@@ -68,9 +73,15 @@ pub struct VmConfig {
     pub cpu_budget: Option<std::time::Duration>,
     pub max_call_depth: usize,
     pub max_console_bytes: usize,
+    /// Maximum number of host-work suspensions allowed per run (`None` = unlimited).
+    pub max_suspensions: Option<usize>,
     pub rng_seed: u64,
     pub clock_ms: Option<fn() -> f64>,
     pub compile: CompileOptions,
+    /// Maximum compiled programs retained by a [`BaseImage`] compile cache (0 disables).
+    pub compile_cache_entries: usize,
+    /// Maximum cached source bytes retained by a [`BaseImage`] compile cache (0 disables).
+    pub compile_cache_bytes: usize,
     /// Retain the reply journal needed to snapshot suspended runs (effective when the `snapshots` feature is enabled).
     pub record_snapshots: bool,
     /// Enable isolated indirect `eval()` for trusted local expressions
@@ -88,9 +99,12 @@ impl Default for VmConfig {
             cpu_budget: None,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_console_bytes: DEFAULT_MAX_CONSOLE_BYTES,
+            max_suspensions: None,
             rng_seed: 0x544f_5348_495f_564d,
             clock_ms: None,
             compile: CompileOptions::default(),
+            compile_cache_entries: crate::compiler::DEFAULT_COMPILE_CACHE_ENTRIES,
+            compile_cache_bytes: crate::compiler::DEFAULT_COMPILE_CACHE_BYTES,
             record_snapshots: true,
             allow_eval: false,
         }
@@ -166,7 +180,10 @@ pub struct Vm {
     program: Option<Program>,
     heap: Arena,
     text_constants: Vec<Option<Id>>,
+    shapes: shapes::ShapeTable,
+    prop_ics: Vec<shapes::PropIc>,
     stack: Vec<Value>,
+    method_keys: Vec<(usize, usize, Value)>,
     frames: Vec<Frame>,
     handlers: Vec<Handler>,
     frame: Frame,
@@ -195,7 +212,10 @@ impl Vm {
             program: None,
             heap: Arena::default(),
             text_constants: Vec::new(),
+            shapes: Default::default(),
+            prop_ics: Vec::new(),
             stack: Vec::new(),
+            method_keys: Vec::new(),
             frames: Vec::new(),
             handlers: Vec::new(),
             frame: Frame::default(),
@@ -258,7 +278,10 @@ impl Vm {
             ..Default::default()
         };
         self.text_constants = Vec::new();
+        self.shapes = Default::default();
+        self.prop_ics = Vec::new();
         self.stack = Vec::new();
+        self.method_keys = Vec::new();
         self.frames = Vec::new();
         self.handlers = Vec::new();
         self.frame = Frame::default();
@@ -291,9 +314,11 @@ impl Vm {
             self.finish()
         } else {
             self.fuel.begin_slice();
-            let slice = self.fuel.check_time()
-                .and_then(|_| self.prepare(&mut program.chunk))
-                .and_then(|_| self.run_slice(&mut program.chunk))
+            let slice = self
+                .fuel
+                .check_time()
+                .and_then(|_| self.prepare(&mut program))
+                .and_then(|_| self.run_slice(&mut program))
                 .and_then(|step| self.fuel.check_time().map(|()| step));
             self.fuel.end_slice();
             match slice {
@@ -310,101 +335,6 @@ impl Vm {
             self.program = Some(program);
         }
         result
-    }
-
-    fn run_slice(&mut self, chunk: &mut Chunk) -> Exec<StepResult> {
-        self.fuel.check_time()?;
-        let start = self.fuel.consumed();
-        loop {
-            self.fuel.consume(1)?;
-            if self.heap.due(&self.bytes) {
-                self.collect()?;
-            }
-            #[cfg(feature = "indirect-eval")]
-            if let Some(source) = self.session.eval.take() {
-                match self.indirect(chunk, source) {
-                    Ok(()) => continue,
-                    Err(VmError::Exception {
-                        kind,
-                        message,
-                        label,
-                    }) => {
-                        let v = self.exception_value(chunk, kind, message, label)?;
-                        if let Some(r) = self.unwind(chunk, Flow::Throw(v))? {
-                            return Ok(r);
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if self.heap.tasks.idle {
-                if let Some(result) = self.schedule(chunk)? {
-                    return Ok(result);
-                }
-                if self.fuel.consumed() - start >= SLICE {
-                    return Ok(StepResult::Yielded);
-                }
-                continue;
-            }
-            if let Some((out, _)) = self.frame.executor {
-                self.stack.truncate(self.frame.base);
-                self.restore_caller(Value::new(Kind::Promise(out)))?;
-                continue;
-            }
-            if let Some((out, prior)) = self.frame.callback {
-                let result = self.pop()?;
-                self.finish_callback(out, prior, Reply::ok(result))?;
-                continue;
-            }
-            let op = if self.frame.driver.is_some() {
-                Op::Tick
-            } else {
-                let op = *chunk.code.get(self.frame.pc as usize).ok_or_else(invalid)?;
-                self.frame.pc = self.frame.pc.checked_add(1).ok_or_else(invalid)?;
-                op
-            };
-            self.ensure_bytes(chunk, op)?;
-            let flow = match self.execute(chunk, op) {
-                Ok(flow) => flow,
-                Err(VmError::Exception {
-                    kind,
-                    message,
-                    label,
-                }) => {
-                    let value = self.exception_value(chunk, kind, message, label)?;
-                    Flow::Throw(value)
-                }
-                Err(e) => return Err(e),
-            };
-            if !matches!(flow, Flow::Normal)
-                && let Some(result) = self.unwind(chunk, flow)?
-            {
-                return Ok(result);
-            }
-            if self.fuel.consumed() - start >= SLICE {
-                return Ok(StepResult::Yielded);
-            }
-        }
-    }
-
-    pub(super) fn exception_value(
-        &mut self,
-        chunk: &Chunk,
-        kind: &'static str,
-        message: Cow<'static, str>,
-        label: Label,
-    ) -> Exec<Value> {
-        let msg = match message {
-            Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
-            Cow::Owned(s) => {
-                self.fuel.consume(s.len() as u64)?;
-                self.bytes.try_alloc(s.capacity())?;
-                Value::new(Kind::Text(self.alloc(Cell::Text(s))?)).tagged(label)
-            }
-        };
-        self.make_error(Some(chunk), kind, msg)
-            .map(|v| v.tagged(label))
     }
 
     fn push(&mut self, v: Value) -> Exec {
@@ -430,11 +360,35 @@ impl Vm {
         )))
     }
     fn object(&mut self) -> Exec<Value> {
-        Ok(Value::new(Kind::Object(
-            self.alloc(Cell::Object(Vec::new(), None))?,
-        )))
+        Ok(Value::new(Kind::Object(self.alloc(Cell::Object(
+            Vec::new(),
+            None,
+            shapes::ROOT,
+        ))?)))
     }
 
+    fn reserve_locals(&mut self, count: u16) -> Exec {
+        debug_assert_eq!(self.stack.len(), self.frame.base);
+        self.fuel.consume(u64::from(count))?;
+        self.bytes.grow_vec(&mut self.stack, usize::from(count))?;
+        self.stack.resize(
+            self.frame.base + usize::from(count),
+            Value::new(Kind::Uninitialized),
+        );
+        Ok(())
+    }
+
+    fn initialized(value: Value) -> Exec<Value> {
+        if value.kind == Kind::Uninitialized {
+            return Err(exception(
+                "ReferenceError",
+                "binding accessed before initialization",
+            ));
+        }
+        Ok(value)
+    }
+
+    #[inline(always)]
     fn execute(&mut self, chunk: &Chunk, op: Op) -> Exec<Flow> {
         use Op::*;
         match op {
@@ -463,7 +417,23 @@ impl Vm {
                     "assignment to an undeclared variable",
                 ));
             }
-            Enter => {
+            Enter => self.reserve_locals(chunk.locals)?,
+            Locals(count) => self.reserve_locals(count)?,
+            ClearLocals(first, count) => {
+                let start = self.frame.base + usize::from(first);
+                self.fuel.consume(u64::from(count))?;
+                self.stack
+                    .get_mut(start..start + usize::from(count))
+                    .ok_or_else(invalid)?
+                    .fill(Value::new(Kind::Uninitialized));
+            }
+            InitVar(slot) => {
+                *self
+                    .stack
+                    .get_mut(self.frame.base + usize::from(slot))
+                    .ok_or_else(invalid)? = Value::UNDEFINED;
+            }
+            Capture => {
                 self.frame.env = Some(self.alloc(Cell::Env {
                     parent: self.frame.env,
                     vars: Vec::new(),
@@ -482,7 +452,7 @@ impl Vm {
                     self.handlers.last_mut().ok_or_else(invalid)?.env = self.frame.env;
                 }
             }
-            Declare(symbol, immutable, initialized) => {
+            Declare(initialized) => {
                 let Cell::Env { vars, .. } =
                     self.heap.get_mut(self.frame.env.ok_or_else(invalid)?)?
                 else {
@@ -493,36 +463,44 @@ impl Vm {
                 } else {
                     Value::new(Kind::Uninitialized)
                 };
-                self.bytes.push(
-                    vars,
-                    Binding {
-                        symbol,
-                        immutable,
-                        value,
-                    },
-                )?;
+                self.bytes.push(vars, value)?;
             }
-            Read(symbol) | Write(symbol, _) => {
-                let (env, index, binding) =
-                    self.heap.resolve(&mut self.fuel, self.frame.env, symbol)?;
-                if !matches!(op, Write(_, true)) && binding.value.kind == Kind::Uninitialized {
-                    return Err(exception(
-                        "ReferenceError",
-                        "binding accessed before initialization",
-                    ));
-                }
-                if let Write(_, init) = op {
-                    if !init && binding.immutable {
+            MissingBinding => return Err(exception("ReferenceError", "binding not found")),
+            GetLocal(slot) => {
+                let value = *self
+                    .stack
+                    .get(self.frame.base + usize::from(slot))
+                    .ok_or_else(invalid)?;
+                self.push(Self::initialized(value)?)?;
+            }
+            Read(hops, slot) => {
+                let value = *self
+                    .heap
+                    .resolve(&mut self.fuel, self.frame.env, hops, slot)?;
+                self.push(Self::initialized(value)?)?;
+            }
+            SetLocal(slot, store) | Write(_, slot, store) => {
+                // Initializers consume their value; assignments leave the RHS as the result.
+                let value = if matches!(store, Store::Init) {
+                    self.pop()?
+                } else {
+                    self.top()?
+                };
+                let target = if let Write(hops, ..) = op {
+                    self.heap
+                        .resolve(&mut self.fuel, self.frame.env, hops, slot)?
+                } else {
+                    self.stack
+                        .get_mut(self.frame.base + usize::from(slot))
+                        .ok_or_else(invalid)?
+                };
+                if !matches!(store, Store::Init) {
+                    Self::initialized(*target)?;
+                    if matches!(store, Store::Const) {
                         return Err(exception("TypeError", "assignment to constant variable"));
                     }
-                    let value = self.top()?;
-                    let Cell::Env { vars, .. } = self.heap.get_mut(env)? else {
-                        return Err(invalid());
-                    };
-                    vars.get_mut(index).ok_or_else(invalid)?.value = value;
-                } else {
-                    self.push(binding.value)?;
                 }
+                *target = value;
             }
             This => self.push(self.frame.receiver)?,
             Callee => self.push(self.frame.callee)?,
@@ -534,22 +512,13 @@ impl Vm {
                 })?;
                 self.push(Value::new(Kind::Function(id)))?;
             }
-            Argument(i) => {
-                let v = self
-                    .heap
-                    .array(self.frame.args.ok_or_else(invalid)?)?
-                    .get(i as usize)
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
+            Argument(i) => self.push(self.frame.argument(self, i)?)?,
+            Rest(i) => {
+                let v = self.rest(i)?;
                 self.push(v)?;
             }
-            Rest(i) | Slice(i) => {
-                let id = if matches!(op, Rest(_)) {
-                    self.frame.args
-                } else {
-                    self.pop()?.id()
-                }
-                .ok_or_else(invalid)?;
+            Slice(i) => {
+                let id = self.pop()?.id().ok_or_else(invalid)?;
                 let v = self.array()?;
                 self.extend(v, id, i as usize)?;
                 self.push(v)?;
@@ -613,6 +582,11 @@ impl Vm {
             }
             Spread => {
                 let v = self.pop()?;
+                if matches!(v.kind, Kind::Iterator(_)) {
+                    let target = self.pop()?;
+                    self.start_iter_spread(v, target)?;
+                    return Ok(Flow::Normal);
+                }
                 let id = self.iterable(v)?;
                 self.extend(self.top()?, id, 0)?;
             }
@@ -630,8 +604,38 @@ impl Vm {
             }
             Iterable => {
                 let v = self.pop()?;
+                if matches!(v.kind, Kind::Iterator(_)) {
+                    self.start_iter_iterable(v)?;
+                    return Ok(Flow::Normal);
+                }
                 let id = self.iterable(v)?;
                 self.push(Value::new(Kind::Array(id)).tagged(v.label))?;
+            }
+            GetProp(site) | GetMethodProp(site) => {
+                let obj = self.top()?;
+                let v = self.get_prop(chunk, site, obj)?;
+                if matches!(op, GetMethodProp(_)) {
+                    if !matches!(v.kind, Kind::Function(_) | Kind::Native(_)) {
+                        let key = self.prop_key(chunk, site)?;
+                        self.record_method_key(self.frames.len(), self.stack.len(), key, v)?;
+                    }
+                    self.push(v)?;
+                } else {
+                    *self.stack.last_mut().ok_or_else(invalid)? = v;
+                }
+            }
+            SetProp(site) => {
+                let v = self.pop()?;
+                let obj = self.pop()?;
+                self.set_prop(chunk, site, obj, v)?;
+                self.push(v)?;
+            }
+            SaveOldProp => {
+                let old = self.pop()?;
+                let obj = self.pop()?;
+                self.push(old)?;
+                self.push(obj)?;
+                self.push(old)?;
             }
             Set | Define => {
                 let v = self.pop()?;
@@ -664,11 +668,20 @@ impl Vm {
                 if matches!(op, GetKeep) {
                     self.push(key)?;
                 }
+                if matches!(op, GetMethod) {
+                    self.record_method_key(self.frames.len(), self.stack.len(), key, v)?;
+                }
                 self.push(v)?;
             }
-            Call => self.call(chunk)?,
+            Call => self.invoke(chunk, false, None)?,
+            Construct => self.invoke(chunk, true, None)?,
+            CallN(n) => self.invoke(chunk, false, Some(n.into()))?,
+            ConstructN(n) => self.invoke(chunk, true, Some(n.into()))?,
             Return => return Ok(Flow::Return(self.pop()?)),
-            Throw => return Ok(Flow::Throw(self.pop()?)),
+            Throw => {
+                std::hint::cold_path();
+                return Ok(Flow::Throw(self.pop()?));
+            }
             Jump(to) => self.frame.pc = to,
             Branch(test, to) => {
                 let v = self.pop()?;
@@ -686,13 +699,14 @@ impl Vm {
                     self.pop()?;
                     if receiver {
                         self.pop()?;
+                        self.prune_method_keys(self.frames.len(), self.stack.len());
                     }
                     self.push(Value::UNDEFINED)?;
                     self.frame.pc = to;
                 }
             }
             Next(done) => {
-                let Kind::Number(i) = self.pop()?.kind else {
+                let Kind::Number(Num(i)) = self.pop()?.kind else {
                     return Err(invalid());
                 };
                 let id = self.top()?.id().ok_or_else(invalid)?;
@@ -721,7 +735,6 @@ impl Vm {
             },
             Await => self.pause()?,
             Tick => return self.tick(chunk),
-            Construct => self.invoke(chunk, true)?,
             Constructor(Some(i)) => {
                 let Some(crate::bytecode::Constant::Text(name)) = chunk.pool.get(i as usize) else {
                     return Err(invalid());

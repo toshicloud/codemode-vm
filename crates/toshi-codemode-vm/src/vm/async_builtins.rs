@@ -1,0 +1,265 @@
+//! ES2025/ES2026 promise and array async builtins that drive promises without
+//! Rust recursion.
+use super::promises::{FromAsync, FromAsyncStage, Group, callable};
+use super::tasks::{Action, Reaction, Reply};
+use super::*;
+
+impl Vm {
+    /// Promise.try calls its callback synchronously in the current turn and
+    /// settles the result through the callback frame, adopting returned promises.
+    pub(super) fn promise_try(&mut self, chunk: &Chunk, args: Args, base: usize) -> Exec {
+        let callback = args.first(self)?;
+        let out = self.promise()?;
+        if !callable(callback) {
+            self.fuel.consume(args.values(self)?.len() as u64)?;
+            let mut label = callback.label;
+            for &arg in args.values(self)? {
+                label = label.join(self.heap.label(arg)?);
+            }
+            self.stack.truncate(base);
+            let reason = self.exception_value(
+                chunk,
+                "TypeError",
+                std::borrow::Cow::Borrowed("Promise.try requires a function"),
+                label,
+            )?;
+            self.resolve(out, Reply::err(reason))?;
+            return self.push(Value::new(Kind::Promise(out)).tagged(label));
+        }
+        let count = args.forward(self, base, Value::UNDEFINED, callback)?;
+        self.save_frame()?;
+        self.frame = Frame {
+            callback: Some((out, None)),
+            base,
+            ..Frame::default()
+        };
+        self.heap.tasks.idle = false;
+        if let Err(e) = self.invoke(chunk, false, Some(count)) {
+            if let VmError::Exception {
+                kind,
+                message,
+                label,
+            } = e
+            {
+                let reason = self.exception_value(chunk, kind, message, label)?;
+                self.finish_callback(out, None, Reply::err(reason))?;
+            } else {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Start Array.fromAsync by queueing a microtask that drives the sequential
+    /// await/map state machine without Rust recursion.
+    pub(super) fn start_array_from_async(
+        &mut self,
+        items: Value,
+        callback: Value,
+        this: Value,
+    ) -> Exec<Value> {
+        let out = self.promise()?;
+        let label = items.label.join(callback.label).join(this.label);
+        let output = self.array()?.tagged(items.label);
+        if callback.kind != Kind::Undefined && !callable(callback) {
+            let reason = self.make_error(
+                None,
+                "TypeError",
+                Value::atom(Atom::InvalidAsyncMapper).tagged(callback.label),
+            )?;
+            self.resolve(out, Reply::err(reason))?;
+            return Ok(Value::new(Kind::Promise(out)).tagged(label));
+        }
+        let input = match self.array_from(items) {
+            Ok(v) => v.tagged(items.label),
+            Err(VmError::Exception {
+                kind,
+                message,
+                label,
+            }) => {
+                let reason = self.exception_reason(kind, message, label)?;
+                self.resolve(out, Reply::err(reason))?;
+                return Ok(Value::new(Kind::Promise(out)).tagged(label));
+            }
+            Err(e) => return Err(e),
+        };
+        self.fuel.consume(1)?;
+        self.state_mut(out)?.group = Some(Group {
+            values: output,
+            remaining: 0,
+            method: PromiseMethod::FromAsync,
+            from_async: Some(FromAsync {
+                input,
+                callback,
+                this,
+                current: Value::UNDEFINED,
+                index: 0,
+                stage: FromAsyncStage::Start,
+                label,
+            }),
+        });
+        self.enqueue(
+            Reaction {
+                source: out,
+                action: Action::FromAsync { out },
+            },
+            Reply::ok(Value::UNDEFINED),
+        )?;
+        Ok(Value::new(Kind::Promise(out)).tagged(label))
+    }
+
+    fn async_from_state_mut(&mut self, out: Id) -> Exec<&mut FromAsync> {
+        self.state_mut(out)?
+            .group
+            .as_mut()
+            .and_then(|g| g.from_async.as_mut())
+            .ok_or_else(invalid)
+    }
+
+    pub(super) fn async_from_step(&mut self, chunk: &Chunk, out: Id, reply: Reply) -> Exec {
+        if self.state_of(out)?.result.is_some() {
+            return Ok(());
+        }
+        let Some(group) = self.state_of(out)?.group.as_ref() else {
+            return Ok(());
+        };
+        let Some(state) = group.from_async.as_ref() else {
+            return Ok(());
+        };
+        let (stage, callback, mut label) = (state.stage, state.callback, state.label);
+        match stage {
+            FromAsyncStage::Start => self.async_from_next(chunk, out),
+            FromAsyncStage::Item => {
+                if reply.rejected {
+                    return self.async_from_fail(out, reply);
+                }
+                label = label.join(self.heap.label(reply.value)?);
+                let item = reply.value.tagged(label);
+                if callback.kind == Kind::Undefined {
+                    let output = self.state_of(out)?.group.as_ref().ok_or_else(invalid)?.values;
+                    self.append(output, item)?;
+                    let state = self.async_from_state_mut(out)?;
+                    state.index += 1;
+                    state.label = label;
+                    self.async_from_next(chunk, out)
+                } else {
+                    let state = self.async_from_state_mut(out)?;
+                    state.current = item;
+                    state.label = label;
+                    self.async_from_call_map(chunk, out, item)
+                }
+            }
+            FromAsyncStage::Mapped => {
+                if reply.rejected {
+                    return self.async_from_fail(out, reply);
+                }
+                label = label.join(self.heap.label(reply.value)?);
+                let item = reply.value.tagged(label);
+                let output = self.state_of(out)?.group.as_ref().ok_or_else(invalid)?.values;
+                self.append(output, item)?;
+                let state = self.async_from_state_mut(out)?;
+                state.index += 1;
+                state.label = label;
+                self.async_from_next(chunk, out)
+            }
+        }
+    }
+
+    fn async_from_fail(&mut self, out: Id, reply: Reply) -> Exec {
+        self.state_mut(out)?.group = None;
+        self.resolve(out, reply)
+    }
+
+    fn async_from_next(&mut self, chunk: &Chunk, out: Id) -> Exec {
+        loop {
+            let (input, callback, index, label, output) = {
+                let group = self.state_of(out)?.group.as_ref().ok_or_else(invalid)?;
+                let state = group.from_async.as_ref().ok_or_else(invalid)?;
+                (
+                    state.input,
+                    state.callback,
+                    state.index,
+                    state.label,
+                    group.values,
+                )
+            };
+            let input_id = input.id().ok_or_else(invalid)?;
+            let len = self.heap.array(input_id)?.len();
+            if index >= len {
+                let result = output.tagged(label);
+                self.state_mut(out)?.group = None;
+                self.resolve(out, Reply::ok(result))?;
+                return Ok(());
+            }
+            self.fuel.consume(1)?;
+            let raw = *self.heap.array(input_id)?.get(index).ok_or_else(invalid)?;
+            let item = if raw.kind == Kind::Hole {
+                Value::UNDEFINED
+            } else {
+                raw
+            }
+            .tagged(label);
+            {
+                let state = self.async_from_state_mut(out)?;
+                state.current = item;
+                state.stage = FromAsyncStage::Item;
+            }
+            let awaited = match item.kind {
+                Kind::Promise(id) => Some(id),
+                _ => self.thenable_promise(item)?,
+            };
+            if let Some(id) = awaited {
+                self.link(out, id)?;
+                self.subscribe(id, Action::FromAsync { out })?;
+                return Ok(());
+            }
+            if callback.kind == Kind::Undefined {
+                self.append(output, item)?;
+                let state = self.async_from_state_mut(out)?;
+                state.index += 1;
+                continue;
+            }
+            return self.async_from_call_map(chunk, out, item);
+        }
+    }
+
+    fn async_from_call_map(&mut self, chunk: &Chunk, out: Id, item: Value) -> Exec {
+        let (callback, this, index, label) = {
+            let group = self.state_of(out)?.group.as_ref().ok_or_else(invalid)?;
+            let state = group.from_async.as_ref().ok_or_else(invalid)?;
+            (state.callback, state.this, state.index, state.label)
+        };
+        let step = self.promise()?;
+        self.link(out, step)?;
+        self.subscribe(step, Action::FromAsync { out })?;
+        {
+            let state = self.async_from_state_mut(out)?;
+            state.stage = FromAsyncStage::Mapped;
+            state.current = item;
+        }
+        self.frame = Frame {
+            callback: Some((step, None)),
+            base: self.stack.len(),
+            ..Frame::default()
+        };
+        self.heap.tasks.idle = false;
+        self.push(this)?;
+        self.push(callback)?;
+        self.push(item)?;
+        self.push(Value::number(index as f64).tagged(label))?;
+        if let Err(e) = self.invoke(chunk, false, Some(2)) {
+            if let VmError::Exception {
+                kind,
+                message,
+                label,
+            } = e
+            {
+                let reason = self.exception_value(chunk, kind, message, label)?;
+                self.finish_callback(step, None, Reply::err(reason))?;
+            } else {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}

@@ -11,28 +11,29 @@ fn index(name: &str) -> Option<u32> {
 impl Vm {
     pub(super) fn object_tag(&self, receiver: Value) -> Exec<Value> {
         let tag = match receiver.kind {
-            Kind::Undefined | Kind::Hole => "[object Undefined]",
-            Kind::Null => "[object Null]",
-            Kind::Bool(_) => "[object Boolean]",
-            Kind::Number(_) | Kind::Native(Native::Prototype("Number")) => "[object Number]",
-            Kind::Static(_) | Kind::Text(_) | Kind::Native(Native::Prototype("String")) => {
-                "[object String]"
+            Kind::Undefined | Kind::Hole => Atom::TagUndefined,
+            Kind::Null => Atom::TagNull,
+            Kind::Bool(_) => Atom::TagBoolean,
+            Kind::Number(_) | Kind::Native(Native::Prototype(ProtoId::Number)) => Atom::TagNumber,
+            Kind::Static(_) | Kind::Text(_) | Kind::Native(Native::Prototype(ProtoId::String)) => {
+                Atom::TagString
             }
-            Kind::Array(_) | Kind::Native(Native::Prototype("Array")) => "[object Array]",
-            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) => {
-                "[object Error]"
+            Kind::Array(_) | Kind::Native(Native::Prototype(ProtoId::Array)) => Atom::TagArray,
+            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) => {
+                Atom::TagError
             }
-            Kind::RegExp(_) => "[object RegExp]",
-            Kind::Date(_) => "[object Date]",
-            Kind::Map(_) => "[object Map]",
-            Kind::Set(_) => "[object Set]",
-            Kind::Promise(_) => "[object Promise]",
-            Kind::Url(_) => "[object URL]",
-            Kind::UrlSearchParams(_) => "[object URLSearchParams]",
-            Kind::Uint8Array(_) => "[object Uint8Array]",
-            Kind::Native(Native::Builtin("Math")) => "[object Math]",
-            Kind::Native(Native::Builtin("JSON")) => "[object JSON]",
-            Kind::Native(Native::Builtin("Reflect")) => "[object Reflect]",
+            Kind::RegExp(_) => Atom::TagRegExp,
+            Kind::Date(_) => Atom::TagDate,
+            Kind::Map(_) => Atom::TagMap,
+            Kind::Set(_) => Atom::TagSet,
+            Kind::Promise(_) => Atom::TagPromise,
+            Kind::Url(_) => Atom::TagUrl,
+            Kind::UrlSearchParams(_) => Atom::TagUrlSearchParams,
+            Kind::Uint8Array(_) => Atom::TagUint8Array,
+            Kind::Iterator(_) => Atom::TagIterator,
+            Kind::Native(Native::Builtin(Bi::Math)) => Atom::TagMath,
+            Kind::Native(Native::Builtin(Bi::Json)) => Atom::TagJson,
+            Kind::Native(Native::Builtin(Bi::Reflect)) => Atom::TagReflect,
             Kind::Object(_)
             | Kind::Host(_)
             | Kind::Native(
@@ -42,11 +43,11 @@ impl Vm {
                 | Native::Mcp
                 | Native::Server(_)
                 | Native::Prototype(_),
-            ) => "[object Object]",
-            Kind::Function(_) | Kind::Native(_) => "[object Function]",
+            ) => Atom::TagObject,
+            Kind::Function(_) | Kind::Native(_) => Atom::TagFunction,
             Kind::Uninitialized => return Err(invalid()),
         };
-        Ok(Value::new(Kind::Static(tag)).tagged(receiver.label))
+        Ok(Value::atom(tag).tagged(receiver.label))
     }
 
     pub(in crate::vm) fn null_object(&mut self) -> Exec<Value> {
@@ -57,14 +58,14 @@ impl Vm {
 
     pub(super) fn object_call(
         &mut self,
-        method: &str,
-        args: Id,
+        method: Bi,
+        args: Args,
         a: Value,
         b: Value,
     ) -> Exec<Value> {
-        if method == "Object.is" {
+        if method == Bi::ObjectIs {
             let same = match (a.kind, b.kind) {
-                (Kind::Number(x), Kind::Number(y)) => {
+                (Kind::Number(Num(x)), Kind::Number(Num(y))) => {
                     x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
                 }
                 _ if a.string() && b.string() => {
@@ -77,7 +78,7 @@ impl Vm {
             };
             return Ok(Value::new(Kind::Bool(same)).tagged(a.label.join(b.label)));
         }
-        if method == "Object.create" {
+        if method == Bi::ObjectCreate {
             if a.kind != Kind::Null || b.kind != Kind::Undefined {
                 return Err(exception(
                     "TypeError",
@@ -91,7 +92,7 @@ impl Vm {
         }
         let a = a.tagged(self.heap.label(a)?);
         match method {
-            "Object.hasOwn" => {
+            Bi::ObjectHasOwn => {
                 let key = self.stringify(b)?;
                 let name = self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
@@ -113,7 +114,7 @@ impl Vm {
                 };
                 Ok(Value::new(Kind::Bool(yes)).tagged(a.label.join(key.label)))
             }
-            "Object.fromEntries" => {
+            Bi::ObjectFromEntries => {
                 let id = self.iterable(a)?;
                 let out = self.object()?.tagged(a.label);
                 for i in 0..self.heap.array(id)?.len() {
@@ -125,22 +126,22 @@ impl Vm {
                     ) {
                         return Err(exception("TypeError", "entry must be an object"));
                     }
-                    let key = self.get(item, Value::new(Kind::Static("0")))?;
-                    let value = self.get(item, Value::new(Kind::Static("1")))?;
+                    let key = self.get(item, Value::atom(Atom::Zero))?;
+                    let value = self.get(item, Value::atom(Atom::One))?;
                     let label = a.label.join(item.label).join(key.label);
                     self.set(out, key.tagged(label), value.tagged(label))?;
                 }
                 Ok(out)
             }
-            "Object.assign" => {
-                for i in 1..self.heap.array(args)?.len() {
+            Bi::ObjectAssign => {
+                for i in 1..args.values(self)?.len() {
                     self.fuel.consume(1)?;
-                    let src = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let src = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     self.for_own(src, |vm, key, value| vm.set(a, key, value))?;
                 }
                 Ok(a)
             }
-            "Object.getOwnPropertyDescriptor" => {
+            Bi::ObjectGetOwnPropertyDescriptor => {
                 let key = self.stringify(b)?;
                 let name = self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
@@ -182,18 +183,18 @@ impl Vm {
                 };
                 let desc = self.object()?;
                 let yes = Value::new(Kind::Bool(true));
-                self.set(desc, Value::new(Kind::Static("value")), value)?;
-                self.set(desc, Value::new(Kind::Static("writable")), yes)?;
+                self.set(desc, Value::atom(Atom::Value), value)?;
+                self.set(desc, Value::atom(Atom::Writable), yes)?;
                 self.set(
                     desc,
-                    Value::new(Kind::Static("enumerable")),
+                    Value::atom(Atom::Enumerable),
                     Value::new(Kind::Bool(enumerable)),
                 )?;
-                self.set(desc, Value::new(Kind::Static("configurable")), yes)?;
+                self.set(desc, Value::atom(Atom::Configurable), yes)?;
                 Ok(desc.tagged(label).tagged(value.label))
             }
-            "Object.getOwnPropertyNames" | "Reflect.ownKeys" => {
-                if method == "Reflect.ownKeys"
+            Bi::ObjectGetOwnPropertyNames | Bi::ReflectOwnKeys => {
+                if method == Bi::ReflectOwnKeys
                     && !matches!(
                         a.kind,
                         Kind::Object(_)
@@ -218,40 +219,40 @@ impl Vm {
                 }
                 let out = self.array()?.tagged(a.label);
                 self.for_own(a, |vm, key, _| vm.append(out, key))?;
-                let extra: &[&'static str] = match a.kind {
+                let extra: &[Atom] = match a.kind {
                     Kind::Array(id) => match self.heap.get(id)? {
-                        Cell::Match(m) if m.input.kind == Kind::Hole => &["length", "raw"],
-                        Cell::Match(_) => &["length", "index", "input", "groups"],
-                        _ => &["length"],
+                        Cell::Match(m) if m.input.kind == Kind::Hole => &[Atom::Length, Atom::Raw],
+                        Cell::Match(_) => &[Atom::Length, Atom::Index, Atom::Input, Atom::Groups],
+                        _ => &[Atom::Length],
                     },
-                    Kind::Static(_) | Kind::Text(_) => &["length"],
-                    Kind::RegExp(_) => &["lastIndex"],
+                    Kind::Static(_) | Kind::Text(_) => &[Atom::Length],
+                    Kind::RegExp(_) => &[Atom::LastIndex],
                     Kind::Object(id)
-                        if let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+                        if let Cell::Object(_, Some(tag), _) = self.heap.get(id)?
                             && let Some(stack) = tag.stack =>
                     {
-                        self.append(out, Value::new(Kind::Static("stack")).tagged(stack.label))?;
+                        self.append(out, Value::atom(Atom::Stack).tagged(stack.label))?;
                         &[]
                     }
                     Kind::Native(Native::Prototype(name)) => {
                         for &(key, _) in builtins::prototype_methods(name) {
-                            self.append(out, Value::new(Kind::Static(key)).tagged(a.label))?;
+                            self.append(out, Value::atom(key).tagged(a.label))?;
                         }
                         &[]
                     }
                     _ => &[],
                 };
                 for &name in extra {
-                    self.append(out, Value::new(Kind::Static(name)).tagged(a.label))?;
+                    self.append(out, Value::atom(name).tagged(a.label))?;
                 }
                 Ok(out)
             }
-            "Object.keys" | "Object.values" | "Object.entries" => {
+            Bi::ObjectKeys | Bi::ObjectValues | Bi::ObjectEntries => {
                 let out = self.array()?.tagged(a.label);
                 self.for_own(a, |vm, key, value| {
                     let item = match method {
-                        "Object.keys" => key,
-                        "Object.values" => value,
+                        Bi::ObjectKeys => key,
+                        Bi::ObjectValues => value,
                         _ => {
                             let pair = vm.array()?;
                             vm.append(pair, key)?;
@@ -276,7 +277,7 @@ impl Vm {
             Kind::Object(id) => {
                 let mut ordered = Vec::new();
                 let result: Exec = (|| {
-                    let Cell::Object(fields, _) = self.heap.get(id)? else {
+                    let Cell::Object(fields, _, _) = self.heap.get(id)? else {
                         return Err(invalid());
                     };
                     for (pos, &(key, value)) in fields.iter().enumerate() {

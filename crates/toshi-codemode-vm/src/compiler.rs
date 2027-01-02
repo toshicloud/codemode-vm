@@ -9,9 +9,12 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
 use crate::error::{CompileError, VmError};
+use std::sync::Arc;
 
+mod cache;
 mod check_tools;
 mod lower;
+pub(crate) use cache::CompileCache;
 
 /// Default maximum source script size (64 KiB).
 pub const DEFAULT_MAX_SCRIPT_BYTES: usize = 64 * 1024;
@@ -21,7 +24,7 @@ const ASYNC_WRAP_PREFIX: &str = "async function __codemode_main__() {\n";
 const ASYNC_WRAP_SUFFIX: &str = "\n}\n";
 
 /// Compilation options for [`compile_script`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompileOptions {
     /// Wrap the script as an implicit `async` function body (enables top-level `await` & `return`).
     pub implicit_async_body: bool,
@@ -47,9 +50,16 @@ impl Default for CompileOptions {
     }
 }
 
-/// A parsed, semantically validated program with owned executable bytecode.
+/// Default maximum number of compiled programs cached on one [`crate::BaseImage`].
+pub const DEFAULT_COMPILE_CACHE_ENTRIES: usize = 64;
+/// Default maximum total cached source bytes on one [`crate::BaseImage`].
+pub const DEFAULT_COMPILE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Shared payload of a compiled [`Program`]. Field access also works through
+/// `Program`'s `Deref` impl.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct Program {
+pub struct ProgramInner {
     /// Original user source code.
     pub source: String,
     /// Whether the script uses `await` at top level or inside async bodies.
@@ -62,6 +72,32 @@ pub struct Program {
     pub options: CompileOptions,
     pub(crate) chunk: Chunk,
 }
+
+/// A parsed, semantically validated program with owned executable bytecode.
+/// Cloning is an `Arc` bump; the bytecode chunk is copied on write only when a
+/// run links helpers or indirect `eval` expressions.
+#[derive(Debug, Clone)]
+pub struct Program {
+    inner: Arc<ProgramInner>,
+}
+
+impl std::ops::Deref for Program {
+    type Target = ProgramInner;
+    fn deref(&self) -> &ProgramInner {
+        &self.inner
+    }
+}
+
+impl Program {
+    pub(crate) fn chunk_mut(&mut self) -> &mut Chunk {
+        &mut Arc::make_mut(&mut self.inner).chunk
+    }
+    pub(crate) fn into_chunk(self) -> Chunk {
+        Arc::unwrap_or_clone(self.inner).chunk
+    }
+}
+
+
 
 /// Parses and validates a JavaScript or erasable TypeScript script via `oxc_parser` and `oxc_semantic`.
 pub fn compile_script(source: &str, options: &CompileOptions) -> Result<Program, VmError> {
@@ -406,12 +442,14 @@ fn compile_inner(source: &str, options: &CompileOptions) -> Result<Program, VmEr
         options.max_heap_bytes,
     )?;
     Ok(Program {
-        chunk,
-        source: crate::ByteBudget::new(options.max_script_bytes).copy(source)?,
-        uses_top_level_await: uses_await,
-        has_return,
-        statement_count,
-        options: options.clone(),
+        inner: Arc::new(ProgramInner {
+            chunk,
+            source: crate::ByteBudget::new(options.max_script_bytes).copy(source)?,
+            uses_top_level_await: uses_await,
+            has_return,
+            statement_count,
+            options: options.clone(),
+        }),
     })
 }
 

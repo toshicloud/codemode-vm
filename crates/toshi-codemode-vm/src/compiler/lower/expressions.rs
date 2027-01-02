@@ -157,10 +157,10 @@ impl Compiler<'_> {
                 let target = self.target(&u.argument, true)?;
                 self.emit(Op::Unary(UnaryOperator::UnaryPlus))?;
                 if !u.prefix {
-                    self.emit(if matches!(target, Target::Member) {
-                        Op::SaveOld
-                    } else {
-                        Op::Dup
+                    self.emit(match target {
+                        Target::Member => Op::SaveOld,
+                        Target::Prop(_) => Op::SaveOldProp,
+                        _ => Op::Dup,
                     })?;
                 }
                 let one = self.constant(Constant::Number(1.))?;
@@ -188,8 +188,8 @@ impl Compiler<'_> {
                 }
                 self.emit(Op::Undefined)?;
                 self.expr(&n.callee)?;
-                self.arguments(&n.arguments)?;
-                self.emit(Op::Construct)
+                let argc = self.arguments(&n.arguments)?;
+                self.emit(argc.map_or(Op::Construct, Op::ConstructN))
             }
             Expression::CallExpression(_)
             | Expression::ChainExpression(_)
@@ -217,12 +217,9 @@ impl Compiler<'_> {
                 self.emit(Op::Undefined)?;
                 let id = self.text("RegExp")?;
                 self.emit(Op::Global(id, false))?;
-                self.emit(Op::Array)?;
                 self.string(pattern)?;
-                self.emit(Op::Append)?;
                 self.string(flags)?;
-                self.emit(Op::Append)?;
-                self.emit(Op::Construct)
+                self.emit(Op::ConstructN(2))
             }
             _ => Err(self.error("expression outside the synchronous subset")),
         }
@@ -331,6 +328,9 @@ impl Compiler<'_> {
             self.patch(skip)?;
             if matches!(target, Target::Member) {
                 self.emit(Op::DropPair)?;
+            } else if matches!(target, Target::Prop(_)) {
+                self.emit(Op::Swap)?;
+                self.emit(Op::Pop)?;
             }
             self.patch(end)
         } else {
@@ -341,8 +341,13 @@ impl Compiler<'_> {
             self.store(target)
         }
     }
-    fn arguments(&mut self, args: &[Argument<'_>]) -> Result {
-        self.emit(Op::Array)?;
+    fn arguments(&mut self, args: &[Argument<'_>]) -> Result<Option<u16>> {
+        let argc = u16::try_from(args.len())
+            .ok()
+            .filter(|_| !args.iter().any(|a| matches!(a, Argument::SpreadElement(_))));
+        if argc.is_none() {
+            self.emit(Op::Array)?;
+        }
         for a in args {
             if let Argument::SpreadElement(s) = a {
                 self.expr(&s.argument)?;
@@ -352,10 +357,12 @@ impl Compiler<'_> {
                     a.as_expression()
                         .ok_or_else(|| self.error("invalid argument"))?,
                 )?;
-                self.emit(Op::Append)?;
+                if argc.is_none() {
+                    self.emit(Op::Append)?;
+                }
             }
         }
-        Ok(())
+        Ok(argc)
     }
     pub(super) fn member_key(&mut self, m: &MemberExpression<'_>) -> Result {
         match m {
@@ -379,6 +386,16 @@ impl Compiler<'_> {
         self.chain(m.object(), guards)?;
         if m.optional() {
             self.guard(guards, false)?;
+        }
+        if let MemberExpression::StaticMemberExpression(member) = m {
+            let key = self.text(member.property.name.as_str())?;
+            let site = self.prop_site(key)?;
+            self.at(m.span());
+            return self.emit(if method {
+                Op::GetMethodProp(site)
+            } else {
+                Op::GetProp(site)
+            });
         }
         self.member_key(m)?;
         self.at(m.span());
@@ -412,9 +429,9 @@ impl Compiler<'_> {
         if c.optional {
             self.guard(guards, true)?;
         }
-        self.arguments(&c.arguments)?;
+        let argc = self.arguments(&c.arguments)?;
         self.at(c.span);
-        self.emit(Op::Call)
+        self.emit(argc.map_or(Op::Call, Op::CallN))
     }
     fn chain(&mut self, e: &Expression<'_>, guards: &mut Vec<u32>) -> Result {
         match e {

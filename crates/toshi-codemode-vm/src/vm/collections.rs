@@ -59,8 +59,8 @@ impl Storage {
             }
             return Ok(());
         }
-        if key.kind == Kind::Number(0.) {
-            key.kind = Kind::Number(0.); // Canonicalize -0 without dropping its label.
+        if key.kind == Kind::Number(Num(0.)) {
+            key.kind = Kind::Number(Num(0.)); // Canonicalize -0 without dropping its label.
         }
         let Cell::Array(items) = vm.heap.get_mut(self.id)? else {
             return Err(invalid());
@@ -82,6 +82,10 @@ enum View {
 
 impl Vm {
     pub(super) fn collections_get(&self, obj: Value, key: &str) -> Exec<Option<Value>> {
+        if obj.kind == Kind::Native(Native::Builtin(Bi::Map)) {
+            return Ok((key == "groupBy")
+                .then(|| Value::new(Kind::Native(Native::Builtin(Bi::MapGroupBy)))));
+        }
         let map = match obj.kind {
             Kind::Map(_) => true,
             Kind::Set(_) => false,
@@ -96,64 +100,66 @@ impl Vm {
             }
             "constructor" => {
                 if map {
-                    "Map"
+                    Bi::Map
                 } else {
-                    "Set"
+                    Bi::Set
                 }
             }
             "has" => {
                 if map {
-                    "Map.has"
+                    Bi::MapHas
                 } else {
-                    "Set.has"
+                    Bi::SetHas
                 }
             }
             "delete" => {
                 if map {
-                    "Map.delete"
+                    Bi::MapDelete
                 } else {
-                    "Set.delete"
+                    Bi::SetDelete
                 }
             }
             "clear" => {
                 if map {
-                    "Map.clear"
+                    Bi::MapClear
                 } else {
-                    "Set.clear"
+                    Bi::SetClear
                 }
             }
             "entries" => {
                 if map {
-                    "Map.entries"
+                    Bi::MapEntries
                 } else {
-                    "Set.entries"
+                    Bi::SetEntries
                 }
             }
             "forEach" => {
                 if map {
-                    "Map.forEach"
+                    Bi::MapForEach
                 } else {
-                    "Set.forEach"
+                    Bi::SetForEach
                 }
             }
-            "keys" if map => "Map.keys",
+            "keys" if map => Bi::MapKeys,
             "keys" | "values" => {
                 if map {
-                    "Map.values"
+                    Bi::MapValues
                 } else {
-                    "Set.values"
+                    Bi::SetValues
                 }
             }
-            "get" if map => "Map.get",
-            "set" if map => "Map.set",
-            "add" if !map => "Set.add",
-            "union" if !map => "Set.union",
-            "intersection" if !map => "Set.intersection",
-            "difference" if !map => "Set.difference",
-            "symmetricDifference" if !map => "Set.symmetricDifference",
-            "isSubsetOf" if !map => "Set.isSubsetOf",
-            "isSupersetOf" if !map => "Set.isSupersetOf",
-            "isDisjointFrom" if !map => "Set.isDisjointFrom",
+            "get" if map => Bi::MapGet,
+            "set" if map => Bi::MapSet,
+            "getOrInsert" if map => Bi::MapGetOrInsert,
+            "getOrInsertComputed" if map => Bi::MapGetOrInsertComputed,
+            "add" if !map => Bi::SetAdd,
+            "union" if !map => Bi::SetUnion,
+            "intersection" if !map => Bi::SetIntersection,
+            "difference" if !map => Bi::SetDifference,
+            "symmetricDifference" if !map => Bi::SetSymmetricDifference,
+            "isSubsetOf" if !map => Bi::SetIsSubsetOf,
+            "isSupersetOf" if !map => Bi::SetIsSupersetOf,
+            "isDisjointFrom" if !map => Bi::SetIsDisjointFrom,
             _ => return Ok(None),
         };
         Ok(Some(Value::new(Kind::Native(Native::Builtin(name)))))
@@ -161,34 +167,43 @@ impl Vm {
 
     pub(super) fn collections_call(
         &mut self,
-        method: &'static str,
+        method: Bi,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let args = self.heap.array(args)?;
+        let args = args.values(self)?;
         let key = args.first().copied().unwrap_or(Value::UNDEFINED);
         let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-        if matches!(method, "Map" | "Set") {
-            return self.new_collection(method == "Map", key);
+        if matches!(method, Bi::Map | Bi::Set) {
+            return self.new_collection(method == Bi::Map, key);
         }
         let data = Storage::of(receiver)?;
-        if method.starts_with("Map.") != matches!(receiver.kind, Kind::Map(_)) {
+        if (method.family() == Family::Map) != matches!(receiver.kind, Kind::Map(_)) {
             return Err(exception("TypeError", "incompatible collection receiver"));
         }
         match method {
-            "Map.set" | "Set.add" => {
+            Bi::MapSet | Bi::SetAdd => {
                 data.insert(self, key, value)?;
                 Ok(receiver)
             }
-            "Map.get" | "Map.has" | "Set.has" | "Map.delete" | "Set.delete" => {
+            Bi::MapGetOrInsert => {
+                let label = receiver.label.join(self.heap.label(key)?);
+                if let Some(existing) = self.map_entry(receiver, key)? {
+                    return Ok(existing.tagged(label));
+                }
+                self.map_insert(receiver, key, value)?;
+                Ok(value.tagged(label).tagged(self.heap.label(value)?))
+            }
+            Bi::MapGetOrInsertComputed => Err(invalid()),
+            Bi::MapGet | Bi::MapHas | Bi::SetHas | Bi::MapDelete | Bi::SetDelete => {
                 let found = data.find(self, key)?;
                 let mut label = receiver.label.join(self.heap.label(key)?);
                 if let Some(i) = found {
                     label = label.join(data.entry_label(self, i)?);
-                    if method == "Map.get" {
+                    if method == Bi::MapGet {
                         return Ok(data.slot(self, i + 1)?.tagged(label));
                     }
-                    if matches!(method, "Map.delete" | "Set.delete") {
+                    if matches!(method, Bi::MapDelete | Bi::SetDelete) {
                         self.fuel
                             .consume((self.heap.array(data.id)?.len() - i) as u64)?;
                         self.invalidate_keys(data.id)?;
@@ -198,31 +213,56 @@ impl Vm {
                     }
                 } else {
                     label = label.join(self.heap.label(receiver)?);
-                    if method == "Map.get" {
+                    if method == Bi::MapGet {
                         return Ok(Value::UNDEFINED.tagged(label));
                     }
                 }
                 Ok(Value::new(Kind::Bool(found.is_some())).tagged(label))
             }
-            "Map.clear" | "Set.clear" => {
+            Bi::MapClear | Bi::SetClear => {
                 self.fuel.consume(self.heap.array(data.id)?.len() as u64)?;
                 self.invalidate_keys(data.id)?;
                 data.items_mut(self)?.clear();
                 self.collection_mutated(data.id, None);
                 Ok(Value::UNDEFINED)
             }
-            "Map.keys" => self.collection_view(receiver, View::Keys),
-            "Set.values" | "Map.values" => self.collection_view(receiver, View::Values),
-            "Set.entries" | "Map.entries" => self.collection_view(receiver, View::Entries),
-            "Set.union"
-            | "Set.intersection"
-            | "Set.difference"
-            | "Set.symmetricDifference"
-            | "Set.isSubsetOf"
-            | "Set.isSupersetOf"
-            | "Set.isDisjointFrom" => self.set_operation(method, receiver, key),
+            Bi::MapKeys => self.collection_view(receiver, View::Keys),
+            Bi::SetValues | Bi::MapValues => self.collection_view(receiver, View::Values),
+            Bi::SetEntries | Bi::MapEntries => self.collection_view(receiver, View::Entries),
+            Bi::SetUnion
+            | Bi::SetIntersection
+            | Bi::SetDifference
+            | Bi::SetSymmetricDifference
+            | Bi::SetIsSubsetOf
+            | Bi::SetIsSupersetOf
+            | Bi::SetIsDisjointFrom => self.set_operation(method, receiver, key),
             _ => Err(exception("TypeError", "invalid collection method")),
         }
+    }
+
+    /// Map lookup preserving map, key and stored entry provenance.
+    pub(super) fn map_entry(&mut self, obj: Value, key: Value) -> Exec<Option<Value>> {
+        if !matches!(obj.kind, Kind::Map(_)) {
+            return Err(exception("TypeError", "incompatible collection receiver"));
+        }
+        let data = Storage::of(obj)?;
+        let Some(i) = data.find(self, key)? else {
+            return Ok(None);
+        };
+        let label = self
+            .heap
+            .label(obj)?
+            .join(self.heap.label(key)?)
+            .join(data.entry_label(self, i)?);
+        Ok(Some(data.slot(self, i + 1)?.tagged(label)))
+    }
+
+    /// Insert into a Map with SameValueZero key equality and provenance joining.
+    pub(super) fn map_insert(&mut self, obj: Value, key: Value, value: Value) -> Exec {
+        if !matches!(obj.kind, Kind::Map(_)) {
+            return Err(exception("TypeError", "incompatible collection receiver"));
+        }
+        Storage::of(obj)?.insert(self, key, value)
     }
 
     fn new_collection(&mut self, map: bool, source: Value) -> Exec<Value> {
@@ -246,8 +286,8 @@ impl Vm {
                     {
                         return Err(exception("TypeError", "Map entry must be an object"));
                     }
-                    let key = self.get(item, Value::new(Kind::Static("0")))?;
-                    let value = self.get(item, Value::new(Kind::Static("1")))?;
+                    let key = self.get(item, Value::atom(Atom::Zero))?;
+                    let value = self.get(item, Value::atom(Atom::One))?;
                     data.insert(self, key.tagged(item.label), value.tagged(item.label))?;
                 } else {
                     let key = if item.kind == Kind::Hole {
@@ -275,7 +315,7 @@ impl Vm {
         &mut self,
         obj: Value,
         index: usize,
-    ) -> Exec<Option<Value>> {
+    ) -> Exec<Option<[Value; 3]>> {
         let data = Storage::of(obj)?;
         if index >= data.len(self)? {
             return Ok(None);
@@ -285,11 +325,7 @@ impl Vm {
         let label = obj.label.join(data.entry_label(self, slot)?);
         let key = data.slot(self, slot)?.tagged(label);
         let value = data.slot(self, slot + data.width - 1)?.tagged(label);
-        let args = self.array()?;
-        self.append(args, value)?;
-        self.append(args, key)?;
-        self.append(args, obj)?;
-        Ok(Some(args))
+        Ok(Some([value, key, obj]))
     }
 
     fn collection_view(&mut self, obj: Value, view: View) -> Exec<Value> {
@@ -315,22 +351,22 @@ impl Vm {
         Ok(out)
     }
 
-    fn set_operation(&mut self, method: &str, receiver: Value, other: Value) -> Exec<Value> {
+    fn set_operation(&mut self, method: Bi, receiver: Value, other: Value) -> Exec<Value> {
         let mut a = Storage::of(receiver)?;
         let mut b = Storage::of(other)?;
         let label = self.heap.label(receiver)?.join(self.heap.label(other)?);
         // Intersection visits the smaller set in its own insertion order.
-        if method == "Set.isSupersetOf"
-            || (matches!(method, "Set.intersection" | "Set.isDisjointFrom")
+        if method == Bi::SetIsSupersetOf
+            || (matches!(method, Bi::SetIntersection | Bi::SetIsDisjointFrom)
                 && a.len(self)? > b.len(self)?)
         {
             std::mem::swap(&mut a, &mut b);
         }
         if matches!(
             method,
-            "Set.isSubsetOf" | "Set.isSupersetOf" | "Set.isDisjointFrom"
+            Bi::SetIsSubsetOf | Bi::SetIsSupersetOf | Bi::SetIsDisjointFrom
         ) {
-            let disjoint = method == "Set.isDisjointFrom";
+            let disjoint = method == Bi::SetIsDisjointFrom;
             for i in (0..self.heap.array(a.id)?.len()).step_by(a.width) {
                 self.fuel.consume(1)?;
                 if b.find(self, a.slot(self, i)?)?.is_some() == disjoint {
@@ -343,13 +379,13 @@ impl Vm {
         for i in (0..self.heap.array(a.id)?.len()).step_by(a.width) {
             self.fuel.consume(1)?;
             let key = a.slot(self, i)?;
-            if method == "Set.union"
-                || b.find(self, key)?.is_some() == (method == "Set.intersection")
+            if method == Bi::SetUnion
+                || b.find(self, key)?.is_some() == (method == Bi::SetIntersection)
             {
                 self.append(out, key)?;
             }
         }
-        if matches!(method, "Set.union" | "Set.symmetricDifference") {
+        if matches!(method, Bi::SetUnion | Bi::SetSymmetricDifference) {
             for i in (0..self.heap.array(b.id)?.len()).step_by(b.width) {
                 self.fuel.consume(1)?;
                 let key = b.slot(self, i)?;
