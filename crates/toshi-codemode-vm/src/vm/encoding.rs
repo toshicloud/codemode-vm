@@ -88,16 +88,11 @@ fn base64(raw: &str, encode: bool, bytes: &mut ByteBudget) -> Exec<String> {
 }
 
 impl Vm {
-    pub(super) fn encoding_call(
-        &mut self,
-        method: &str,
-        receiver: Value,
-        args: Args,
-    ) -> Exec<Value> {
+    pub(super) fn encoding_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
         let a = args.first(self)?;
         let label = self.heap.label(a)?.join(receiver.label);
-        if matches!(method, "TextEncoder" | "TextDecoder") {
-            let encoder = method == "TextEncoder";
+        if matches!(method, Bi::TextEncoder | Bi::TextDecoder) {
+            let encoder = method == Bi::TextEncoder;
             if !encoder && a.kind != Kind::Undefined {
                 let name = self.stringify(a)?;
                 let name = self.heap.text(name)?;
@@ -111,25 +106,21 @@ impl Vm {
             }
             let obj = self.object()?.tagged(label);
             let (key, name) = if encoder {
-                ("encode", "TextEncoder.encode")
+                (Atom::Encode, Bi::TextEncoderEncode)
             } else {
-                ("decode", "TextDecoder.decode")
+                (Atom::Decode, Bi::TextDecoderDecode)
             };
+            self.set(obj, Value::atom(Atom::Encoding), Value::atom(Atom::Utf8))?;
             self.set(
                 obj,
-                Value::new(Kind::Static("encoding")),
-                Value::new(Kind::Static("utf-8")),
-            )?;
-            self.set(
-                obj,
-                Value::new(Kind::Static(key)),
+                Value::atom(key),
                 Value::new(Kind::Native(Native::Builtin(name))),
             )?;
             return Ok(obj);
         }
-        if method == "TextDecoder.decode" {
+        if method == Bi::TextDecoderDecode {
             if a.kind == Kind::Undefined {
-                return Ok(Value::new(Kind::Static("")).tagged(label));
+                return Ok(Value::atom(Atom::Empty).tagged(label));
             }
             let Kind::Uint8Array(id) = a.kind else {
                 return Err(exception("TypeError", "expected Uint8Array"));
@@ -151,8 +142,8 @@ impl Vm {
             }
             return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label));
         }
-        let value = if method == "TextEncoder.encode" && a.kind == Kind::Undefined {
-            Value::new(Kind::Static(""))
+        let value = if method == Bi::TextEncoderEncode && a.kind == Kind::Undefined {
+            Value::atom(Atom::Empty)
         } else {
             self.stringify(a)?
         };
@@ -160,24 +151,24 @@ impl Vm {
         let raw = self.heap.text(value)?;
         self.fuel.consume(raw.len() as u64 + 1)?;
         let text = match method {
-            "TextEncoder.encode" => {
+            Bi::TextEncoderEncode => {
                 let mut data = Vec::new();
                 self.bytes.try_reserve_vec(&mut data, raw.len())?;
                 data.extend_from_slice(raw.as_bytes());
                 return self.make_uint8_array(data, label);
             }
-            "atob" | "btoa" => base64(raw, method == "btoa", &mut self.bytes),
-            "decodeURI" | "decodeURIComponent" => {
-                decode_uri(raw, method == "decodeURIComponent", &mut self.bytes)
+            Bi::Atob | Bi::Btoa => base64(raw, method == Bi::Btoa, &mut self.bytes),
+            Bi::DecodeUri | Bi::DecodeUriComponent => {
+                decode_uri(raw, method == Bi::DecodeUriComponent, &mut self.bytes)
             }
-            "encodeURI" | "encodeURIComponent" => {
+            Bi::EncodeUri | Bi::EncodeUriComponent => {
                 let mut out = String::new();
                 self.bytes
                     .grow_string(&mut out, raw.len().saturating_mul(3))?;
                 for b in raw.bytes() {
                     if b.is_ascii_alphanumeric()
                         || b"-_.!~*'()".contains(&b)
-                        || (method == "encodeURI" && RESERVED.contains(&b))
+                        || (method == Bi::EncodeUri && RESERVED.contains(&b))
                     {
                         out.push(char::from(b));
                     } else {

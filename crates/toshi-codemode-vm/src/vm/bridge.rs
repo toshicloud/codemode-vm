@@ -377,7 +377,7 @@ impl Vm {
         let v = self.tool_error(id, kind, message, step, label)?;
         if let Some(name) = meter {
             let value = self.text(name)?.tagged(label);
-            self.set(v, Value::new(Kind::Static("meter")), value)?;
+            self.set(v, Value::atom(Atom::Meter), value)?;
         }
         #[cfg(feature = "snapshots")]
         let event = if self.config.record_snapshots {
@@ -440,12 +440,12 @@ impl Vm {
         }
         let v = v?;
         let reason = self.text(kind)?.tagged(label);
-        self.set(v, Value::new(Kind::Static("kind")), reason)?;
+        self.set(v, Value::atom(Atom::Kind), reason)?;
         let step_value = match step {
             Some(name) => self.text(name)?.tagged(label),
             None => Value::number(id.0 as f64).tagged(label),
         };
-        self.set(v, Value::new(Kind::Static("step")), step_value)?;
+        self.set(v, Value::atom(Atom::Step), step_value)?;
         Ok(v)
     }
 
@@ -507,9 +507,7 @@ impl Vm {
         // Polling can expire the last mutation. An empty dispatch batch alone
         // isn't a deadlock: the host may still owe us an in-flight reply.
         if self.bridge.cancelled.is_empty() && !self.nursery.has_active_calls(&mut self.fuel)? {
-            let reason = Value::new(Kind::Static(
-                "deadlock: pending promise has no active host calls",
-            ));
+            let reason = Value::atom(Atom::Deadlock);
             return self.failure(chunk, reason);
         }
         if let Some(limit) = self.config.max_suspensions {

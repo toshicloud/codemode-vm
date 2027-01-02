@@ -7,14 +7,14 @@ mod write;
 
 use write::Writer;
 
-const EMPTY: Value = Value::new(Kind::Static(""));
+const EMPTY: Value = Value::atom(Atom::Empty);
 const UNDEF: Value = Value::UNDEFINED;
 type Progress = Result<Value, (Value, [Value; 2])>;
 
 fn omitted(v: Value) -> bool {
     match v.kind {
         Kind::Native(
-            Native::Builtin("JSON")
+            Native::Builtin(Bi::Json)
             | Native::Console
             | Native::Tools
             | Native::Mcp
@@ -66,7 +66,7 @@ impl Cursor {
             holder,
             keys,
             Value {
-                kind: Kind::Number(next),
+                kind: Kind::Number(Num(next)),
                 ..
             },
             Value {
@@ -100,7 +100,7 @@ impl Cursor {
     fn advance(&mut self, vm: &mut Vm) -> Exec<bool> {
         self.key = match self.keys.kind {
             Kind::Undefined if self.next == 0 => EMPTY,
-            Kind::Number(len) if self.next < len as usize => {
+            Kind::Number(len) if self.next < len.0 as usize => {
                 vm.stringify(Value::number(self.next as f64))?
             }
             Kind::Array(id) => {
@@ -278,12 +278,12 @@ impl Walk {
 
 impl Vm {
     pub(super) fn json_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
-        if obj.kind != Kind::Native(Native::Builtin("JSON")) {
+        if obj.kind != Kind::Native(Native::Builtin(Bi::Json)) {
             return Ok(None);
         }
         let method = match key {
-            "parse" => "JSON.parse",
-            "stringify" => "JSON.stringify",
+            "parse" => Bi::JsonParse,
+            "stringify" => Bi::JsonStringify,
             _ => return Ok(None),
         };
         Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
@@ -292,13 +292,8 @@ impl Vm {
     pub(super) fn parse_value(&mut self, input: Value) -> Exec<Value> {
         parse::parse(self, input)
     }
-    pub(super) fn json_call(
-        &mut self,
-        method: &'static str,
-        _receiver: Value,
-        args: Args,
-    ) -> Exec<Value> {
-        if method == "JSON.parse" {
+    pub(super) fn json_call(&mut self, method: Bi, _receiver: Value, args: Args) -> Exec<Value> {
+        if method == Bi::JsonParse {
             let input = args.values(self)?.first().copied().unwrap_or(UNDEF);
             return parse::parse(self, input);
         }
@@ -306,18 +301,18 @@ impl Vm {
         self.json_next(state, None)?.map_err(|_| invalid())
     }
 
-    pub(super) fn json_start(&mut self, method: &'static str, args: Args) -> Exec<Value> {
+    pub(super) fn json_start(&mut self, method: Bi, args: Args) -> Exec<Value> {
         self.json_init(method, args, true)
     }
 
-    fn json_init(&mut self, method: &'static str, args: Args, callbacks: bool) -> Exec<Value> {
+    fn json_init(&mut self, method: Bi, args: Args, callbacks: bool) -> Exec<Value> {
         let args = args.values(self)?;
         let input = args.first().copied().unwrap_or(UNDEF);
         let replacer = args.get(1).copied().unwrap_or(UNDEF);
         let space = args.get(2).copied().unwrap_or(UNDEF);
         let (root, filter, gap) = match method {
-            "JSON.parse" => (parse::parse(self, input)?, UNDEF, EMPTY),
-            "JSON.stringify" => (
+            Bi::JsonParse => (parse::parse(self, input)?, UNDEF, EMPTY),
+            Bi::JsonStringify => (
                 input,
                 write::filter(self, replacer)?,
                 write::gap(self, space)?,
@@ -341,7 +336,7 @@ impl Vm {
             filter,
             gap,
             result,
-            Value::new(Kind::Bool(method == "JSON.parse")),
+            Value::new(Kind::Bool(method == Bi::JsonParse)),
             Value::new(Kind::Bool(callbacks)),
         ] {
             self.append(state, cell)?;

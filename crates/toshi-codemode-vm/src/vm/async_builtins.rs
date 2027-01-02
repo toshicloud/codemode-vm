@@ -65,8 +65,7 @@ impl Vm {
             let reason = self.make_error(
                 None,
                 "TypeError",
-                Value::new(Kind::Static("Array.fromAsync mapFn must be a function"))
-                    .tagged(callback.label),
+                Value::atom(Atom::InvalidAsyncMapper).tagged(callback.label),
             )?;
             self.resolve(out, Reply::err(reason))?;
             return Ok(Value::new(Kind::Promise(out)).tagged(label));
@@ -88,7 +87,7 @@ impl Vm {
         self.state_mut(out)?.group = Some(Group {
             values: output,
             remaining: 0,
-            method: "Array.fromAsync",
+            method: PromiseMethod::FromAsync,
             from_async: Some(FromAsync {
                 input,
                 callback,

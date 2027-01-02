@@ -11,55 +11,55 @@ pub(super) fn index(key: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-pub(super) const GLOBAL_NAMES: &[&str] = &[
-    "undefined",
-    "NaN",
-    "Infinity",
-    "globalThis",
-    "console",
-    "codemode",
+pub(super) const GLOBAL_NAMES: &[Atom] = &[
+    Atom::Undefined,
+    Atom::Nan,
+    Atom::Infinity,
+    Atom::GlobalThis,
+    Atom::Console,
+    Atom::Codemode,
     #[cfg(feature = "indirect-eval")]
-    "eval",
-    "JSON",
-    "Object",
-    "Math",
-    "Reflect",
-    "RegExp",
-    "Map",
-    "Set",
-    "Iterator",
-    "Date",
-    "URL",
-    "URLSearchParams",
-    "Uint8Array",
-    "TextEncoder",
-    "TextDecoder",
-    "encodeURI",
-    "decodeURI",
-    "encodeURIComponent",
-    "decodeURIComponent",
-    "atob",
-    "btoa",
-    "structuredClone",
-    "parseInt",
-    "parseFloat",
-    "Promise",
-    "tools",
-    "ToolError",
-    "state",
-    "Number",
-    "String",
-    "Boolean",
-    "Array",
-    "Error",
-    "TypeError",
-    "RangeError",
-    "ReferenceError",
-    "SyntaxError",
-    "URIError",
-    "AggregateError",
-    "isNaN",
-    "isFinite",
+    Atom::Eval,
+    Atom::Json,
+    Atom::Object,
+    Atom::Math,
+    Atom::Reflect,
+    Atom::RegExp,
+    Atom::Map,
+    Atom::Set,
+    Atom::Iterator,
+    Atom::Date,
+    Atom::Url,
+    Atom::UrlSearchParams,
+    Atom::Uint8Array,
+    Atom::TextEncoder,
+    Atom::TextDecoder,
+    Atom::EncodeUri,
+    Atom::DecodeUri,
+    Atom::EncodeUriComponent,
+    Atom::DecodeUriComponent,
+    Atom::Atob,
+    Atom::Btoa,
+    Atom::StructuredClone,
+    Atom::ParseInt,
+    Atom::ParseFloat,
+    Atom::Promise,
+    Atom::Tools,
+    Atom::ToolError,
+    Atom::State,
+    Atom::Number,
+    Atom::String,
+    Atom::Boolean,
+    Atom::Array,
+    Atom::Error,
+    Atom::TypeError,
+    Atom::RangeError,
+    Atom::ReferenceError,
+    Atom::SyntaxError,
+    Atom::UriError,
+    Atom::AggregateError,
+    Atom::IsNan,
+    Atom::IsFinite,
 ];
 
 impl Vm {
@@ -73,45 +73,45 @@ impl Vm {
             "codemode" => CodeMode,
             #[cfg(feature = "indirect-eval")]
             "eval" if self.config.allow_eval => Eval,
-            "JSON" => Builtin("JSON"),
-            "Object" => Builtin("Object"),
-            "Math" => Builtin("Math"),
-            "Reflect" => Builtin("Reflect"),
-            "RegExp" => Builtin("RegExp"),
-            "Map" => Builtin("Map"),
-            "Set" => Builtin("Set"),
-            "Iterator" => Builtin("Iterator"),
-            "Date" => Builtin("Date"),
-            "URL" => Builtin("URL"),
-            "URLSearchParams" => Builtin("URLSearchParams"),
-            "Uint8Array" => Builtin("Uint8Array"),
-            "TextEncoder" => Builtin("TextEncoder"),
-            "TextDecoder" => Builtin("TextDecoder"),
-            "encodeURI" => Builtin("encodeURI"),
-            "decodeURI" => Builtin("decodeURI"),
-            "encodeURIComponent" => Builtin("encodeURIComponent"),
-            "decodeURIComponent" => Builtin("decodeURIComponent"),
-            "atob" => Builtin("atob"),
-            "btoa" => Builtin("btoa"),
-            "structuredClone" => Builtin("structuredClone"),
-            "parseInt" => Builtin("Number.parseInt"),
-            "parseFloat" => Builtin("Number.parseFloat"),
+            "JSON" => Builtin(Bi::Json),
+            "Object" => Builtin(Bi::Object),
+            "Math" => Builtin(Bi::Math),
+            "Reflect" => Builtin(Bi::Reflect),
+            "RegExp" => Builtin(Bi::RegExp),
+            "Map" => Builtin(Bi::Map),
+            "Set" => Builtin(Bi::Set),
+            "Iterator" => Builtin(Bi::Iterator),
+            "Date" => Builtin(Bi::Date),
+            "URL" => Builtin(Bi::Url),
+            "URLSearchParams" => Builtin(Bi::UrlSearchParams),
+            "Uint8Array" => Builtin(Bi::Uint8Array),
+            "TextEncoder" => Builtin(Bi::TextEncoder),
+            "TextDecoder" => Builtin(Bi::TextDecoder),
+            "encodeURI" => Builtin(Bi::EncodeUri),
+            "decodeURI" => Builtin(Bi::DecodeUri),
+            "encodeURIComponent" => Builtin(Bi::EncodeUriComponent),
+            "decodeURIComponent" => Builtin(Bi::DecodeUriComponent),
+            "atob" => Builtin(Bi::Atob),
+            "btoa" => Builtin(Bi::Btoa),
+            "structuredClone" => Builtin(Bi::StructuredClone),
+            "parseInt" => Builtin(Bi::NumberParseInt),
+            "parseFloat" => Builtin(Bi::NumberParseFloat),
             "Promise" => Promise,
             "tools" => Tools,
-            "ToolError" => Error("ToolError"),
+            "ToolError" => Error(ErrorKind::Tool),
             "Number" => Number,
             "String" => String,
             "Boolean" => Boolean,
             "Array" => Array,
-            "Error" => Error("Error"),
-            "TypeError" => Error("TypeError"),
-            "RangeError" => Error("RangeError"),
-            "ReferenceError" => Error("ReferenceError"),
-            "SyntaxError" => Error("SyntaxError"),
-            "URIError" => Error("URIError"),
-            "AggregateError" => Error("AggregateError"),
-            "isNaN" => Builtin("Number.coerceNaN"),
-            "isFinite" => Builtin("Number.coerceFinite"),
+            "Error" => Error(ErrorKind::Base),
+            "TypeError" => Error(ErrorKind::Type),
+            "RangeError" => Error(ErrorKind::Range),
+            "ReferenceError" => Error(ErrorKind::Reference),
+            "SyntaxError" => Error(ErrorKind::Syntax),
+            "URIError" => Error(ErrorKind::Uri),
+            "AggregateError" => Error(ErrorKind::Aggregate),
+            "isNaN" => Builtin(Bi::NumberCoerceNan),
+            "isFinite" => Builtin(Bi::NumberCoerceFinite),
             _ => return None,
         };
         Some(Value::new(Kind::Native(native)))
@@ -321,14 +321,14 @@ impl Vm {
                         | Native::Console
                         | Native::CodeMode
                         | Native::Prototype(_)
-                        | Native::Builtin("Math" | "JSON" | "Reflect")
+                        | Native::Builtin(Bi::Math | Bi::Json | Bi::Reflect)
                 )
             )
         {
             let method = match name {
-                "call" => Some("Function.call"),
-                "apply" => Some("Function.apply"),
-                "bind" => Some("Function.bind"),
+                "call" => Some(Bi::FunctionCall),
+                "apply" => Some(Bi::FunctionApply),
+                "bind" => Some(Bi::FunctionBind),
                 _ => None,
             };
             if let Some(method) = method {
@@ -358,12 +358,12 @@ impl Vm {
                 if let Some((v, _)) = self.own_property(id, key)? {
                     v
                 } else if own && !self.heap.null_prototype(id)? {
-                    Value::new(Kind::Native(Native::Builtin("Object.hasOwnProperty")))
+                    Value::new(Kind::Native(Native::Builtin(Bi::ObjectHasOwnProperty)))
                 } else if is_to_string && !self.heap.null_prototype(id)? {
                     let method = if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) {
-                        "Error.toString"
+                        Bi::ErrorToString
                     } else {
-                        "Object.toString"
+                        Bi::ObjectToString
                     };
                     Value::new(Kind::Native(Native::Builtin(method)))
                 } else {
@@ -616,12 +616,12 @@ impl Vm {
         let error = Value::new(Kind::Object(
             self.alloc(Cell::Object(Vec::new(), Some(tag)))?,
         ));
-        self.set(
-            error,
-            Value::new(Kind::Static("name")),
-            Value::new(Kind::Static(kind)),
-        )?;
-        self.set(error, Value::new(Kind::Static("message")), message)?;
+        let name = match Atom::lookup(kind) {
+            Some(atom) => Value::atom(atom),
+            None => self.text(kind)?,
+        };
+        self.set(error, Value::atom(Atom::Name), name)?;
+        self.set(error, Value::atom(Atom::Message), message)?;
         Ok(error.tagged(message.label))
     }
     pub(super) fn error_is_error(&mut self, args: Args) -> Exec<Value> {
@@ -640,7 +640,7 @@ impl Vm {
         if !matches!(self.heap.get(id)?, Cell::Object(..)) {
             return Ok(err);
         }
-        let key = Value::new(Kind::Static("cause"));
+        let key = Value::atom(Atom::Cause);
         let Some((cause, _)) = self.own_property(id, key)? else {
             return Ok(err);
         };
@@ -684,7 +684,7 @@ impl Vm {
                 self.log(level, args)?;
                 Ok(Value::UNDEFINED)
             }
-            Native::String if empty => Ok(Value::new(Kind::Static(""))),
+            Native::String if empty => Ok(Value::atom(Atom::Empty)),
             Native::String => self.stringify(first),
             Native::Boolean => Ok(Value::new(Kind::Bool(self.truthy(first)?)).tagged(first.label)),
             Native::Number => {
@@ -693,7 +693,7 @@ impl Vm {
             Native::Array => {
                 if values.len() == 1 && matches!(first.kind, Kind::Number(_)) {
                     let array = self.array()?;
-                    self.set(array, Value::new(Kind::Static("length")), first)?;
+                    self.set(array, Value::atom(Atom::Length), first)?;
                     Ok(array)
                 } else {
                     args.into_array(self)
@@ -707,19 +707,19 @@ impl Vm {
                 Ok(Value::number(self.heap.array(id)?.len() as f64)
                     .tagged(self.heap.label(receiver)?))
             }
-            Native::Error("AggregateError") => {
+            Native::Error(ErrorKind::Aggregate) => {
                 let message = values.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let options = values.get(2).copied().unwrap_or(Value::UNDEFINED);
                 let items = self.iterable(first)?;
                 let errors = self.array()?.tagged(first.label);
                 self.extend(errors, items, 0)?;
                 let message = if message.kind == Kind::Undefined {
-                    Value::new(Kind::Static("")).tagged(message.label)
+                    Value::atom(Atom::Empty).tagged(message.label)
                 } else {
                     self.stringify(message)?
                 };
                 let err = self.make_error(Some(chunk), "AggregateError", message)?;
-                self.set(err, Value::new(Kind::Static("errors")), errors)?;
+                self.set(err, Value::atom(Atom::Errors), errors)?;
                 let err = self.install_error_cause(err, options)?;
                 Ok(err.tagged(self.heap.label(errors)?))
             }
@@ -730,11 +730,11 @@ impl Vm {
                     .copied()
                     .unwrap_or(Value::UNDEFINED);
                 let message = if first.kind == Kind::Undefined {
-                    Value::new(Kind::Static("")).tagged(first.label)
+                    Value::atom(Atom::Empty).tagged(first.label)
                 } else {
                     self.stringify(first)?
                 };
-                let err = self.make_error(Some(chunk), kind, message)?;
+                let err = self.make_error(Some(chunk), kind.as_str(), message)?;
                 self.install_error_cause(err, options)
             }
             Native::Console => Err(exception("TypeError", "console is not callable")),

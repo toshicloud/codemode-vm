@@ -22,20 +22,20 @@ impl Vm {
             return self.scalar_at(v, 0);
         };
         if depth >= MAX_CONSOLE_DEPTH || *node_budget == 0 || seen.contains(&id) {
-            return Ok(Value::new(Kind::Static("[Object]")).tagged(v.label));
+            return Ok(Value::atom(Atom::CircularObject).tagged(v.label));
         }
         *node_budget -= 1;
         self.bytes.push(seen, id)?;
         let res = (|| {
-            let name_val = self.get(v, Value::new(Kind::Static("name")))?;
-            let msg_val = self.get(v, Value::new(Kind::Static("message")))?;
+            let name_val = self.get(v, Value::atom(Atom::Name))?;
+            let msg_val = self.get(v, Value::atom(Atom::Message))?;
             let name = if name_val.kind == Kind::Undefined {
-                Value::new(Kind::Static("Error")).tagged(name_val.label)
+                Value::atom(Atom::Error).tagged(name_val.label)
             } else {
                 self.console_value(name_val, depth + 1, seen, node_budget, usize::MAX)?
             };
             let msg = if msg_val.kind == Kind::Undefined {
-                Value::new(Kind::Static("")).tagged(msg_val.label)
+                Value::atom(Atom::Empty).tagged(msg_val.label)
             } else {
                 self.console_value(msg_val, depth + 1, seen, node_budget, usize::MAX)?
             };
@@ -76,7 +76,7 @@ impl Vm {
             }
             Kind::Array(root) => {
                 if depth >= MAX_CONSOLE_DEPTH {
-                    return Ok(Value::new(Kind::Static("[Array]")).tagged(v.label));
+                    return Ok(Value::atom(Atom::CircularArray).tagged(v.label));
                 }
                 let mut work = Vec::new();
                 let mut out = String::new();
@@ -296,7 +296,7 @@ impl Vm {
                         result = Some(JsonValue::Object(serde_json::Map::new()))
                     }
                     Kind::Bool(b) => result = Some(JsonValue::Bool(b)),
-                    Kind::Number(n) => {
+                    Kind::Number(Num(n)) => {
                         result = Some(if n.fract() == 0. && n.abs() < 9007199254740992. {
                             JsonValue::from(n as i64)
                         } else {
@@ -416,11 +416,11 @@ impl Vm {
         }))
     }
     pub(super) fn failure(&mut self, chunk: &Chunk, v: Value) -> Exec<StepResult> {
-        let mut kind = Value::new(Kind::Static("Error"));
+        let mut kind = Value::atom(Atom::Error);
         let mut msg = v;
         if matches!(v.kind, Kind::Object(_)) {
-            let name = self.get(v, Value::new(Kind::Static("name")))?;
-            let message = self.get(v, Value::new(Kind::Static("message")))?;
+            let name = self.get(v, Value::atom(Atom::Name))?;
+            let message = self.get(v, Value::atom(Atom::Message))?;
             if name.string() {
                 kind = name;
             }

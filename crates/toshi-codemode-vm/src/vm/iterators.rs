@@ -53,7 +53,7 @@ pub(crate) enum IterMode {
     CollectSet,
     CollectMap,
     Spread,
-    PromiseAggregate(&'static str),
+    PromiseAggregate(PromiseMethod),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,24 +208,24 @@ fn object_like(kind: Kind) -> bool {
 impl Vm {
     pub(super) fn iterators_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let method = match obj.kind {
-            Kind::Native(Native::Builtin("Iterator")) => match key {
-                "from" => "Iterator.from",
-                "concat" => "Iterator.concat",
+            Kind::Native(Native::Builtin(Bi::Iterator)) => match key {
+                "from" => Bi::IteratorFrom,
+                "concat" => Bi::IteratorConcat,
                 _ => return Ok(None),
             },
             Kind::Iterator(_) => match key {
-                "next" => "Iterator.next",
-                "map" => "Iterator.map",
-                "filter" => "Iterator.filter",
-                "take" => "Iterator.take",
-                "drop" => "Iterator.drop",
-                "flatMap" => "Iterator.flatMap",
-                "toArray" => "Iterator.toArray",
-                "forEach" => "Iterator.forEach",
-                "reduce" => "Iterator.reduce",
-                "some" => "Iterator.some",
-                "every" => "Iterator.every",
-                "find" => "Iterator.find",
+                "next" => Bi::IteratorNext,
+                "map" => Bi::IteratorMap,
+                "filter" => Bi::IteratorFilter,
+                "take" => Bi::IteratorTake,
+                "drop" => Bi::IteratorDrop,
+                "flatMap" => Bi::IteratorFlatMap,
+                "toArray" => Bi::IteratorToArray,
+                "forEach" => Bi::IteratorForEach,
+                "reduce" => Bi::IteratorReduce,
+                "some" => Bi::IteratorSome,
+                "every" => Bi::IteratorEvery,
+                "find" => Bi::IteratorFind,
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -252,7 +252,7 @@ impl Vm {
 
     pub(super) fn iterators_call(
         &mut self,
-        method: &'static str,
+        method: Bi,
         receiver: Value,
         args: Args,
     ) -> Exec<Value> {
@@ -260,8 +260,8 @@ impl Vm {
         let a = values.first().copied().unwrap_or(Value::UNDEFINED);
         let argc = values.len();
         match method {
-            "Iterator.from" => self.iter_from_value(a),
-            "Iterator.concat" => {
+            Bi::IteratorFrom => self.iter_from_value(a),
+            Bi::IteratorConcat => {
                 self.fuel.consume(argc as u64)?;
                 let mut sources = Vec::new();
                 for i in 0..argc {
@@ -272,15 +272,15 @@ impl Vm {
                 let label = self.heap.label(a)?;
                 self.make_iterator(IterKind::Concat { sources, index: 0 }, label)
             }
-            "Iterator.map" | "Iterator.filter" | "Iterator.flatMap" => {
+            Bi::IteratorMap | Bi::IteratorFilter | Bi::IteratorFlatMap => {
                 let inner = self.iterator_receiver(receiver)?;
                 if !callable(a) {
                     return Err(exception("TypeError", "callback must be a function"));
                 }
                 let label = self.heap.label(inner)?.join(a.label);
                 let kind = match method {
-                    "Iterator.map" => IterKind::MapHelper { inner, callback: a },
-                    "Iterator.filter" => IterKind::FilterHelper { inner, callback: a },
+                    Bi::IteratorMap => IterKind::MapHelper { inner, callback: a },
+                    Bi::IteratorFilter => IterKind::FilterHelper { inner, callback: a },
                     _ => IterKind::FlatMapHelper {
                         inner,
                         callback: a,
@@ -290,11 +290,11 @@ impl Vm {
                 };
                 self.make_iterator(kind, label)
             }
-            "Iterator.take" | "Iterator.drop" => {
+            Bi::IteratorTake | Bi::IteratorDrop => {
                 let inner = self.iterator_receiver(receiver)?;
                 let limit = self.iterator_limit(a)?;
                 let label = self.heap.label(inner)?;
-                let kind = if method == "Iterator.take" {
+                let kind = if method == Bi::IteratorTake {
                     IterKind::TakeHelper { inner, remaining: limit }
                 } else {
                     IterKind::DropHelper { inner, remaining: limit }
@@ -323,7 +323,7 @@ impl Vm {
                 IterKind::Array { source: Value::new(Kind::Array(arr)).tagged(v.label), index: 0 }
             }
             Kind::Object(_) => {
-                let next = self.get(v, Value::new(Kind::Static("next")))?;
+                let next = self.get(v, Value::atom(Atom::Next))?;
                 if !callable(next) {
                     return Err(exception("TypeError", "value is not an iterator"));
                 }
@@ -357,7 +357,7 @@ impl Vm {
             term_stage: TermStage::None,
             mapped,
         };
-        let mut d = Driver::for_iterator("Iterator", source, output, callback, this, label, iter);
+        let mut d = Driver::for_iterator(Bi::Iterator, source, output, callback, this, label, iter);
         d.plan = plan;
         let pc = self.frame.pc;
         self.bytes.try_alloc(size_of::<Driver>())?;
@@ -390,7 +390,11 @@ impl Vm {
         })
     }
 
-    pub(super) fn start_iter_promise_aggregate(&mut self, method: &'static str, iter: Value) -> Exec {
+    pub(super) fn start_iter_promise_aggregate(
+        &mut self,
+        method: PromiseMethod,
+        iter: Value,
+    ) -> Exec {
         let label = self.heap.label(iter)?;
         let output = self.array()?.tagged(iter.label);
         let undef = Value::UNDEFINED;
@@ -403,7 +407,7 @@ impl Vm {
     /// Returns true when the method needs a resumable driver frame.
     pub(super) fn start_iterator_driver(
         &mut self,
-        method: &'static str,
+        method: Bi,
         receiver: Value,
         a: Value,
         b: Value,
@@ -412,24 +416,24 @@ impl Vm {
     ) -> Exec<bool> {
         let undef = Value::UNDEFINED;
         let (mode, source, callback, this, output, label, mapped, plan) = match method {
-            "Iterator.next" => {
+            Bi::IteratorNext => {
                 let source = self.iterator_receiver(receiver)?;
                 (IterMode::Next, source, undef, undef, undef, self.heap.label(source)?, false, undef)
             }
-            "Iterator.toArray" => {
+            Bi::IteratorToArray => {
                 let source = self.iterator_receiver(receiver)?;
                 let output = self.array()?.tagged(source.label);
                 (IterMode::ToArray, source, undef, undef, output, self.heap.label(source)?, false, undef)
             }
-            "Iterator.forEach" | "Iterator.some" | "Iterator.every" | "Iterator.find" => {
+            Bi::IteratorForEach | Bi::IteratorSome | Bi::IteratorEvery | Bi::IteratorFind => {
                 let source = self.iterator_receiver(receiver)?;
                 if !callable(a) {
                     return Err(exception("TypeError", "callback must be a function"));
                 }
                 let mode = match method {
-                    "Iterator.forEach" => IterMode::ForEach,
-                    "Iterator.some" => IterMode::Some,
-                    "Iterator.every" => IterMode::Every,
+                    Bi::IteratorForEach => IterMode::ForEach,
+                    Bi::IteratorSome => IterMode::Some,
+                    Bi::IteratorEvery => IterMode::Every,
                     _ => IterMode::Find,
                 };
                 let output = match mode {
@@ -439,7 +443,7 @@ impl Vm {
                 };
                 (mode, source, a, undef, output, self.heap.label(source)?, false, undef)
             }
-            "Iterator.reduce" => {
+            Bi::IteratorReduce => {
                 let source = self.iterator_receiver(receiver)?;
                 if !callable(a) {
                     return Err(exception("TypeError", "callback must be a function"));
@@ -448,7 +452,7 @@ impl Vm {
                 let output = if argc >= 2 { label = label.join(self.heap.label(b)?); b } else { Value::new(Kind::Hole) };
                 (IterMode::Reduce, source, a, undef, output, label, false, undef)
             }
-            "Array.from" if matches!(a.kind, Kind::Iterator(_)) => {
+            Bi::ArrayFrom if matches!(a.kind, Kind::Iterator(_)) => {
                 let mapped = b.kind != Kind::Undefined;
                 if mapped && !callable(b) {
                     return Err(exception("TypeError", "expected mapping function"));
@@ -456,11 +460,11 @@ impl Vm {
                 let callback = if mapped { b } else { undef };
                 (IterMode::ArrayFrom, a, callback, c, self.array()?, self.heap.label(a)?, mapped, undef)
             }
-            "Map" if matches!(a.kind, Kind::Iterator(_)) => {
+            Bi::Map if matches!(a.kind, Kind::Iterator(_)) => {
                 let target = Value::new(Kind::Map(self.alloc(Cell::Array(Vec::new()))?)).tagged(a.label);
                 (IterMode::CollectMap, a, undef, undef, target, self.heap.label(a)?, false, undef)
             }
-            "Set" if matches!(a.kind, Kind::Iterator(_)) => {
+            Bi::Set if matches!(a.kind, Kind::Iterator(_)) => {
                 let target = Value::new(Kind::Set(self.alloc(Cell::Array(Vec::new()))?)).tagged(a.label);
                 let seen = Value::new(Kind::Map(self.alloc(Cell::Array(Vec::new()))?));
                 (IterMode::CollectSet, a, undef, undef, target, self.heap.label(a)?, false, seen)
@@ -568,8 +572,8 @@ impl Vm {
                 let label = d.label.join(v_label);
                 d.label = label;
                 let obj = self.object()?;
-                self.set(obj, Value::new(Kind::Static("value")), v)?;
-                self.set(obj, Value::new(Kind::Static("done")), Value::new(Kind::Bool(false)))?;
+                self.set(obj, Value::atom(Atom::Value), v)?;
+                self.set(obj, Value::atom(Atom::Done), Value::new(Kind::Bool(false)))?;
                 Ok(Some(Flow::Return(obj.tagged(label))))
             }
             IterMode::ToArray | IterMode::Spread | IterMode::PromiseAggregate(_) => {
@@ -606,8 +610,8 @@ impl Vm {
                 {
                     return Err(exception("TypeError", "Map entry must be an object"));
                 }
-                let key = self.get(v, Value::new(Kind::Static("0")))?;
-                let value = self.get(v, Value::new(Kind::Static("1")))?;
+                let key = self.get(v, Value::atom(Atom::Zero))?;
+                let value = self.get(v, Value::atom(Atom::One))?;
                 self.map_insert(d.output, key.tagged(v.label), value.tagged(v.label))?;
                 d.label = d.label.join(v_label);
                 Ok(None)
@@ -696,8 +700,12 @@ impl Vm {
         match it.mode {
             IterMode::Next => {
                 let obj = self.object()?;
-                self.set(obj, Value::new(Kind::Static("value")), Value::UNDEFINED.tagged(label))?;
-                self.set(obj, Value::new(Kind::Static("done")), Value::new(Kind::Bool(true)))?;
+                self.set(
+                    obj,
+                    Value::atom(Atom::Value),
+                    Value::UNDEFINED.tagged(label),
+                )?;
+                self.set(obj, Value::atom(Atom::Done), Value::new(Kind::Bool(true)))?;
                 Ok(Flow::Return(obj.tagged(label)))
             }
             IterMode::ToArray | IterMode::ArrayFrom | IterMode::Spread

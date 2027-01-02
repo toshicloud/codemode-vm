@@ -237,7 +237,9 @@ impl Vm {
         value: JsonValue,
         label: Label,
     ) -> Result<(), VmError> {
-        if name.is_empty() || properties::GLOBAL_NAMES.contains(&name) {
+        if name.is_empty()
+            || Atom::lookup(name).is_some_and(|key| properties::GLOBAL_NAMES.contains(&key))
+        {
             return Err(exception("TypeError", "reserved global name"));
         }
         self.bind_json(Destination::Global, name, value, label)
@@ -297,7 +299,8 @@ impl Vm {
         let gt = self.object()?;
         self.session.global_this = Some(gt);
         let state = self.ensure_state()?;
-        for &name in properties::GLOBAL_NAMES {
+        for &key in properties::GLOBAL_NAMES {
+            let name = key.as_str();
             self.fuel.consume(1)?;
             let val = match name {
                 "globalThis" => gt,
@@ -307,7 +310,7 @@ impl Vm {
                     None => continue,
                 },
             };
-            self.set(gt, Value::new(Kind::Static(name)), val)?;
+            self.set(gt, Value::atom(key), val)?;
         }
         Ok(gt)
     }
@@ -446,7 +449,7 @@ impl Vm {
         let args = self.array()?;
         self.append(args, v)?;
         let s = self.json_call(
-            "JSON.stringify",
+            Bi::JsonStringify,
             Value::UNDEFINED,
             Args::Heap(args.id().ok_or_else(invalid)?),
         )?;

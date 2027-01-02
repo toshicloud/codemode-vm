@@ -14,7 +14,7 @@ impl Vm {
         let base = depth.checked_sub(1).ok_or_else(invalid)? * 3;
         let iter = *items.get(base).ok_or_else(invalid)?;
         let stage = match items.get(base + 1).ok_or_else(invalid)?.kind {
-            Kind::Number(n) => PullStage::from_code(n as u8).ok_or_else(invalid)?,
+            Kind::Number(Num(n)) => PullStage::from_code(n as u8).ok_or_else(invalid)?,
             _ => return Err(invalid()),
         };
         let item = *items.get(base + 2).ok_or_else(invalid)?;
@@ -88,14 +88,14 @@ impl Vm {
                     if !object_like(ans.kind) {
                         return Err(exception("TypeError", "iterator result is not an object"));
                     }
-                    let done = self.get(ans, Value::new(Kind::Static("done")))?;
+                    let done = self.get(ans, Value::atom(Atom::Done))?;
                     let iter_label = self.heap.label(iter)?;
                     if self.truthy(done)? {
                         self.mark_done(id)?;
                         self.stack_pop(stack, depth)?;
                         pending = Some(IterStep::Done);
                     } else {
-                        let value = self.get(ans, Value::new(Kind::Static("value")))?;
+                        let value = self.get(ans, Value::atom(Atom::Value))?;
                         let label = iter_label.join(self.heap.label(value)?);
                         self.stack_pop(stack, depth)?;
                         pending = Some(IterStep::Value(value.tagged(label)));

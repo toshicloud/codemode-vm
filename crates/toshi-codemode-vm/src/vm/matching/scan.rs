@@ -14,26 +14,26 @@ pub(super) struct Scan {
 }
 
 impl Scan {
-    pub(super) fn new(vm: &mut Vm, method: &str, input: Value, pattern: Value) -> Exec<Self> {
+    pub(super) fn new(vm: &mut Vm, method: Bi, input: Value, pattern: Value) -> Exec<Self> {
         let mut input = input.tagged(pattern.label);
         let mut cursor = Some(0);
         let (mut counted, mut units) = (0, 0);
         let mut update = None;
         let mut sticky = false;
-        let all = matches!(method, "String.matchAll" | "String.replaceAll");
-        let exec = matches!(method, "RegExp.test" | "RegExp.exec");
+        let all = matches!(method, Bi::StringMatchAll | Bi::StringReplaceAll);
+        let exec = matches!(method, Bi::RegExpTest | Bi::RegExpExec);
         let (literal, global) = if matches!(pattern.kind, Kind::RegExp(_)) || exec {
             let (source, flags, last) = fields(&vm.heap, pattern)?;
             let parsed = vm.compile_match(source, flags)?;
             let global = parsed.global;
-            sticky = parsed.sticky && method != "String.split";
+            sticky = parsed.sticky && method != Bi::StringSplit;
             input = input.tagged(source.label).tagged(flags.label);
             if all && !global {
                 return Err(exception("TypeError", "global regular expression required"));
             }
-            let single =
-                exec || (sticky && !global && matches!(method, "String.match" | "String.replace"));
-            if (global || sticky) && (single || method == "String.matchAll") {
+            let single = exec
+                || (sticky && !global && matches!(method, Bi::StringMatch | Bi::StringReplace));
+            if (global || sticky) && (single || method == Bi::StringMatchAll) {
                 let offset = vm.number(last)? as usize;
                 input = input.tagged(last.label);
                 if offset > 0 {
@@ -52,7 +52,7 @@ impl Scan {
             } else if global
                 && matches!(
                     method,
-                    "String.match" | "String.replace" | "String.replaceAll"
+                    Bi::StringMatch | Bi::StringReplace | Bi::StringReplaceAll
                 )
             {
                 vm.matching_set(pattern, "lastIndex", Value::number(0.))?;
@@ -63,7 +63,7 @@ impl Scan {
             input = input.tagged(text.label);
             (Some(text), all)
         };
-        let repeat = method == "String.split" || (global && !exec && method != "String.search");
+        let repeat = method == Bi::StringSplit || (global && !exec && method != Bi::StringSearch);
         Ok(Self {
             input,
             literal,

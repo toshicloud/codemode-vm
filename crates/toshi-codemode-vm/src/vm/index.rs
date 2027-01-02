@@ -102,7 +102,7 @@ impl Vm {
                 self.fuel.consume(s.len() as u64)?;
                 seed.hash_one(s)
             }
-            Kind::Number(n) => {
+            Kind::Number(Num(n)) => {
                 let bits = if n == 0. {
                     0
                 } else if n.is_nan() {
@@ -120,7 +120,7 @@ impl Vm {
     }
 
     fn key_equal(&mut self, a: Value, b: Value) -> Exec<bool> {
-        if matches!((a.kind, b.kind), (Kind::Number(x), Kind::Number(y)) if x.is_nan() && y.is_nan())
+        if matches!((a.kind, b.kind), (Kind::Number(x), Kind::Number(y)) if x.0.is_nan() && y.0.is_nan())
         {
             return Ok(true);
         }

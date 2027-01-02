@@ -4,7 +4,7 @@ use crate::host::{BlobHandle, DiffResult, FileView, HostObject, SearchHit, Searc
 use std::borrow::Cow;
 use std::sync::Arc;
 
-fn method(name: &'static str) -> Value {
+fn method(name: Bi) -> Value {
     Value::new(Kind::Native(Native::Builtin(name)))
 }
 
@@ -43,7 +43,7 @@ impl Vm {
         } else if let Some(text) = handle.as_text() {
             self.text(text)?
         } else {
-            Value::new(Kind::Static("[object Object]"))
+            Value::atom(Atom::TagObject)
         };
         Ok(result.tagged(v.label))
     }
@@ -53,7 +53,7 @@ impl Vm {
         let label = obj.label.join(key.label);
         let name = self.heap.text(key)?;
         let result = if name == "toString" {
-            method("Host.toString")
+            method(Bi::HostToString)
         } else if let Some(file) = handle.downcast_ref::<FileView>() {
             match name {
                 "text" => self.shared_string(file.shared_text())?,
@@ -63,18 +63,18 @@ impl Vm {
                     Some(digest) => self.text(digest)?,
                     None => Value::new(Kind::Null),
                 },
-                "json" => method("Host.json"),
-                "slice" => method("Host.slice"),
-                "lines" => method("Host.lines"),
-                "numbered" => method("Host.numbered"),
-                "grep" => method("Host.grep"),
+                "json" => method(Bi::HostJson),
+                "slice" => method(Bi::HostSlice),
+                "lines" => method(Bi::HostLines),
+                "numbered" => method(Bi::HostNumbered),
+                "grep" => method(Bi::HostGrep),
                 _ => Value::UNDEFINED,
             }
         } else if let Some(hits) = handle.downcast_ref::<SearchHits>() {
             match name {
                 "length" => Value::number(hits.len() as f64),
-                "files" => method("Host.files"),
-                "take" => method("Host.take"),
+                "files" => method(Bi::HostFiles),
+                "take" => method(Bi::HostTake),
                 _ => match properties::index(name).and_then(|i| hits.get(i)) {
                     Some(hit) => self.search_hit(hit, label)?,
                     None => Value::UNDEFINED,
@@ -115,7 +115,7 @@ impl Vm {
         let path = self.shared_string(Arc::clone(&hit.path))?;
         let text = self.shared_string(Arc::clone(&hit.text))?;
         let entry = self.line_entry(hit.line, text, label)?;
-        self.set(entry, Value::new(Kind::Static("path")), path.tagged(label))?;
+        self.set(entry, Value::atom(Atom::Path), path.tagged(label))?;
         Ok(entry)
     }
 
@@ -123,10 +123,10 @@ impl Vm {
         let entry = self.object()?.tagged(label);
         self.set(
             entry,
-            Value::new(Kind::Static("line")),
+            Value::atom(Atom::Line),
             Value::number(line as f64).tagged(label),
         )?;
-        self.set(entry, Value::new(Kind::Static("text")), text.tagged(label))?;
+        self.set(entry, Value::atom(Atom::Text), text.tagged(label))?;
         Ok(entry)
     }
 
@@ -156,14 +156,9 @@ impl Vm {
         }
     }
 
-    pub(super) fn host_call(
-        &mut self,
-        method: &'static str,
-        receiver: Value,
-        args: Args,
-    ) -> Exec<Value> {
+    pub(super) fn host_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
         let handle = self.host_handle(receiver)?;
-        if method == "Host.toString" {
+        if method == Bi::HostToString {
             return self.host_string(receiver);
         }
         let args = args.values(self)?;
@@ -173,11 +168,11 @@ impl Vm {
         let bad_receiver = || exception("TypeError", "incompatible host receiver");
         if let Some(hits) = handle.downcast_ref::<SearchHits>() {
             return match method {
-                "Host.take" => {
+                Bi::HostTake => {
                     let count = self.host_count(a, 0)?;
                     self.search_array(&hits.take(count), label)
                 }
-                "Host.files" => {
+                Bi::HostFiles => {
                     let paths = hits.files_budgeted(&mut self.bytes, &mut self.fuel)?;
                     self.host_strings(paths, label)
                 }
@@ -186,8 +181,8 @@ impl Vm {
         }
         let file = handle.downcast_ref::<FileView>().ok_or_else(bad_receiver)?;
         let result = match method {
-            "Host.json" => self.parse_value(receiver)?,
-            "Host.slice" => {
+            Bi::HostJson => self.parse_value(receiver)?,
+            Bi::HostSlice => {
                 let start = self.number(a)? as i64;
                 let end = if b.kind == Kind::Undefined {
                     None
@@ -202,19 +197,19 @@ impl Vm {
                     Cow::Owned(s) => Value::new(Kind::Text(self.alloc(Cell::Text(s))?)),
                 }
             }
-            "Host.lines" => {
+            Bi::HostLines => {
                 let start = self.host_count(a, 1)?;
                 let end = self.host_count(b, usize::MAX)?;
                 let lines = file.lines_budgeted(start, end, &mut self.bytes, &mut self.fuel)?;
                 self.host_strings(lines, label)?
             }
-            "Host.numbered" => {
+            Bi::HostNumbered => {
                 let start = self.host_count(a, 1)?;
                 let limit = self.host_count(b, usize::MAX)?;
                 let text = file.numbered_budgeted(start, limit, &mut self.bytes, &mut self.fuel)?;
                 Value::new(Kind::Text(self.alloc(Cell::Text(text))?))
             }
-            "Host.grep" => {
+            Bi::HostGrep => {
                 let limit = self.host_count(b, usize::MAX)?;
                 self.file_grep(file, a, limit, label)?
             }
@@ -245,7 +240,7 @@ impl Vm {
             let (source, flags, _) = matching::fields(&self.heap, pattern)?;
             (source, flags)
         } else {
-            (self.stringify(pattern)?, Value::new(Kind::Static("")))
+            (self.stringify(pattern)?, Value::atom(Atom::Empty))
         };
         self.compile_match(source, flags)?;
         let regex = self.match_cache.current()?;

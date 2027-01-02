@@ -177,10 +177,10 @@ impl Vm {
     }
 
     pub(super) fn typed_array_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
-        if matches!(obj.kind, Kind::Native(Native::Builtin("Uint8Array"))) {
+        if matches!(obj.kind, Kind::Native(Native::Builtin(Bi::Uint8Array))) {
             let method = match key {
-                "fromBase64" => "Uint8Array.fromBase64",
-                "fromHex" => "Uint8Array.fromHex",
+                "fromBase64" => Bi::Uint8ArrayFromBase64,
+                "fromHex" => Bi::Uint8ArrayFromHex,
                 _ => return Ok(None),
             };
             return Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))));
@@ -193,13 +193,13 @@ impl Vm {
                 Value::number(self.typed_array_bytes(id)?.len() as f64).tagged(obj.label)
             }
             "byteOffset" => Value::number(0.0).tagged(obj.label),
-            "constructor" => Value::new(Kind::Native(Native::Builtin("Uint8Array"))),
-            "slice" => Value::new(Kind::Native(Native::Builtin("Uint8Array.slice"))),
-            "subarray" => Value::new(Kind::Native(Native::Builtin("Uint8Array.subarray"))),
-            "fill" => Value::new(Kind::Native(Native::Builtin("Uint8Array.fill"))),
-            "set" => Value::new(Kind::Native(Native::Builtin("Uint8Array.set"))),
-            "toBase64" => Value::new(Kind::Native(Native::Builtin("Uint8Array.toBase64"))),
-            "toHex" => Value::new(Kind::Native(Native::Builtin("Uint8Array.toHex"))),
+            "constructor" => Value::new(Kind::Native(Native::Builtin(Bi::Uint8Array))),
+            "slice" => Value::new(Kind::Native(Native::Builtin(Bi::Uint8ArraySlice))),
+            "subarray" => Value::new(Kind::Native(Native::Builtin(Bi::Uint8ArraySubarray))),
+            "fill" => Value::new(Kind::Native(Native::Builtin(Bi::Uint8ArrayFill))),
+            "set" => Value::new(Kind::Native(Native::Builtin(Bi::Uint8ArraySet))),
+            "toBase64" => Value::new(Kind::Native(Native::Builtin(Bi::Uint8ArrayToBase64))),
+            "toHex" => Value::new(Kind::Native(Native::Builtin(Bi::Uint8ArrayToHex))),
             _ => return Ok(None),
         };
         Ok(Some(val))
@@ -207,7 +207,7 @@ impl Vm {
 
     pub(super) fn typed_array_call(
         &mut self,
-        method: &'static str,
+        method: Bi,
         receiver: Value,
         args: Args,
     ) -> Exec<Value> {
@@ -218,7 +218,7 @@ impl Vm {
         let c = list.get(2).copied().unwrap_or(Value::UNDEFINED);
         let a = a.tagged(self.heap.label(a)?);
         match method {
-            "Uint8Array" => {
+            Bi::Uint8Array => {
                 if a.kind == Kind::Undefined {
                     return self.make_uint8_array(Vec::new(), a.label);
                 }
@@ -255,21 +255,21 @@ impl Vm {
                 let data = self.alloc_bytes(len)?;
                 self.make_uint8_array(data, a.label)
             }
-            "Uint8Array.fromBase64" => self.uint8_from_base64(a, b),
-            "Uint8Array.fromHex" => self.uint8_from_hex(a),
-            "Uint8Array.toBase64" => {
+            Bi::Uint8ArrayFromBase64 => self.uint8_from_base64(a, b),
+            Bi::Uint8ArrayFromHex => self.uint8_from_hex(a),
+            Bi::Uint8ArrayToBase64 => {
                 let Kind::Uint8Array(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected Uint8Array"));
                 };
                 self.uint8_to_base64(receiver, id, a)
             }
-            "Uint8Array.toHex" => {
+            Bi::Uint8ArrayToHex => {
                 let Kind::Uint8Array(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected Uint8Array"));
                 };
                 self.uint8_to_hex(receiver, id)
             }
-            "Uint8Array.slice" | "Uint8Array.subarray" => {
+            Bi::Uint8ArraySlice | Bi::Uint8ArraySubarray => {
                 let Kind::Uint8Array(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected Uint8Array"));
                 };
@@ -289,7 +289,7 @@ impl Vm {
                 // `subarray` returns a bounded copy to preserve isolated ByteBudget ownership.
                 self.make_uint8_array(data, receiver.label.join(a.label).join(b.label))
             }
-            "Uint8Array.fill" => {
+            Bi::Uint8ArrayFill => {
                 let Kind::Uint8Array(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected Uint8Array"));
                 };
@@ -311,7 +311,7 @@ impl Vm {
                     .join_label(id, a.label.join(b.label).join(c.label))?;
                 Ok(receiver.tagged(self.heap.label(receiver)?))
             }
-            "Uint8Array.set" => {
+            Bi::Uint8ArraySet => {
                 let Kind::Uint8Array(dst_id) = receiver.kind else {
                     return Err(exception("TypeError", "expected Uint8Array"));
                 };
@@ -407,7 +407,7 @@ impl Vm {
         let opts = options_object(options)?;
         let mut label = receiver.label;
         let (url, omit) = if let Some(opts) = opts {
-            let alpha = self.get(opts, Value::new(Kind::Static("alphabet")))?;
+            let alpha = self.get(opts, Value::atom(Atom::Alphabet))?;
             label = label.join(self.heap.label(alpha)?).join(opts.label);
             let url = if alpha.kind == Kind::Undefined {
                 false
@@ -420,7 +420,7 @@ impl Vm {
             } else {
                 return Err(exception("TypeError", "invalid alphabet"));
             };
-            let pad = self.get(opts, Value::new(Kind::Static("omitPadding")))?;
+            let pad = self.get(opts, Value::atom(Atom::OmitPadding))?;
             label = label.join(self.heap.label(pad)?);
             (url, self.truthy(pad)?)
         } else {
@@ -520,7 +520,7 @@ impl Vm {
         let opts = options_object(options)?;
         let mut label = self.heap.label(input)?;
         let (url, handling) = if let Some(opts) = opts {
-            let alpha = self.get(opts, Value::new(Kind::Static("alphabet")))?;
+            let alpha = self.get(opts, Value::atom(Atom::Alphabet))?;
             label = label.join(self.heap.label(alpha)?).join(opts.label);
             let url = if alpha.kind == Kind::Undefined {
                 false
@@ -533,7 +533,7 @@ impl Vm {
             } else {
                 return Err(exception("TypeError", "invalid alphabet"));
             };
-            let last = self.get(opts, Value::new(Kind::Static("lastChunkHandling")))?;
+            let last = self.get(opts, Value::atom(Atom::LastChunkHandling))?;
             label = label.join(self.heap.label(last)?);
             let handling = if last.kind == Kind::Undefined {
                 LastChunk::Loose

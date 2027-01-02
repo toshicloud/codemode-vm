@@ -1,28 +1,27 @@
 //! Frozen intrinsic namespaces. No global or prototype table is writable by JS.
 use super::*;
 
-pub(super) fn prototype_methods(name: &str) -> &'static [(&'static str, &'static str)] {
+pub(super) fn prototype_methods(name: ProtoId) -> &'static [(Atom, Bi)] {
     match name {
-        "Object" => &[
-            ("hasOwnProperty", "Object.hasOwnProperty"),
-            ("toString", "Object.toString"),
+        ProtoId::Object => &[
+            (Atom::HasOwnProperty, Bi::ObjectHasOwnProperty),
+            (Atom::ToString, Bi::ObjectToString),
         ],
-        "Array" => &[("toString", "Array.toString")],
-        "String" => &[
-            ("localeCompare", "String.localeCompare"),
-            ("isWellFormed", "String.isWellFormed"),
-            ("toWellFormed", "String.toWellFormed"),
+        ProtoId::Array => &[(Atom::ToString, Bi::ArrayToString)],
+        ProtoId::String => &[
+            (Atom::LocaleCompare, Bi::StringLocaleCompare),
+            (Atom::IsWellFormed, Bi::StringIsWellFormed),
+            (Atom::ToWellFormed, Bi::StringToWellFormed),
         ],
-        "Number" => &[("toLocaleString", "Number.toLocaleString")],
-        "Map" => &[
-            ("getOrInsert", "Map.getOrInsert"),
-            ("getOrInsertComputed", "Map.getOrInsertComputed"),
+        ProtoId::Number => &[(Atom::ToLocaleString, Bi::NumberToLocaleString)],
+        ProtoId::Map => &[
+            (Atom::GetOrInsert, Bi::MapGetOrInsert),
+            (Atom::GetOrInsertComputed, Bi::MapGetOrInsertComputed),
         ],
-        "Uint8Array" => &[
-            ("toBase64", "Uint8Array.toBase64"),
-            ("toHex", "Uint8Array.toHex"),
+        ProtoId::Uint8Array => &[
+            (Atom::ToBase64, Bi::Uint8ArrayToBase64),
+            (Atom::ToHex, Bi::Uint8ArrayToHex),
         ],
-        _ => &[],
     }
 }
 
@@ -131,12 +130,12 @@ impl Vm {
         let key = std::str::from_utf8(dest).map_err(|_| invalid())?;
         if key == "prototype" {
             let name = match obj.kind {
-                Kind::Native(Native::Builtin("Object")) => "Object",
-                Kind::Native(Native::Array) => "Array",
-                Kind::Native(Native::String) => "String",
-                Kind::Native(Native::Number) => "Number",
-                Kind::Native(Native::Builtin("Map")) => "Map",
-                Kind::Native(Native::Builtin("Uint8Array")) => "Uint8Array",
+                Kind::Native(Native::Builtin(Bi::Object)) => ProtoId::Object,
+                Kind::Native(Native::Array) => ProtoId::Array,
+                Kind::Native(Native::String) => ProtoId::String,
+                Kind::Native(Native::Number) => ProtoId::Number,
+                Kind::Native(Native::Builtin(Bi::Map)) => ProtoId::Map,
+                Kind::Native(Native::Builtin(Bi::Uint8Array)) => ProtoId::Uint8Array,
                 _ => return Ok(None),
             };
             return Ok(Some(Value::new(Kind::Native(Native::Prototype(name)))));
@@ -144,7 +143,7 @@ impl Vm {
         match obj.kind {
             Kind::Native(Native::Prototype(name)) => Ok(prototype_methods(name)
                 .iter()
-                .find(|(property, _)| *property == key)
+                .find(|(property, _)| property.as_str() == key)
                 .map(|&(_, method)| Value::new(Kind::Native(Native::Builtin(method))))),
             Kind::Array(id) => {
                 if let Cell::Match(m) = self.heap.get(id)? {
@@ -163,39 +162,40 @@ impl Vm {
                     }
                 }
                 let method = match key {
-                    "map" => "Array.map",
-                    "filter" => "Array.filter",
-                    "find" => "Array.find",
-                    "findIndex" => "Array.findIndex",
-                    "findLast" => "Array.findLast",
-                    "findLastIndex" => "Array.findLastIndex",
-                    "reduce" => "Array.reduce",
-                    "reduceRight" => "Array.reduceRight",
-                    "flatMap" => "Array.flatMap",
-                    "forEach" => "Array.forEach",
-                    "every" => "Array.every",
-                    "some" => "Array.some",
+                    "map" => Bi::ArrayMap,
+                    "filter" => Bi::ArrayFilter,
+                    "find" => Bi::ArrayFind,
+                    "findIndex" => Bi::ArrayFindIndex,
+                    "findLast" => Bi::ArrayFindLast,
+                    "findLastIndex" => Bi::ArrayFindLastIndex,
+                    "reduce" => Bi::ArrayReduce,
+                    "reduceRight" => Bi::ArrayReduceRight,
+                    "flatMap" => Bi::ArrayFlatMap,
+                    "forEach" => Bi::ArrayForEach,
+                    "every" => Bi::ArrayEvery,
+                    "some" => Bi::ArraySome,
                     _ => return self.arrays_get(obj, key),
                 };
                 Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
             }
             Kind::Native(Native::Array) => self.arrays_get(obj, key),
-            Kind::Native(Native::Builtin("Map")) | Kind::Map(_) | Kind::Set(_) => {
+            Kind::Native(Native::Builtin(Bi::Map)) | Kind::Map(_) | Kind::Set(_) => {
                 self.collections_get(obj, key)
             }
-            Kind::Native(Native::Builtin("RegExp")) => self.matching_get(obj, key),
-            Kind::Native(Native::Error(_)) => Ok(
-                (key == "isError").then(|| Value::new(Kind::Native(Native::Builtin("Error.isError")))),
-            ),
-            Kind::Date(_) | Kind::Native(Native::Builtin("Date")) => self.date_get(obj, key),
+            Kind::Native(Native::Builtin(Bi::RegExp)) => self.matching_get(obj, key),
+            Kind::Native(Native::Error(_)) => Ok((key == "isError")
+                .then(|| Value::new(Kind::Native(Native::Builtin(Bi::ErrorIsError))))),
+            Kind::Date(_) | Kind::Native(Native::Builtin(Bi::Date)) => self.date_get(obj, key),
             Kind::Url(_)
             | Kind::UrlSearchParams(_)
-            | Kind::Native(Native::Builtin("URL" | "URLSearchParams")) => self.url_get(obj, key),
-            Kind::Native(Native::Builtin("Uint8Array")) | Kind::Uint8Array(_) => {
+            | Kind::Native(Native::Builtin(Bi::Url | Bi::UrlSearchParams)) => {
+                self.url_get(obj, key)
+            }
+            Kind::Native(Native::Builtin(Bi::Uint8Array)) | Kind::Uint8Array(_) => {
                 self.typed_array_get(obj, key)
             }
             Kind::RegExp(_) => self.matching_get(obj, key),
-            Kind::Native(Native::Builtin("Iterator")) | Kind::Iterator(_) => {
+            Kind::Native(Native::Builtin(Bi::Iterator)) | Kind::Iterator(_) => {
                 self.iterators_get(obj, key)
             }
             Kind::Native(Native::String) => self.strings_get(obj, key),
@@ -208,15 +208,15 @@ impl Vm {
             }
             Kind::Bool(_) => {
                 let method = match key {
-                    "toString" => "Boolean.toString",
-                    "valueOf" => "Boolean.valueOf",
+                    "toString" => Bi::BooleanToString,
+                    "valueOf" => Bi::BooleanValueOf,
                     _ => return Ok(None),
                 };
                 Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
             }
-            Kind::Native(Native::Builtin("JSON")) => self.json_get(obj, key),
+            Kind::Native(Native::Builtin(Bi::Json)) => self.json_get(obj, key),
             Kind::Number(_)
-            | Kind::Native(Native::Number | Native::Builtin("Math" | "Object" | "Reflect")) => {
+            | Kind::Native(Native::Number | Native::Builtin(Bi::Math | Bi::Object | Bi::Reflect)) => {
                 self.numeric_get(obj, key)
             }
             _ => Ok(None),
@@ -231,7 +231,7 @@ impl Vm {
         label: Label,
     ) -> Exec<Value> {
         let msg = match message {
-            Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
+            Cow::Borrowed(s) => self.text(s)?.tagged(label),
             Cow::Owned(s) => {
                 self.fuel.consume(s.len() as u64)?;
                 self.bytes.try_alloc(s.capacity())?;
@@ -266,7 +266,7 @@ impl Vm {
                 }
                 v
             }
-            Native::PromiseMethod("try") => {
+            Native::PromiseMethod(PromiseMethod::Try) => {
                 if receiver.kind != Kind::Native(Native::Promise) {
                     return Err(exception(
                         "TypeError",
@@ -275,25 +275,28 @@ impl Vm {
                 }
                 return self.promise_try(chunk, args, base);
             }
-            Native::PromiseMethod(method @ ("all" | "allSettled" | "race" | "any"))
-                if matches!(args.first(self)?.kind, Kind::Iterator(_)) =>
-            {
+            Native::PromiseMethod(
+                method @ (PromiseMethod::All
+                | PromiseMethod::AllSettled
+                | PromiseMethod::Race
+                | PromiseMethod::Any),
+            ) if matches!(args.first(self)?.kind, Kind::Iterator(_)) => {
                 let iter = args.first(self)?;
                 self.stack.truncate(base);
                 return self.start_iter_promise_aggregate(method, iter);
             }
-            Native::Builtin("Date") if !construct => self.date_call_as_function()?,
+            Native::Builtin(Bi::Date) if !construct => self.date_call_as_function()?,
             Native::Builtin(name) => {
                 if !construct
                     && matches!(
                         name,
-                        "Map"
-                            | "Set"
-                            | "URL"
-                            | "URLSearchParams"
-                            | "Uint8Array"
-                            | "TextEncoder"
-                            | "TextDecoder"
+                        Bi::Map
+                            | Bi::Set
+                            | Bi::Url
+                            | Bi::UrlSearchParams
+                            | Bi::Uint8Array
+                            | Bi::TextEncoder
+                            | Bi::TextDecoder
                     )
                 {
                     return Err(exception("TypeError", "constructor requires new"));
@@ -311,48 +314,39 @@ impl Vm {
         self.stack.truncate(base);
         self.push(result)
     }
-    fn builtin_call(&mut self, method: &'static str, receiver: Value, args: Args) -> Exec<Value> {
-        match method.split('.').next() {
-            Some(
-                "TextEncoder" | "TextDecoder" | "encodeURI" | "decodeURI" | "encodeURIComponent"
-                | "decodeURIComponent" | "atob" | "btoa",
-            ) => self.encoding_call(method, receiver, args),
-            Some("Host") => self.host_call(method, receiver, args),
-            Some("JSON") => self.json_call(method, receiver, args),
-            Some("Math" | "Number" | "Object" | "Reflect") => {
+    fn builtin_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
+        match method.family() {
+            Family::Encoding => self.encoding_call(method, receiver, args),
+            Family::Host => self.host_call(method, receiver, args),
+            Family::Json => self.json_call(method, receiver, args),
+            Family::Math | Family::Number | Family::Object => {
                 self.numeric_call(method, receiver, args)
             }
-            Some("Boolean") => {
+            Family::Boolean => {
                 if !matches!(receiver.kind, Kind::Bool(_)) {
                     return Err(exception("TypeError", "expected boolean"));
                 }
                 match method {
-                    "Boolean.toString" => self.stringify(receiver),
-                    "Boolean.valueOf" => Ok(receiver),
+                    Bi::BooleanToString => self.stringify(receiver),
+                    Bi::BooleanValueOf => Ok(receiver),
                     _ => Err(invalid()),
                 }
             }
-            Some("Array") => self.arrays_call(method, receiver, args),
-            Some("Iterator") => self.iterators_call(method, receiver, args),
-            Some("Map" | "Set") => self.collections_call(method, receiver, args),
-            Some("Date") => self.date_call(method, receiver, args),
-            Some("URL" | "URLSearchParams") => self.url_call(method, receiver, args),
-            Some("Uint8Array") => self.typed_array_call(method, receiver, args),
-            Some("Error") => match method {
-                "Error.toString" => self.error_string(receiver),
-                "Error.isError" => self.error_is_error(args),
+            Family::Array => self.arrays_call(method, receiver, args),
+            Family::Iterator => self.iterators_call(method, receiver, args),
+            Family::Map | Family::Set => self.collections_call(method, receiver, args),
+            Family::Date => self.date_call(method, receiver, args),
+            Family::Url => self.url_call(method, receiver, args),
+            Family::Uint8Array => self.typed_array_call(method, receiver, args),
+            Family::Error => match method {
+                Bi::ErrorToString => self.error_string(receiver),
+                Bi::ErrorIsError => self.error_is_error(args),
                 _ => Err(invalid()),
             },
-            Some("structuredClone") => self.structured_clone_call(args),
-            Some("RegExp") => self.matching_call(method, receiver, args),
-            Some("String") => match method {
-                "String.match" | "String.matchAll" | "String.split" | "String.replace"
-                | "String.replaceAll" | "String.search" => {
-                    self.matching_call(method, receiver, args)
-                }
-                _ => self.strings_call(method, receiver, args),
-            },
-            _ => Err(exception("TypeError", "not a function")),
+            Family::StructuredClone => self.structured_clone_call(args),
+            Family::RegExp => self.matching_call(method, receiver, args),
+            Family::String => self.strings_call(method, receiver, args),
+            Family::Function => Err(exception("TypeError", "not a function")),
         }
     }
     pub(super) fn match_metadata(
@@ -552,7 +546,7 @@ fn structured_clone_charges_regexp_text() -> Exec {
     let fields = vm.array()?;
     let pattern = vm.text(&"x".repeat(4096))?;
     vm.append(fields, pattern)?;
-    vm.append(fields, Value::new(Kind::Static("gi")))?;
+    vm.append(fields, Value::atom(Atom::Gi))?;
     vm.append(fields, Value::number(0.0))?;
     let regexp = Value::new(Kind::RegExp(fields.id().ok_or_else(invalid)?));
     let args = vm.array()?;

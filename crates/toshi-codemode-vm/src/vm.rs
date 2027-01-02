@@ -13,7 +13,7 @@ use crate::error::{RuntimeError, VmError};
 use crate::host::Label;
 use crate::nursery::{CallNursery, DrainReport, WaitSet};
 use crate::regex_engine::RegexEngine;
-use crate::value::{Id, Kind, Native, Value};
+use crate::value::*;
 
 mod arrays;
 mod async_builtins;
@@ -753,7 +753,7 @@ impl Vm {
                 }
             }
             Next(done) => {
-                let Kind::Number(i) = self.pop()?.kind else {
+                let Kind::Number(Num(i)) = self.pop()?.kind else {
                     return Err(invalid());
                 };
                 let id = self.top()?.id().ok_or_else(invalid)?;

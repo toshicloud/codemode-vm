@@ -37,7 +37,7 @@ pub(crate) struct Promise {
 pub(super) struct Group {
     pub(super) values: Value,
     pub(super) remaining: usize,
-    pub(super) method: &'static str,
+    pub(super) method: PromiseMethod,
     pub(super) from_async: Option<FromAsync>,
 }
 
@@ -258,8 +258,8 @@ impl Vm {
                     for wi in 0..waiter_count {
                         self.fuel.consume(1)?;
                         let action = self.state_of(source)?.waiters[wi];
-                        if let Action::Member { out: group, .. }
-                        | Action::FromAsync { out: group } = action
+                        if let Action::Member { out: group, .. } | Action::FromAsync { out: group } =
+                            action
                             && (group == out || self.state_of(group)?.result.is_some())
                         {
                             continue;
@@ -276,8 +276,8 @@ impl Vm {
                     if !self.state_of(reaction.source)?.has_host {
                         continue;
                     }
-                    if let Action::Member { out: group, .. }
-                    | Action::FromAsync { out: group } = reaction.action
+                    if let Action::Member { out: group, .. } | Action::FromAsync { out: group } =
+                        reaction.action
                         && (group == out || self.state_of(group)?.result.is_some())
                     {
                         continue;
@@ -370,49 +370,44 @@ impl Vm {
                 Kind::Promise(source) => {
                     if source == id {
                         let label = self.state_of(id)?.pair_label.join(reply.value.label);
-                        let err = self.make_error(
-                            None,
-                            "TypeError",
-                            Value::new(Kind::Static("promise cannot resolve to itself")),
-                        )?;
+                        let err =
+                            self.make_error(None, "TypeError", Value::atom(Atom::SelfResolution))?;
                         reply = Reply::err(err.tagged(label));
                     } else {
                         self.link(id, source)?;
                         return self.subscribe(source, Action::Forward(id, None));
                     }
                 }
-                kind if object_like(kind) => {
-                    match self.get(reply.value, Value::new(Kind::Static("then"))) {
-                        Ok(then) => {
-                            if callable(then) {
-                                let label = self
-                                    .state_of(id)?
-                                    .pair_label
-                                    .join(self.heap.label(reply.value)?)
-                                    .join(self.heap.label(then)?);
-                                let token = self.begin_thenable(id, label)?;
-                                let action = Action::Thenable {
-                                    out: id,
-                                    value: reply.value,
-                                    then,
-                                    token,
-                                };
-                                return self.enqueue(
-                                    Reaction { source: id, action },
-                                    Reply::ok(Value::UNDEFINED),
-                                );
-                            }
+                kind if object_like(kind) => match self.get(reply.value, Value::atom(Atom::Then)) {
+                    Ok(then) => {
+                        if callable(then) {
+                            let label = self
+                                .state_of(id)?
+                                .pair_label
+                                .join(self.heap.label(reply.value)?)
+                                .join(self.heap.label(then)?);
+                            let token = self.begin_thenable(id, label)?;
+                            let action = Action::Thenable {
+                                out: id,
+                                value: reply.value,
+                                then,
+                                token,
+                            };
+                            return self.enqueue(
+                                Reaction { source: id, action },
+                                Reply::ok(Value::UNDEFINED),
+                            );
                         }
-                        Err(VmError::Exception {
-                            kind,
-                            message,
-                            label,
-                        }) => {
-                            reply = Reply::err(self.exception_reason(kind, message, label)?);
-                        }
-                        Err(e) => return Err(e),
                     }
-                }
+                    Err(VmError::Exception {
+                        kind,
+                        message,
+                        label,
+                    }) => {
+                        reply = Reply::err(self.exception_reason(kind, message, label)?);
+                    }
+                    Err(e) => return Err(e),
+                },
                 _ => {}
             }
         }
@@ -423,7 +418,7 @@ impl Vm {
         if !object_like(v.kind) {
             return Ok(None);
         }
-        match self.get(v, Value::new(Kind::Static("then"))) {
+        match self.get(v, Value::atom(Atom::Then)) {
             Ok(then) if callable(then) => {
                 let id = self.promise()?;
                 let label = self.heap.label(v)?.join(self.heap.label(then)?);
@@ -465,7 +460,7 @@ impl Vm {
         label: Label,
     ) -> Exec<Value> {
         let msg = match message {
-            std::borrow::Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
+            std::borrow::Cow::Borrowed(s) => self.text(s)?.tagged(label),
             std::borrow::Cow::Owned(s) => {
                 self.fuel.consume(s.len() as u64)?;
                 self.bytes.try_alloc(s.capacity())?;
@@ -529,26 +524,21 @@ impl Vm {
         Ok(())
     }
     pub(super) fn promise_method(obj: Value, name: &str) -> Value {
-        let methods: &[&'static str] = if matches!(obj.kind, Kind::Promise(_)) {
-            &["then", "catch", "finally"]
-        } else {
-            &[
-                "resolve",
-                "reject",
-                "all",
-                "allSettled",
-                "race",
-                "any",
-                "withResolvers",
-                "try",
-            ]
+        let method = match (matches!(obj.kind, Kind::Promise(_)), name) {
+            (true, "then") => PromiseMethod::Then,
+            (true, "catch") => PromiseMethod::Catch,
+            (true, "finally") => PromiseMethod::Finally,
+            (false, "resolve") => PromiseMethod::Resolve,
+            (false, "reject") => PromiseMethod::Reject,
+            (false, "all") => PromiseMethod::All,
+            (false, "allSettled") => PromiseMethod::AllSettled,
+            (false, "race") => PromiseMethod::Race,
+            (false, "any") => PromiseMethod::Any,
+            (false, "withResolvers") => PromiseMethod::WithResolvers,
+            (false, "try") => PromiseMethod::Try,
+            _ => return Value::UNDEFINED,
         };
-        methods
-            .iter()
-            .find(|m| **m == name)
-            .map_or(Value::UNDEFINED, |m| {
-                Value::new(Kind::Native(Native::PromiseMethod(m)))
-            })
+        Value::new(Kind::Native(Native::PromiseMethod(method)))
     }
     pub(super) fn as_promise(&mut self, v: Value) -> Exec<Id> {
         if let Kind::Promise(id) = v.kind {
@@ -598,42 +588,46 @@ impl Vm {
     pub(super) fn promise_call(
         &mut self,
         chunk: &Chunk,
-        method: &'static str,
+        method: PromiseMethod,
         receiver: Value,
         args: Args,
     ) -> Exec<Value> {
         let args = args.values(self)?;
         let first = args.first().copied().unwrap_or(Value::UNDEFINED);
         let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-        if method == "resolve" {
+        if method == PromiseMethod::Resolve {
             return Ok(Value::new(Kind::Promise(self.as_promise(first)?)));
         }
         let out = self.promise()?;
         match method {
-            "withResolvers" => {
+            PromiseMethod::WithResolvers => {
                 let obj = self.object()?;
-                self.set(obj, Value::new(Kind::Static("promise")), Value::new(Kind::Promise(out)))?;
                 self.set(
                     obj,
-                    Value::new(Kind::Static("resolve")),
+                    Value::atom(Atom::PromiseKey),
+                    Value::new(Kind::Promise(out)),
+                )?;
+                self.set(
+                    obj,
+                    Value::atom(Atom::Resolve),
                     Value::new(Kind::Native(Native::PromiseResolve(out, 0))),
                 )?;
                 self.set(
                     obj,
-                    Value::new(Kind::Static("reject")),
+                    Value::atom(Atom::Reject),
                     Value::new(Kind::Native(Native::PromiseReject(out, 0))),
                 )?;
                 return Ok(obj);
             }
-            "reject" => self.resolve(out, Reply::err(first))?,
-            "then" | "catch" | "finally" => {
+            PromiseMethod::Reject => self.resolve(out, Reply::err(first))?,
+            PromiseMethod::Then | PromiseMethod::Catch | PromiseMethod::Finally => {
                 let Kind::Promise(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected a promise"));
                 };
                 self.link(out, id)?;
                 let (ok, err) = match method {
-                    "catch" => (Value::UNDEFINED, first),
-                    "finally" => (first, first),
+                    PromiseMethod::Catch => (Value::UNDEFINED, first),
+                    PromiseMethod::Finally => (first, first),
                     _ => (first, second),
                 };
                 self.subscribe(
@@ -642,7 +636,7 @@ impl Vm {
                         out,
                         ok,
                         err,
-                        finally: method == "finally",
+                        finally: method == PromiseMethod::Finally,
                     },
                 )?;
             }
@@ -664,7 +658,7 @@ impl Vm {
         }
         Ok(Value::new(Kind::Promise(out)))
     }
-    fn aggregate(&mut self, out: Id, method: &'static str, first: Value) -> Exec {
+    fn aggregate(&mut self, out: Id, method: PromiseMethod, first: Value) -> Exec {
         let input = self.iterable(first)?;
         let len = self.heap.array(input)?.len();
         let values = self.array()?;
@@ -676,8 +670,8 @@ impl Vm {
         });
         if len == 0 {
             let result = match method {
-                "race" => return Ok(()),
-                "any" => self.aggregate_error(values)?,
+                PromiseMethod::Race => return Ok(()),
+                PromiseMethod::Any => self.aggregate_error(values)?,
                 _ => Reply::ok(values),
             };
             return self.resolve(out, result);
@@ -697,12 +691,8 @@ impl Vm {
         Ok(())
     }
     fn aggregate_error(&mut self, errors: Value) -> Exec<Reply> {
-        let v = self.make_error(
-            None,
-            "AggregateError",
-            Value::new(Kind::Static("All promises were rejected")),
-        )?;
-        self.set(v, Value::new(Kind::Static("errors")), errors)?;
+        let v = self.make_error(None, "AggregateError", Value::atom(Atom::AllRejected))?;
+        self.set(v, Value::atom(Atom::Errors), errors)?;
         Ok(Reply::err(v))
     }
     pub(super) fn member(&mut self, out: Id, index: usize, reply: Reply) -> Exec {
@@ -712,26 +702,22 @@ impl Vm {
         let group = self.state_mut(out)?.group.as_mut().ok_or_else(invalid)?;
         group.remaining = group.remaining.checked_sub(1).ok_or_else(invalid)?;
         let (method, values, remaining) = (group.method, group.values, group.remaining);
-        if method == "race"
-            || (method == "any" && !reply.rejected)
-            || (method == "all" && reply.rejected)
+        if method == PromiseMethod::Race
+            || (method == PromiseMethod::Any && !reply.rejected)
+            || (method == PromiseMethod::All && reply.rejected)
         {
             self.cancel_group(out)?;
             return self.resolve(out, reply);
         }
-        let value = if method == "allSettled" {
+        let value = if method == PromiseMethod::AllSettled {
             let record = self.object()?;
             let (status, key) = if reply.rejected {
-                ("rejected", "reason")
+                (Atom::Rejected, Atom::Reason)
             } else {
-                ("fulfilled", "value")
+                (Atom::Fulfilled, Atom::Value)
             };
-            self.set(
-                record,
-                Value::new(Kind::Static("status")),
-                Value::new(Kind::Static(status)),
-            )?;
-            self.set(record, Value::new(Kind::Static(key)), reply.value)?;
+            self.set(record, Value::atom(Atom::Status), Value::atom(status))?;
+            self.set(record, Value::atom(key), reply.value)?;
             record
         } else {
             reply.value
@@ -741,7 +727,7 @@ impl Vm {
         };
         *items.get_mut(index).ok_or_else(invalid)? = value;
         if remaining == 0 {
-            let result = if method == "any" {
+            let result = if method == PromiseMethod::Any {
                 self.aggregate_error(values)?
             } else {
                 Reply::ok(values)

@@ -67,7 +67,7 @@ impl Vm {
         Ok(match v.kind {
             Kind::Null | Kind::Undefined | Kind::Hole => false,
             Kind::Bool(b) => b,
-            Kind::Number(n) => n != 0. && !n.is_nan(),
+            Kind::Number(Num(n)) => n != 0. && !n.is_nan(),
             Kind::Text(_) | Kind::Static(_) => !self.heap.text(v)?.is_empty(),
             _ => true,
         })
@@ -75,7 +75,7 @@ impl Vm {
     pub(super) fn number_labeled(&mut self, v: Value) -> Exec<(f64, Label)> {
         let mut label = self.heap.label(v)?;
         let n = match v.kind {
-            Kind::Number(n) => n,
+            Kind::Number(Num(n)) => n,
             Kind::Bool(b) => u8::from(b) as f64,
             Kind::Null => 0.,
             Kind::Undefined | Kind::Hole => f64::NAN,
@@ -113,15 +113,15 @@ impl Vm {
             return Err(exception("TypeError", "expected Error receiver"));
         };
         let _ = self.heap.get(id)?;
-        let name_val = self.get(v, Value::new(Kind::Static("name")))?;
-        let msg_val = self.get(v, Value::new(Kind::Static("message")))?;
+        let name_val = self.get(v, Value::atom(Atom::Name))?;
+        let msg_val = self.get(v, Value::atom(Atom::Message))?;
         let name = if name_val.kind == Kind::Undefined {
-            Value::new(Kind::Static("Error")).tagged(name_val.label)
+            Value::atom(Atom::Error).tagged(name_val.label)
         } else {
             self.stringify_at(name_val, depth + 1)?
         };
         let msg = if msg_val.kind == Kind::Undefined {
-            Value::new(Kind::Static("")).tagged(msg_val.label)
+            Value::atom(Atom::Empty).tagged(msg_val.label)
         } else {
             self.stringify_at(msg_val, depth + 1)?
         };
@@ -147,40 +147,40 @@ impl Vm {
     pub(super) fn scalar_at(&mut self, v: Value, depth: usize) -> Exec<Value> {
         let s = match v.kind {
             Kind::Text(_) | Kind::Static(_) => return Ok(v),
-            Kind::Number(n) => {
+            Kind::Number(Num(n)) => {
                 return Ok(self
                     .text(zmij_ecma::Buffer::new().format(n))?
                     .tagged(v.label));
             }
-            Kind::Undefined | Kind::Hole => "undefined",
-            Kind::Null => "null",
-            Kind::Bool(true) => "true",
-            Kind::Bool(false) => "false",
-            Kind::Promise(_) => "[object Promise]",
+            Kind::Undefined | Kind::Hole => Atom::Undefined,
+            Kind::Null => Atom::Null,
+            Kind::Bool(true) => Atom::True,
+            Kind::Bool(false) => Atom::False,
+            Kind::Promise(_) => Atom::TagPromise,
             Kind::Host(_) => return self.host_string(v),
             Kind::RegExp(_) => return self.regexp_string(v),
             Kind::Date(_) => return self.date_string(v),
             Kind::Url(_) => return self.url_href_value(v),
             Kind::UrlSearchParams(_) => return self.url_params_string(v),
             Kind::Uint8Array(_) => return self.typed_array_string(v),
-            Kind::Map(_) => "[object Map]",
-            Kind::Set(_) => "[object Set]",
+            Kind::Map(_) => Atom::TagMap,
+            Kind::Set(_) => Atom::TagSet,
             Kind::Object(id) => {
                 if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) {
                     return self.error_string_at(v, depth);
                 }
-                "[object Object]"
+                Atom::TagObject
             }
             Kind::Native(
                 Native::Console
                 | Native::CodeMode
                 | Native::Prototype(_)
-                | Native::Builtin("Reflect"),
-            ) => "[object Object]",
-            Kind::Function(_) | Kind::Native(_) => "function () { [native code] }",
+                | Native::Builtin(Bi::Reflect),
+            ) => Atom::TagObject,
+            Kind::Function(_) | Kind::Native(_) => Atom::NativeSource,
             _ => return Err(invalid()),
         };
-        Ok(Value::new(Kind::Static(s)).tagged(v.label))
+        Ok(Value::atom(s).tagged(v.label))
     }
     pub(super) fn stringify(&mut self, v: Value) -> Exec<Value> {
         self.stringify_at(v, 0)
@@ -227,27 +227,27 @@ impl Vm {
     }
     pub(super) fn unary(&mut self, op: U, v: Value) -> Exec<Value> {
         let k = match op {
-            U::UnaryPlus => Kind::Number(self.number(v)?),
-            U::UnaryNegation => Kind::Number(-self.number(v)?),
-            U::BitwiseNot => Kind::Number((!to_int32(self.number(v)?)) as f64),
+            U::UnaryPlus => Kind::Number(Num(self.number(v)?)),
+            U::UnaryNegation => Kind::Number(Num(-self.number(v)?)),
+            U::BitwiseNot => Kind::Number(Num((!to_int32(self.number(v)?)) as f64)),
             U::LogicalNot => Kind::Bool(!self.truthy(v)?),
             U::Void => Kind::Undefined,
             U::Typeof => Kind::Static(match v.kind {
-                Kind::Undefined | Kind::Hole => "undefined",
-                Kind::Bool(_) => "boolean",
-                Kind::Number(_) => "number",
-                Kind::Text(_) | Kind::Static(_) => "string",
+                Kind::Undefined | Kind::Hole => Atom::Undefined,
+                Kind::Bool(_) => Atom::TypeBoolean,
+                Kind::Number(_) => Atom::TypeNumber,
+                Kind::Text(_) | Kind::Static(_) => Atom::TypeString,
                 Kind::Native(
-                    Native::Builtin("Math" | "JSON" | "Reflect")
+                    Native::Builtin(Bi::Math | Bi::Json | Bi::Reflect)
                     | Native::Prototype(_)
                     | Native::Console
                     | Native::CodeMode
                     | Native::Tools
                     | Native::Mcp
                     | Native::Server(_),
-                ) => "object",
-                Kind::Function(_) | Kind::Native(_) => "function",
-                _ => "object",
+                ) => Atom::TypeObject,
+                Kind::Function(_) | Kind::Native(_) => Atom::Function,
+                _ => Atom::TypeObject,
             }),
             U::Delete => return Err(invalid()),
         };
@@ -283,19 +283,19 @@ impl Vm {
     }
     fn instance(&mut self, a: Value, b: Value) -> Exec<bool> {
         match b.kind {
-            Kind::Native(Native::Builtin("Object")) => match a.kind {
+            Kind::Native(Native::Builtin(Bi::Object)) => match a.kind {
                 Kind::Object(id) => Ok(!self.heap.null_prototype(id)?),
                 _ => Ok(!primitive(a)),
             },
-            Kind::Native(Native::Builtin("Map")) => Ok(matches!(a.kind, Kind::Map(_))),
-            Kind::Native(Native::Builtin("Set")) => Ok(matches!(a.kind, Kind::Set(_))),
-            Kind::Native(Native::Builtin("RegExp")) => Ok(matches!(a.kind, Kind::RegExp(_))),
-            Kind::Native(Native::Builtin("Date")) => Ok(matches!(a.kind, Kind::Date(_))),
-            Kind::Native(Native::Builtin("URL")) => Ok(matches!(a.kind, Kind::Url(_))),
-            Kind::Native(Native::Builtin("URLSearchParams")) => {
+            Kind::Native(Native::Builtin(Bi::Map)) => Ok(matches!(a.kind, Kind::Map(_))),
+            Kind::Native(Native::Builtin(Bi::Set)) => Ok(matches!(a.kind, Kind::Set(_))),
+            Kind::Native(Native::Builtin(Bi::RegExp)) => Ok(matches!(a.kind, Kind::RegExp(_))),
+            Kind::Native(Native::Builtin(Bi::Date)) => Ok(matches!(a.kind, Kind::Date(_))),
+            Kind::Native(Native::Builtin(Bi::Url)) => Ok(matches!(a.kind, Kind::Url(_))),
+            Kind::Native(Native::Builtin(Bi::UrlSearchParams)) => {
                 Ok(matches!(a.kind, Kind::UrlSearchParams(_)))
             }
-            Kind::Native(Native::Builtin("Uint8Array")) => {
+            Kind::Native(Native::Builtin(Bi::Uint8Array)) => {
                 Ok(matches!(a.kind, Kind::Uint8Array(_)))
             }
             Kind::Native(Native::Promise) => Ok(matches!(a.kind, Kind::Promise(_))),
@@ -304,10 +304,8 @@ impl Vm {
                 let Kind::Object(id) = a.kind else {
                     return Ok(false);
                 };
-                Ok(
-                    matches!(self.heap.get(id)?, Cell::Object(_, Some(tag))
-                        if name == "Error" || tag.class == name),
-                )
+                Ok(matches!(self.heap.get(id)?, Cell::Object(_, Some(tag))
+                        if name == ErrorKind::Base || tag.class == name.as_str()))
             }
             Kind::Function(_) | Kind::Native(_) => Ok(false),
             _ => Err(exception("TypeError", "invalid instanceof operand")),
@@ -357,7 +355,7 @@ impl Vm {
                 } else {
                     let (x, y) = (self.number(a)?, self.number(b)?);
                     let shift = (to_int32(y) as u32) & 31;
-                    Kind::Number(match op {
+                    Kind::Number(Num(match op {
                         B::Addition => x + y,
                         B::Subtraction => x - y,
                         B::Multiplication => x * y,
@@ -374,7 +372,7 @@ impl Vm {
                         B::ShiftRight => (to_int32(x) >> shift) as f64,
                         B::ShiftRightZeroFill => ((to_int32(x) as u32) >> shift) as f64,
                         _ => return Err(invalid()),
-                    })
+                    }))
                 }
             }
         };
@@ -393,9 +391,9 @@ mod tests {
         let joined = vm.binary(B::Addition, a, b)?;
         assert!(joined.label.is_secret() && joined.label.is_untrusted());
         let obj = vm.object()?;
-        let key = Value::new(Kind::Static("local"));
+        let key = Value::atom(Atom::Local);
         vm.set(obj, key, Value::number(1.0))?;
-        vm.set(obj, Value::new(Kind::Static("other")), joined)?;
+        vm.set(obj, Value::atom(Atom::Other), joined)?;
         assert_eq!(vm.get(obj, key)?.label, Label::TRUSTED_LOCAL);
         Ok(())
     }

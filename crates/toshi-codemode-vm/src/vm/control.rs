@@ -18,7 +18,7 @@ pub(super) struct Frame {
 #[test]
 fn compact_frame() {
     eprintln!("Frame={}", size_of::<Frame>());
-    assert!(size_of::<Frame>() <= 192);
+    assert!(size_of::<Frame>() <= 112);
 }
 
 #[cfg(test)]
@@ -464,17 +464,17 @@ impl Vm {
                     method_key = None;
                 }
                 Kind::Native(Native::Builtin(
-                    name @ ("Function.call" | "Function.apply" | "Function.bind"),
+                    name @ (Bi::FunctionCall | Bi::FunctionApply | Bi::FunctionBind),
                 )) => {
                     callee = receiver;
                     method_key = None;
                     receiver = args.first(self)?;
-                    if name == "Function.call" {
+                    if name == Bi::FunctionCall {
                         args = Args::Stack(args.forward(self, base, receiver, callee)?);
                         continue;
                     }
                     let argv = self.array()?;
-                    if name == "Function.apply" {
+                    if name == Bi::FunctionApply {
                         let list = args
                             .values(self)?
                             .get(1)
@@ -487,7 +487,7 @@ impl Vm {
                                     "apply expects an array-like object",
                                 ));
                             }
-                            let length = self.get(list, Value::new(Kind::Static("length")))?;
+                            let length = self.get(list, Value::atom(Atom::Length))?;
                             let len = self.number(length)? as usize;
                             for i in 0..len {
                                 self.fuel.consume(1)?;
@@ -501,7 +501,7 @@ impl Vm {
                     self.stack.truncate(base);
                     let id = argv.id().ok_or_else(invalid)?;
                     args = Args::Heap(id);
-                    if name == "Function.bind" {
+                    if name == Bi::FunctionBind {
                         use crate::arena::BoundData;
                         self.bytes.try_alloc(size_of::<BoundData>())?;
                         let bound = self.alloc(Cell::Bound(Box::new(BoundData {
