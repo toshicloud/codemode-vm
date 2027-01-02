@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "toshi-codemode-vm"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "fancy-regex",
  "indexmap",
@@ -914,6 +914,7 @@ dependencies = [
  "oxc_semantic",
  "oxc_span",
  "regex",
+ "regex-automata",
  "serde",
  "serde_json",
  "thiserror",

@@ -20,7 +20,7 @@ crates/toshi-codemode-vm/   # Public library crate (#![forbid(unsafe_code)])
 │   ├── host/               # FileView, SearchHits, SearchHit, DiffResult
 │   ├── nursery.rs          # CallNursery, EffectClass, CallDisposition, WaitSet, DrainReport
 │   ├── regex_engine.rs     # Linear-time BurntSushi regex + optional bounded lookaround
-│   ├── regex_engine/       # Budgeted matcher, JS pattern normalizer, lookaround fallback
+│   ├── regex_engine/       # Budgeted matcher, search meter, JS pattern normalizer, lookaround fallback
 │   ├── vm.rs               # VmConfig, StepResult trampoline, host API
 │   └── vm/                 # Builtins, promises, tasks, session, snapshot, diagnostics, IO bridging
 └── tests/
@@ -37,7 +37,7 @@ Every untrusted script runs inside hard, caller-configurable bounds:
 1. **Zero `unsafe`:** `#![forbid(unsafe_code)]` is enforced at both workspace and crate level. The counting-allocator test (`fuzz/tests/budget_conservation.rs`) lives outside the root workspace so its `#[global_allocator]` never relaxes that guarantee.
 2. **Pre-parse syntax bounds:** Before invoking `oxc_parser`, `compiler.rs` scans nesting depth, flat left-associative expression chains, and non-string structural complexity so adversarial inputs cannot overflow the embedding thread's stack.
 3. **Byte-budgeted allocations (`ByteBudget`):** Dynamic allocations inside the arena, strings, collections, `Uint8Array`, `JSON.stringify`, regexes, and snapshot encoder charge `ByteBudget` (default `64 MiB`) and fail cleanly with `VmError::OutOfMemory` instead of aborting the host process.
-4. **Deterministic CPU bounds (`FuelBudget` & `cpu_budget`):** Loops, call frames, and linear builtins (`repeat`, `join`, `JSON.stringify`, string/regex scans) consume `FuelBudget` (default `50_000_000`). Optional `VmConfig::cpu_budget` bounds elapsed time across active execution slices while excluding host waits.
+4. **Deterministic CPU bounds (`FuelBudget` & `cpu_budget`):** Loops, call frames, and linear builtins (`repeat`, `join`, `JSON.stringify`, string/regex scans) consume `FuelBudget` (default `50_000_000`). A regex search pays for all the text left. Repeated searches over large text (`/g`, `split`, an `exec` loop) can pay less: an estimate from the text each one reads and the size of the pattern. Optional `VmConfig::cpu_budget` bounds elapsed time across active execution slices while excluding host waits.
 5. **Stackless execution:** JS calls, `async`/`await` suspensions, array/string callbacks, and `structuredClone`/`JSON.stringify` traversals run on explicit VM stacks bounded by `max_call_depth` (default `128`), never via unbounded native Rust recursion.
 6. **Bounded console capture:** `console.*` output is capped at `max_console_bytes` (default `64 KiB`).
 7. **Deterministic replay hooks:** Hosts control `rng_seed` and `clock_ms` via `VmConfig`, keeping runs reproducible without ambient wall-clock or OS entropy access.

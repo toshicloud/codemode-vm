@@ -211,3 +211,163 @@ fn js_empty_and_nested_character_classes_normalize_and_preserve_source() -> Resu
     assert!(!engine.compile("[]", "")?.is_match("a"));
     Ok(())
 }
+
+/// Fuel to visit every match, metered and at the full price of each search.
+fn visit(pattern: &str, flags: &str, input: &str) -> Result<(u64, u64), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::new(u64::MAX));
+    let mut re = RegexEngine::default().compile_budgeted(pattern, flags, &mut bytes, &mut fuel)?;
+    let program = re.charged_bytes();
+    let (mut metered, mut full) = (0, 0);
+    let mut start = 0;
+    loop {
+        let before = fuel.consumed();
+        let hit = re.exec_next(input, start, &mut bytes, &mut fuel)?;
+        let between = fuel.consumed();
+        assert_eq!(hit, re.exec_at(input, start, &mut bytes, &mut fuel)?);
+        metered += between - before;
+        full += fuel.consumed() - between;
+        let Some(hit) = hit else { break };
+        bytes.release(2 * hit.charged_bytes());
+        let skip = input[hit.end..].chars().next().map_or(1, char::len_utf8);
+        start = hit.end + if hit.start == hit.end { skip } else { 0 };
+        if start > input.len() {
+            break;
+        }
+    }
+    assert!(re.has_meter(), "/{pattern}/{flags} never earned a meter");
+    // The heap isn't charged for the meter, so it can't push a script over its limit.
+    assert_eq!((bytes.used(), re.charged_bytes()), (program, program));
+    Ok((metered, full))
+}
+
+#[test]
+fn repeated_searches_pay_for_the_text_they_read() -> Result<(), VmError> {
+    let code = "let value_1 = compute(alpha, 12);\n".repeat(1000);
+    let prose = "naïve — “quoted” 😀 words\n".repeat(1000);
+    for (pattern, flags) in [
+        ("[a-z]+", "g"),
+        ("^.*$", "gm"),
+        (r"(\w+)\s*(\S)", "g"),
+        (r"\s+|\w+|[^]", "gy"),
+        ("", "g"),
+    ] {
+        for text in [&code, &prose] {
+            let (metered, full) = visit(pattern, flags, text)?;
+            assert!(
+                metered < full / 5,
+                "/{pattern}/{flags}: {metered} of {full}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn searches_that_read_on_past_a_match_pay_in_full() -> Result<(), VmError> {
+    // Each match is one letter, but only after looking for a `z` in all the text left.
+    for (pattern, text) in [("a.*z|a", "abbb"), ("x[^z]*z|x", "x\"\ny")] {
+        let (metered, full) = visit(pattern, "g", &text.repeat(1500))?;
+        assert_eq!(metered, full, "/{pattern}/");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bigger_pattern_pays_more_for_the_same_text() -> Result<(), VmError> {
+    let text = "plain words ".repeat(1000);
+    let (small, _) = visit("[a-z]+", "gu", &text)?;
+    let (big, full) = visit(r"(?:\p{L}{2}|\p{L})+", "gu", &text)?;
+    assert!(small * 2 < big && big < full, "{small}, {big}, {full}");
+    Ok(())
+}
+
+#[test]
+fn a_meter_reads_as_far_as_the_engine_must() {
+    let read = |pattern, text: &str| {
+        meter::Meter::build(pattern, RegexFlags::default(), DEFAULT_REGEX_SIZE_LIMIT)
+            .expect("fits")
+            .settled(text, 0, text.len())
+            .expect("the cache has room")
+    };
+    // A match shows one byte late, and one more byte shows that it can't grow.
+    assert_eq!(read("[a-z]+", "abc  xyz"), Some(5));
+    assert_eq!(read("z", "abc zz abc"), Some(7));
+    // A later `z` would make the match longer: on this line, or anywhere.
+    assert_eq!(read("a.*z|a", "abc abc\nabc"), Some(8));
+    assert_eq!(read("a[^z]*z|a", "abc abc\nabc"), None);
+    // The DFA can't tell a word boundary next to a non-ASCII character.
+    assert_eq!(read(r"\b[a-z]+\b", "abc é"), None);
+}
+
+#[test]
+fn a_pattern_that_fills_its_cache_loses_its_meter() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::new(u64::MAX));
+    // Remembering which of the last 16 letters were an `a` takes up to 65,536 DFA states.
+    let pattern = "[ab]*?a[ab]{15}c";
+    let mut re = RegexEngine::default().compile_budgeted(pattern, "g", &mut bytes, &mut fuel)?;
+    let mut seed = 1u32;
+    let text: String = (0..24_000)
+        .map(|i| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            match (i % 100, seed % 2) {
+                (0, _) => 'c',
+                (_, 0) => 'a',
+                _ => 'b',
+            }
+        })
+        .collect();
+    let (mut start, mut had_meter) = (1, false);
+    while let Some(hit) = re.exec_next(&text, start, &mut bytes, &mut fuel)? {
+        bytes.release(hit.charged_bytes());
+        had_meter |= re.has_meter();
+        start = hit.end;
+    }
+    assert!(had_meter && !re.has_meter());
+    Ok(())
+}
+
+#[test]
+fn large_capture_tables_skip_the_optional_meter() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::new(u64::MAX));
+    let input = "a!".repeat(50_000);
+    // Many groups, or fewer groups with many states in a repeated expression.
+    for pattern in [
+        format!(r"{}(\p{{L}}*)\p{{L}}!", "()".repeat(138)),
+        format!("(?:{}a?){{20}}!", "()".repeat(24)),
+    ] {
+        let mut re =
+            RegexEngine::default().compile_budgeted(&pattern, "gu", &mut bytes, &mut fuel)?;
+        for start in (2..40).step_by(2) {
+            let before = fuel.consumed();
+            let hit = re
+                .exec_next(&input, start, &mut bytes, &mut fuel)?
+                .expect("match");
+            assert_eq!(hit.start, start);
+            assert_eq!(
+                fuel.consumed() - before,
+                (input.len() - start + hit.captures.len()) as u64
+            );
+            bytes.release(hit.charged_bytes());
+        }
+        assert!(!re.has_meter());
+        bytes.release(re.charged_bytes());
+    }
+    assert_eq!(bytes.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn groups_and_the_table_for_them_cost_fuel() {
+    let build = |pattern| {
+        meter::Meter::build(pattern, RegexFlags::default(), DEFAULT_REGEX_SIZE_LIMIT).expect("fits")
+    };
+    // A counted repeat copies the groups inside it, and the engine steps every copy.
+    let (plain, grouped) = (build("(?:[a-z]?){20}X"), build("(?:()()()()[a-z]?){20}X"));
+    assert!(grouped.fuel(4, 0) > 3 * plain.fuel(4, 0));
+    // The table grows with the text left, and the engine does without one that's too big.
+    let table = build("([a-z]?)?X");
+    assert!(table.fuel(3, 150_000) > table.fuel(3, 0) + 100);
+    assert_eq!(table.fuel(3, 1 << 30), table.fuel(3, 0));
+}

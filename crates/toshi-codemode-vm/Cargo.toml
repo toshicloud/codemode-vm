@@ -31,6 +31,7 @@ oxc_regular_expression.workspace = true
 oxc_semantic.workspace = true
 oxc_span.workspace = true
 regex.workspace = true
+regex-automata.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

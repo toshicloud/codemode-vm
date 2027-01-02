@@ -19,6 +19,10 @@ impl MatchCache {
         self.0.last().ok_or_else(invalid)
     }
 
+    fn current_mut(&mut self) -> Exec<&mut BudgetedRegex> {
+        self.0.last_mut().ok_or_else(invalid)
+    }
+
     fn evict(&mut self, bytes: &mut ByteBudget) {
         bytes.release(self.0.remove(0).charged_bytes());
     }
