@@ -65,6 +65,12 @@ pub(crate) struct Tasks {
 }
 
 impl Tasks {
+    pub(super) fn reactions(&self) -> impl Iterator<Item = &Reaction> {
+        self.waiting
+            .iter()
+            .chain(self.ready[self.head..].iter().map(|x| &x.0))
+    }
+
     pub(super) fn trace(&self, heap: &mut Arena, fuel: &mut FuelBudget) -> Exec {
         for &(_, id) in &self.calls {
             fuel.consume(1)?;
@@ -74,11 +80,7 @@ impl Tasks {
             fuel.consume(1)?;
             heap.mark(Some(id))?;
         }
-        for r in self
-            .waiting
-            .iter()
-            .chain(self.ready.iter().skip(self.head).map(|x| &x.0))
-        {
+        for r in self.reactions() {
             fuel.consume(1)?;
             heap.mark(Some(r.source))?;
             match r.action {
@@ -223,7 +225,7 @@ impl Vm {
                 }
                 return self.failure(chunk, result.value).map(Some);
             }
-            return self.suspend_host().map(Some);
+            return self.suspend_host(chunk).map(Some);
         };
         tasks.head += 1;
         if tasks.head == tasks.ready.len() {

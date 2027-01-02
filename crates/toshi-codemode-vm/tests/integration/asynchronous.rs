@@ -71,6 +71,125 @@ fn rejected_without_observer_is_reported() {
     assert_eq!(f.error.message, "unobserved");
 }
 #[test]
+fn pending_without_a_host_wakeup_fails_with_console() {
+    for expr in ["new Promise(() => {})", "Promise.race([])"] {
+        let mut vm = load(&format!("console.log('before'); await {expr}"));
+        let StepResult::Failed(f) = drive(&mut vm) else {
+            panic!("expected deadlock for {expr}")
+        };
+        assert_eq!(f.error.kind, "Error");
+        assert!(f.error.message.contains("deadlock"));
+        assert_eq!(f.console[0].message, "before");
+        assert!(f.drain.entries.is_empty());
+    }
+}
+
+#[test]
+fn deadlock_waits_for_cancellation_and_mutation_expiry() {
+    let mut vm = load(
+        "await Promise.race([tools.read(), tools.ask(), tools.write()]); await Promise.race([])",
+    );
+    vm.set_quiesce_ms(10000);
+    let batch = wait(&mut vm);
+    let [winner, loser, write] = batch.to_dispatch.as_slice() else {
+        panic!()
+    };
+    vm.resume(winner.id, json!(1), Label::TRUSTED_LOCAL)
+        .unwrap();
+    let mid = wait(&mut vm);
+    assert_eq!(mid.to_cancel, [loser.id]);
+    assert_eq!(mid.draining, [write.id]);
+    vm.advance_time(std::time::Duration::from_secs(11));
+    let StepResult::Failed(f) = drive(&mut vm) else {
+        panic!()
+    };
+    assert!(f.error.message.contains("deadlock"));
+    assert!(f.drain.has_unknown_outcomes());
+}
+
+#[test]
+fn race_preserves_shared_in_flight_read_but_cancels_private_loser() {
+    let mut vm = load(
+        "const fast = tools.read('a'), slow = tools.read('b');
+         const observer = Promise.allSettled([slow]);
+         await Promise.race([fast, slow, tools.read('c')]);
+         return (await observer)[0].status",
+    );
+    let batch = wait(&mut vm);
+    let [fast, slow, private] = batch.to_dispatch.as_slice() else {
+        panic!()
+    };
+    vm.resume(fast.id, json!(1), Label::TRUSTED_LOCAL).unwrap();
+    assert_eq!(wait(&mut vm).to_cancel, [private.id]);
+    assert!(wait(&mut vm).to_cancel.is_empty());
+    vm.resume(slow.id, json!(2), Label::TRUSTED_LOCAL).unwrap();
+    assert_eq!(value(&mut vm), json!("fulfilled"));
+}
+
+#[test]
+fn early_winner_preserves_other_consumers_of_queued_calls() {
+    for group in [
+        "race([0, slow])",
+        "any([0, slow])",
+        "all([Promise.reject('x'), slow])",
+    ] {
+        for observer in [
+            "Promise.allSettled([slow]).then(a => a[0].value)",
+            "slow.then(v => v)",
+            "new Promise(resolve => resolve(slow))",
+            "(async () => await slow)()",
+        ] {
+            let mut vm = load(&format!(
+                "const slow = tools.read(); const observer = {observer};
+                 try {{ await Promise.{group} }} catch {{}} return observer"
+            ));
+            let batch = wait(&mut vm);
+            assert_eq!(batch.to_dispatch.len(), 1);
+            vm.resume(batch.to_dispatch[0].id, json!(42), Label::TRUSTED_LOCAL)
+                .unwrap();
+            assert_eq!(value(&mut vm), json!(42));
+        }
+    }
+    let mut vm = load("const p = tools.read(); Promise.race([0,p]); return p");
+    let id = wait(&mut vm).to_dispatch[0].id;
+    vm.resume(id, json!(5), Label::TRUSTED_LOCAL).unwrap();
+    assert_eq!(value(&mut vm), json!(5));
+}
+
+#[test]
+fn cancelled_promises_reject_for_late_awaiters() {
+    for (winner, disposition) in [
+        ("0", CallDisposition::NeverDispatched),
+        ("tools.ask()", CallDisposition::Cancelled),
+    ] {
+        let mut vm = load(&format!(
+            "const slow = tools.read();
+             await Promise.race([{winner}, slow, slow]);
+             try {{ await slow }} catch (e) {{ return [e.name, e.kind, e.message, e.step] }}"
+        ));
+        if disposition == CallDisposition::Cancelled {
+            let batch = wait(&mut vm);
+            vm.resume(batch.to_dispatch[1].id, json!(1), Label::TRUSTED_LOCAL)
+                .unwrap();
+            let loser = batch.to_dispatch[0].id;
+            assert_eq!(wait(&mut vm).to_cancel, [loser]);
+            assert!(matches!(
+                vm.resume(loser, json!(2), Label::TRUSTED_LOCAL),
+                Err(VmError::UnknownCall(_))
+            ));
+        }
+        let StepResult::Completed(out) = drive(&mut vm) else {
+            panic!()
+        };
+        assert_eq!(out.drain.entries[0].disposition, disposition);
+        assert_eq!(
+            out.value,
+            json!(["ToolError", "cancelled", "call cancelled", 1])
+        );
+    }
+}
+
+#[test]
 fn first_winner_cancels_pending_reads_not_writes() {
     for method in ["race", "any"] {
         let mut vm = load(&format!(

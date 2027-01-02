@@ -197,11 +197,7 @@ impl Compiler<'_> {
             | Expression::ComputedMemberExpression(_) => {
                 let mut guards = Vec::new();
                 self.chain(e, &mut guards)?;
-                for &pos in &guards {
-                    self.patch(pos)?;
-                }
-                self.bytes.release(guards.capacity() * size_of::<u32>());
-                Ok(())
+                self.patch_guards(guards)
             }
             Expression::AwaitExpression(a) => {
                 self.expr(&a.argument)?;
@@ -372,6 +368,13 @@ impl Compiler<'_> {
         let pc = self.jump(Op::Guard(receiver, 0))?;
         self.bytes.push(guards, pc)
     }
+    fn patch_guards(&mut self, guards: Vec<u32>) -> Result {
+        for &pos in &guards {
+            self.patch(pos)?;
+        }
+        self.bytes.release(guards.capacity() * size_of::<u32>());
+        Ok(())
+    }
     fn member(&mut self, m: &MemberExpression<'_>, guards: &mut Vec<u32>, method: bool) -> Result {
         self.chain(m.object(), guards)?;
         if m.optional() {
@@ -382,8 +385,25 @@ impl Compiler<'_> {
         self.emit(if method { Op::GetMethod } else { Op::Get })
     }
     fn call(&mut self, c: &CallExpression<'_>, guards: &mut Vec<u32>) -> Result {
-        if let Some(m) = c.callee.get_inner_expression().as_member_expression() {
+        let callee = c.callee.get_inner_expression();
+        if let Some(m) = callee.as_member_expression() {
             self.member(m, guards, true)?;
+        } else if let Expression::ChainExpression(chain) = callee
+            && let Some(m) = match &chain.expression {
+                ChainElement::TSNonNullExpression(n) => {
+                    n.expression.get_inner_expression().as_member_expression()
+                }
+                other => other.as_member_expression(),
+            }
+        {
+            // Parentheses end the inner chain, not the method reference.
+            // GetMethod leaves a pair; either kind of Guard leaves one undefined.
+            let mut inner = Vec::new();
+            self.member(m, &mut inner, true)?;
+            let found = self.jump(Op::Jump(0))?;
+            self.patch_guards(inner)?;
+            self.emit(Op::Undefined)?;
+            self.patch(found)?;
         } else {
             self.chain(&c.callee, guards)?;
             self.emit(Op::Undefined)?;

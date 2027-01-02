@@ -297,15 +297,7 @@ impl Vm {
         let Some(target) = self.delivery(id, false)? else {
             return Ok(());
         };
-        let msg = self.text(message)?;
-        let v = self.make_tagged_error(None, "ToolError", msg, Some(id))?;
-        let reason = self.text(kind)?;
-        self.set(v, Value::new(Kind::Static("kind")), reason)?;
-        let step_value = match step {
-            Some(name) => self.text(name)?,
-            None => Value::number(id.0 as f64),
-        };
-        self.set(v, Value::new(Kind::Static("step")), step_value)?;
+        let v = self.tool_error(id, kind, message, step)?;
         if let Some(name) = meter {
             let value = self.text(name)?;
             self.set(v, Value::new(Kind::Static("meter")), value)?;
@@ -339,30 +331,82 @@ impl Vm {
         )
     }
 
-    pub(super) fn cancel_group(&mut self, id: Id) -> Exec {
+    fn tool_error(
+        &mut self,
+        id: CallId,
+        kind: &str,
+        message: &str,
+        step: Option<&str>,
+    ) -> Exec<Value> {
+        let msg = self.text(message)?;
+        let v = self.make_tagged_error(None, "ToolError", msg, Some(id))?;
+        let reason = self.text(kind)?;
+        self.set(v, Value::new(Kind::Static("kind")), reason)?;
+        let step_value = match step {
+            Some(name) => self.text(name)?,
+            None => Value::number(id.0 as f64),
+        };
+        self.set(v, Value::new(Kind::Static("step")), step_value)?;
+        Ok(v)
+    }
+
+    pub(super) fn cancel_group(&mut self, out: Id) -> Exec {
         let mut calls = Vec::new();
-        self.visit_calls(id, |vm, call| vm.bytes.push(&mut calls, call))?;
+        let result = self
+            .unshared_calls(out, &mut calls)
+            .and_then(|()| self.cancel_calls(&calls));
+        self.bytes.release(calls.capacity() * size_of::<CallId>());
+        result
+    }
+
+    fn cancel_calls(&mut self, calls: &[CallId]) -> Exec {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        // Reserve notifications before changing the nursery, even if building
+        // a rejection later exhausts the guest budget and triggers shutdown.
+        self.fuel.consume(calls.len() as u64)?;
+        self.bytes
+            .grow_vec(&mut self.bridge.cancelled, calls.len())?;
         let wait = self.nursery.try_cancel_siblings(
-            &calls,
+            calls,
             self.now_ms(),
             self.remaining_ms(),
             &mut self.bytes,
             &mut self.fuel,
         )?;
-        self.bytes.release(calls.capacity() * size_of::<CallId>());
         self.bytes
             .release(wait.draining.capacity() * size_of::<CallId>());
         self.bytes
-            .grow_vec(&mut self.bridge.cancelled, wait.to_cancel.len())?;
-        self.bytes
             .release(wait.to_cancel.capacity() * size_of::<CallId>());
         self.bridge.cancelled.extend(wait.to_cancel);
+        for pos in (0..self.heap.tasks.calls.len()).rev() {
+            self.fuel.consume(1)?;
+            let (id, promise) = self.heap.tasks.calls[pos];
+            if matches!(
+                self.nursery.disposition(id),
+                Some(CallDisposition::Cancelled | CallDisposition::NeverDispatched)
+            ) {
+                let error = self.tool_error(id, "cancelled", "call cancelled", None)?;
+                self.state_mut(promise)?.observed = true;
+                self.resolve(promise, Reply::err(error))?;
+                self.heap.tasks.calls.swap_remove(pos);
+            }
+        }
         Ok(())
     }
-    pub(super) fn suspend_host(&mut self) -> Exec<StepResult> {
+    pub(super) fn suspend_host(&mut self, chunk: &Chunk) -> Exec<StepResult> {
         let mut wait =
             self.nursery
                 .try_poll_drain(self.now_ms(), &mut self.bytes, &mut self.fuel)?;
+        // Polling can expire the last mutation. An empty dispatch batch alone
+        // isn't a deadlock: the host may still owe us an in-flight reply.
+        if self.bridge.cancelled.is_empty() && !self.nursery.has_active_calls(&mut self.fuel)? {
+            let reason = Value::new(Kind::Static(
+                "deadlock: pending promise has no active host calls",
+            ));
+            return self.failure(chunk, reason);
+        }
         wait.to_dispatch = self
             .nursery
             .try_take_dispatchable(&mut self.bytes, &mut self.fuel)?;

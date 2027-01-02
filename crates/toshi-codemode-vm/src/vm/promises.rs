@@ -2,7 +2,12 @@
 //! a FIFO job, even when its input is already settled.
 use super::tasks::{Action, Reaction, Reply};
 use super::*;
-use crate::CallId;
+use crate::{CallDisposition, CallId};
+
+enum CallRoots {
+    Promise(Id),
+    OtherConsumers(Id),
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Promise {
@@ -63,31 +68,90 @@ impl Vm {
     }
     pub(super) fn observe(&mut self, id: Id) -> Exec {
         self.state_mut(id)?.observed = true;
-        self.visit_calls(id, |vm, call| vm.nursery.mark_awaited(call))
+        self.visit_calls(CallRoots::Promise(id), |vm, call| {
+            vm.nursery.mark_awaited(call)
+        })
     }
-    pub(super) fn visit_calls(
+    pub(super) fn unshared_calls(&mut self, out: Id, calls: &mut Vec<CallId>) -> Exec {
+        self.visit_calls(CallRoots::Promise(out), |vm, call| {
+            if matches!(
+                vm.nursery.disposition(call),
+                Some(CallDisposition::Queued | CallDisposition::InFlight)
+            ) {
+                vm.bytes.push(calls, call)?;
+            }
+            Ok(())
+        })?;
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.visit_calls(CallRoots::OtherConsumers(out), |vm, call| {
+            vm.fuel.consume(calls.len() as u64)?;
+            calls.retain(|&candidate| candidate != call);
+            Ok(())
+        })
+    }
+
+    fn visit_calls(&mut self, roots: CallRoots, f: impl FnMut(&mut Vm, CallId) -> Exec) -> Exec {
+        let mut work = Vec::new();
+        let result = self.walk_calls(roots, &mut work, f);
+        self.bytes.release(work.capacity() * size_of::<Id>());
+        result
+    }
+
+    fn walk_calls(
         &mut self,
-        id: Id,
+        roots: CallRoots,
+        work: &mut Vec<Id>,
         mut f: impl FnMut(&mut Vm, CallId) -> Exec,
     ) -> Exec {
-        let mut work = Vec::new();
-        self.bytes.push(&mut work, id)?;
+        // A consumer of the winning group needs its result, not its losers.
+        // Stop at that group even when reached through another promise.
+        let skip = match roots {
+            CallRoots::Promise(id) => {
+                self.bytes.push(work, id)?;
+                None
+            }
+            CallRoots::OtherConsumers(out) => {
+                for reaction in self.heap.tasks.reactions() {
+                    self.fuel.consume(1)?;
+                    if let Action::Member { out: group, .. } = reaction.action
+                        && (group == out || self.state_of(group)?.result.is_some())
+                    {
+                        continue;
+                    }
+                    self.bytes.push(work, reaction.source)?;
+                }
+                if let Some(reply) = self.heap.tasks.completed
+                    && let Kind::Promise(id) = reply.value.kind
+                {
+                    self.bytes.push(work, id)?;
+                }
+                Some(out)
+            }
+        };
         let mut i = 0;
         while let Some(&next) = work.get(i) {
             self.fuel.consume(1)?;
+            i += 1;
+            if Some(next) == skip {
+                continue;
+            }
             if let Some(call) = self.state_of(next)?.host {
                 f(self, call)?;
+            }
+            // Settled promises retain historical links, not live dependencies.
+            if self.state_of(next)?.result.is_some() {
+                continue;
             }
             for n in 0..self.state_of(next)?.sources.len() {
                 self.fuel.consume(work.len() as u64)?;
                 let dependency = *self.state_of(next)?.sources.get(n).ok_or_else(invalid)?;
                 if !work.contains(&dependency) {
-                    self.bytes.push(&mut work, dependency)?;
+                    self.bytes.push(work, dependency)?;
                 }
             }
-            i += 1;
         }
-        self.bytes.release(work.capacity() * size_of::<Id>());
         Ok(())
     }
     pub(super) fn subscribe(&mut self, id: Id, action: Action) -> Exec {

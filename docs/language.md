@@ -42,6 +42,12 @@ Builtins are implemented in Rust and frozen — global and prototype tables cann
 | Errors & diagnostics | `Error`, `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`, host `ToolError` (non-enumerable `.stack`, `.kind`, `.message`, `.step`), `console.{log,info,warn,error}`. |
 | Host & session globals | Isolated per-run `globalThis`, persistent JSON `state` (with per-key provenance labels), `codemode.define(name, fn)` for persistent helper functions, and `tools.*` / `tools.mcp.*` bridges. |
 
+## Byte arrays and strings
+
+`Uint8Array.prototype.subarray` returns a bounded copy, not a shared view. Each array owns its storage under `ByteBudget`, so writes to one array do not affect the other and `byteOffset` stays `0`.
+
+The VM stores strings as valid UTF-8. Isolated UTF-16 surrogates produced by string operations become `U+FFFD` (the replacement character). Lengths and indices use UTF-16 code units, but repeated searches after an empty regex or string match advance by one Unicode scalar, never splitting an astral character's surrogate pair.
+
 ## Unsupported & Rejected Constructs
 
 The following are intentionally excluded and rejected at compile time (or omitted from the global surface):

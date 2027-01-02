@@ -245,6 +245,16 @@ impl CallNursery {
         self.slots.get(id.index()?).map(|slot| slot.disposition)
     }
 
+    pub(crate) fn has_active_calls(&self, fuel: &mut FuelBudget) -> Result<bool, VmError> {
+        fuel.consume(self.slots.len() as u64)?;
+        Ok(self.slots.iter().any(|slot| {
+            matches!(
+                slot.disposition,
+                CallDisposition::Queued | CallDisposition::InFlight
+            )
+        }))
+    }
+
     fn slot_mut(&mut self, id: CallId) -> Result<&mut NurserySlot, VmError> {
         id.index()
             .and_then(|i| self.slots.get_mut(i))
