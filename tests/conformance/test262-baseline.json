@@ -1,11 +1,11 @@
 {
-  "failed": 10751,
+  "failed": 10748,
   "failure_kinds": {
-    "missing_harness": 638,
+    "missing_harness": 658,
     "unsupported_construct": 1056,
-    "vm_semantic_gap": 9057
+    "vm_semantic_gap": 9034
   },
-  "passed": 5908,
+  "passed": 5911,
   "passed_tests": [
     "built-ins/Array/15.4.5-1.js",
     "built-ins/Array/S15.4.1_A1.3_T1.js",
@@ -1770,6 +1770,9 @@
     "built-ins/RegExp/prototype/exec/S15.10.6.2_A12.js",
     "built-ins/RegExp/prototype/exec/S15.10.6.2_A1_T16.js",
     "built-ins/RegExp/prototype/exec/S15.10.6.2_A3_T1.js",
+    "built-ins/RegExp/prototype/exec/S15.10.6.2_A3_T2.js",
+    "built-ins/RegExp/prototype/exec/S15.10.6.2_A3_T3.js",
+    "built-ins/RegExp/prototype/exec/S15.10.6.2_A3_T4.js",
     "built-ins/RegExp/prototype/exec/S15.10.6.2_A3_T5.js",
     "built-ins/RegExp/prototype/exec/S15.10.6.2_A3_T6.js",
     "built-ins/RegExp/prototype/exec/S15.10.6.2_A3_T7.js",
@@ -5927,7 +5930,7 @@
     "built-ins/Number": 158,
     "built-ins/Object": 283,
     "built-ins/Promise": 129,
-    "built-ins/RegExp": 280,
+    "built-ins/RegExp": 283,
     "built-ins/Set": 167,
     "built-ins/String": 339,
     "language/expressions/addition": 15,
