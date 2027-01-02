@@ -1,6 +1,18 @@
 //! Synchronous Array builtins. Preserve holes except when reading through an iterator.
 use super::*;
 
+// Round-trip accepts -0 but rejects fractional, negative and non-finite keys.
+// Charge the same decimal digits for both ToString and the property lookup.
+#[inline]
+pub(super) fn numeric_index(n: f64) -> Option<(usize, u64)> {
+    let i = n as u32;
+    if i == u32::MAX || f64::from(i) != n {
+        return None;
+    }
+    let digits = i.max(1).ilog10() + 1;
+    Some((i as usize, 2 * u64::from(digits)))
+}
+
 fn read_item(value: Value) -> Value {
     if value.kind == Kind::Hole {
         Value::UNDEFINED
@@ -19,6 +31,34 @@ fn relative(n: f64, len: usize) -> Option<usize> {
 }
 
 impl Vm {
+    pub(super) fn set_array(
+        &mut self,
+        id: Id,
+        pos: Option<usize>,
+        length: usize,
+        key: Label,
+        value: Value,
+    ) -> Exec {
+        let items = self.heap.array_mut(id)?;
+        if length > items.len() {
+            let count = length - items.len();
+            let label = if pos.is_some() {
+                value.label.join(key)
+            } else {
+                Label::TRUSTED_LOCAL
+            };
+            items.reserve_to(&mut self.bytes, length, label)?;
+            self.fuel.consume(count as u64)?;
+            items.resize(&mut self.bytes, length, Value::new(Kind::Hole))?;
+        }
+        if let Some(i) = pos {
+            items.set(&mut self.bytes, i, value.tagged(key))?;
+        } else {
+            items.truncate(length);
+        }
+        self.heap.join_label(id, key.join(value.label))
+    }
+
     pub(super) fn arrays_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let name = match obj.kind {
             Kind::Native(Native::Array) => match key {
@@ -230,7 +270,8 @@ impl Vm {
                 let count = end.saturating_sub(from).min(len.saturating_sub(to));
                 self.fuel.consume(count as u64)?;
                 if count > 0 && from != to {
-                    self.array_items_mut(id)?.copy_within(from..from + count, to);
+                    self.array_items_mut(id)?
+                        .copy_within(from..from + count, to);
                 }
                 receiver.tagged(a.label.join(b.label).join(c.label))
             }

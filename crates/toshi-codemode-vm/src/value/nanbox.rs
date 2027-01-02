@@ -40,18 +40,24 @@ impl RawValue {
         (self.0 >> SHIFT == Self::tag(66, 0).0 >> SHIFT).then_some(self.0 as Id)
     }
 
+    #[inline]
+    pub fn array(self) -> Option<Id> {
+        (self.0 >> SHIFT == Self::tag(65, 0).0 >> SHIFT).then_some(self.0 as Id)
+    }
+
     const fn tag(tag: u64, payload: u32) -> Self {
         Self(NEG_QNAN_BASE | (tag << SHIFT) | payload as u64)
     }
 
     pub const UNINITIALIZED: Self = Self::tag(0, 0);
+    pub const HOLE: Self = Self::tag(1, 0);
 
     #[inline]
     pub fn encode(kind: Kind) -> Self {
         match kind {
             Kind::Number(Num(n)) => Self::number(n),
             Kind::Uninitialized => Self::tag(0, 0),
-            Kind::Hole => Self::tag(1, 0),
+            Kind::Hole => Self::HOLE,
             Kind::Undefined => Self::tag(2, 0),
             Kind::Null => Self::tag(3, 0),
             Kind::Bool(v) => Self::tag(4, v as u32),

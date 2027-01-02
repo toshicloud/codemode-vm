@@ -274,11 +274,7 @@ impl Vm {
         self.random_state = self.config.rng_seed;
         self.nursery = CallNursery::new();
         self.nursery.set_quiesce_ms(self.bridge.quiesce);
-        self.bridge = bridge::Bridge {
-            effects: std::mem::take(&mut self.bridge.effects),
-            quiesce: self.bridge.quiesce,
-            ..Default::default()
-        };
+        self.bridge.begin(&mut self.bytes);
         self.text_constants = Vec::new();
         self.shapes = Default::default();
         self.prop_ics = Vec::new();
@@ -291,7 +287,6 @@ impl Vm {
         self.console_bytes = 0;
         self.fuel = FuelBudget::new(self.config.max_fuel);
         self.fuel.set_cpu_budget(self.config.cpu_budget);
-        self.bytes = ByteBudget::new(self.config.max_heap_bytes);
         self.program = Some(program);
     }
 
@@ -363,10 +358,13 @@ impl Vm {
         )))
     }
     fn object(&mut self) -> Exec<Value> {
-        Ok(Value::new(Kind::Object(self.alloc(Cell::Object(
-            ObjectFields::default(),
-            shapes::ROOT,
-        ))?)))
+        self.object_with_cap(0)
+    }
+    fn object_with_cap(&mut self, cap: usize) -> Exec<Value> {
+        let fields = ObjectFields::with_capacity(&mut self.bytes, cap)?;
+        Ok(Value::new(Kind::Object(
+            self.alloc(Cell::Object(fields, shapes::ROOT))?,
+        )))
     }
 
     fn reserve_locals(&mut self, count: u16) -> Exec {
@@ -592,6 +590,10 @@ impl Vm {
             }
             Object => {
                 let v = self.object()?;
+                self.push(v)?;
+            }
+            ObjectCap(cap) => {
+                let v = self.object_with_cap(usize::from(cap))?;
                 self.push(v)?;
             }
             Append => {

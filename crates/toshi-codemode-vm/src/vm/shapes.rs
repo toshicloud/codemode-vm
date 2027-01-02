@@ -527,6 +527,16 @@ mod tests {
         let code = &program.chunk.code;
         assert_eq!(
             code.iter()
+                .filter_map(|op| match op {
+                    Op::ObjectCap(n) => Some(*n),
+                    Op::Object => Some(0),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [1, 2, 0]
+        );
+        assert_eq!(
+            code.iter()
                 .filter(|op| matches!(op, Op::DefineProp(_)))
                 .count(),
             8

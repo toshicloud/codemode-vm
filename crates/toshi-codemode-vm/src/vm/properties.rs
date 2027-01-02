@@ -1,6 +1,13 @@
 //! Own properties, array iteration and synchronous native calls.
 use super::*;
 
+fn array_item(items: &ValueVec, i: usize) -> Value {
+    items
+        .get(i)
+        .filter(|v| v.kind != Kind::Hole)
+        .unwrap_or(Value::UNDEFINED)
+}
+
 pub(super) fn index(key: &str) -> Option<usize> {
     if key.is_empty() || key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
         return None;
@@ -325,6 +332,14 @@ impl Vm {
         self.get_at(obj, key, None)
     }
     pub(super) fn get_at(&mut self, obj: Value, key: Value, site: Option<u32>) -> Exec<Value> {
+        if let (Kind::Array(id), Kind::Number(Num(n))) = (obj.kind, key.kind)
+            && let Some((i, cost)) = arrays::numeric_index(n)
+        {
+            self.fuel.consume(cost)?;
+            return Ok(array_item(self.heap.array(id)?, i)
+                .tagged(obj.label)
+                .tagged(key.label));
+        }
         if obj.nullish() {
             return Err(exception(
                 "TypeError",
@@ -412,10 +427,7 @@ impl Vm {
                 let items = self.heap.array(id)?;
                 match name {
                     "length" => Value::number(items.len() as f64).tagged(self.heap.label(obj)?),
-                    _ => index(name)
-                        .and_then(|i| items.get(i))
-                        .filter(|v| v.kind != Kind::Hole)
-                        .unwrap_or(Value::UNDEFINED),
+                    _ => index(name).map_or(Value::UNDEFINED, |i| array_item(items, i)),
                 }
             }
             Kind::Uint8Array(id) => index(name)
@@ -455,6 +467,12 @@ impl Vm {
         value: Value,
         site: Option<u32>,
     ) -> Exec {
+        if let (Kind::Array(id), Kind::Number(Num(n))) = (obj.kind, key.kind)
+            && let Some((i, cost)) = arrays::numeric_index(n)
+        {
+            self.fuel.consume(cost)?;
+            return self.set_array(id, Some(i), i + 1, key.label, value);
+        }
         let string = key.string();
         let key = self.stringify(key)?;
         let name = self.heap.text(key)?;
@@ -484,24 +502,7 @@ impl Vm {
                 } else {
                     return Err(exception("TypeError", "invalid array property"));
                 };
-                let items = self.heap.array_mut(id)?;
-                if length > items.len() {
-                    let count = length - items.len();
-                    let label = if pos.is_some() {
-                        value.label.join(key.label)
-                    } else {
-                        Label::TRUSTED_LOCAL
-                    };
-                    items.reserve_to(&mut self.bytes, length, label)?;
-                    self.fuel.consume(count as u64)?;
-                    items.resize(&mut self.bytes, length, Value::new(Kind::Hole))?;
-                }
-                if let Some(i) = pos {
-                    items.set(&mut self.bytes, i, value.tagged(key.label))?;
-                } else {
-                    items.truncate(length);
-                }
-                self.heap.join_label(id, key.label.join(value.label))
+                self.set_array(id, pos, length, key.label, value)
             }
             Kind::Uint8Array(id) => {
                 if let Some(i) = index(name) {

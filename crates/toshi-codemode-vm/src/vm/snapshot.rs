@@ -34,6 +34,16 @@ impl Write for Buffer {
         Ok(())
     }
 }
+impl std::io::Write for Buffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Write::write_all(self, buf).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 fn bad<T>(_: T) -> VmError {
     VmError::Snapshot
 }
@@ -114,7 +124,25 @@ impl Vm {
             .and_then(|e| e.u8(VERSION))
             .and_then(|e| e.u64(self.config.rng_seed))
             .map_err(bad)?;
-        encode_saved(&mut e, &self.session.saved)?;
+        if self.session.saved_values.is_empty() {
+            encode_saved(&mut e, &self.session.saved)?;
+        } else {
+            // Idle checkpoints remain available without a replay journal.
+            // Encode the committed tree only on an explicit snapshot request.
+            e.array(self.session.saved_values.len() as u64)
+                .map_err(bad)?;
+            for entry in &self.session.saved_values {
+                e.array(3).and_then(|e| e.str(&entry.key)).map_err(bad)?;
+                let mut buf = Buffer {
+                    bytes: ByteBudget::new(e.writer().bytes.remaining()),
+                    data: Vec::new(),
+                };
+                serde_json::to_writer(&mut buf, &entry.value).map_err(bad)?;
+                e.str(std::str::from_utf8(&buf.data).map_err(bad)?)
+                    .and_then(|e| e.u8(entry.label.bits()))
+                    .map_err(bad)?;
+            }
+        }
         encode_saved(&mut e, &self.session.helpers)?;
         e.array(self.bridge.effects.len() as u64).map_err(bad)?;
         for (name, class) in &self.bridge.effects {

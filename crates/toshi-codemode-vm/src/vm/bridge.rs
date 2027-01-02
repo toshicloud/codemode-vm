@@ -44,6 +44,33 @@ impl Default for Bridge {
     }
 }
 
+impl Bridge {
+    pub(super) fn begin(&mut self, bytes: &mut ByteBudget) {
+        *self = Self {
+            effects: std::mem::take(&mut self.effects),
+            effects_map: std::mem::take(&mut self.effects_map),
+            effects_map_bytes: self.effects_map_bytes,
+            quiesce: self.quiesce,
+            ..Default::default()
+        };
+        // Registrations may precede or follow load. Keep their charges here
+        // rather than charging them a second time on the first step.
+        let retained = self.effects_map_bytes
+            + self.effects.capacity() * size_of::<(String, EffectClass)>()
+            + self
+                .effects
+                .iter()
+                .map(|(key, _)| key.capacity())
+                .sum::<usize>();
+        bytes.release(bytes.used().saturating_sub(retained));
+    }
+
+    fn discard_effects_map(&mut self, bytes: &mut ByteBudget) {
+        self.effects_map = HashMap::new();
+        bytes.release(std::mem::take(&mut self.effects_map_bytes));
+    }
+}
+
 impl Vm {
     /// Declare a host-authoritative tool name, e.g. "read" or "mcp.docs.lookup".
     /// Undeclared names are never dispatched.
@@ -57,7 +84,11 @@ impl Vm {
         }
         let key = self.bytes.copy(name)?;
         let synced = self.bridge.effects_map.len() == self.bridge.effects.len();
-        self.bytes.push(&mut self.bridge.effects, (key, effect))?;
+        if let Err(err) = self.bytes.grow_vec(&mut self.bridge.effects, 1) {
+            self.bytes.release(key.capacity());
+            return Err(err);
+        }
+        self.bridge.effects.push((key, effect));
         if synced {
             self.insert_effect_map(name, effect)?;
         }
@@ -84,6 +115,7 @@ impl Vm {
         if extra > 0
             && let Err(err) = self.bytes.try_alloc(extra)
         {
+            self.bridge.discard_effects_map(&mut self.bytes);
             self.bytes.release(key.capacity());
             return Err(err);
         }
@@ -100,10 +132,7 @@ impl Vm {
         if self.bridge.effects_map.len() == self.bridge.effects.len() {
             return Ok(());
         }
-        self.bridge.effects_map.clear();
-        let old_bytes = std::mem::take(&mut self.bridge.effects_map_bytes);
-        self.bytes.release(old_bytes);
-        self.bridge.effects_map = HashMap::new();
+        self.bridge.discard_effects_map(&mut self.bytes);
         let count = self.bridge.effects.len();
         if count == 0 {
             return Ok(());
@@ -116,16 +145,17 @@ impl Vm {
             });
         }
         let table_bytes = Self::effects_map_cost(self.bridge.effects_map.capacity());
-        self.bytes.try_alloc(table_bytes)?;
+        if let Err(err) = self.bytes.try_alloc(table_bytes) {
+            self.bridge.effects_map = HashMap::new();
+            return Err(err);
+        }
         self.bridge.effects_map_bytes = table_bytes;
         for i in 0..count {
             let (name, effect) = &self.bridge.effects[i];
             let key = self.bytes.copy(name)?;
             let effect = *effect;
-            self.bridge.effects_map_bytes = self
-                .bridge
-                .effects_map_bytes
-                .saturating_add(key.capacity());
+            self.bridge.effects_map_bytes =
+                self.bridge.effects_map_bytes.saturating_add(key.capacity());
             self.bridge.effects_map.insert(key, effect);
         }
         Ok(())
@@ -246,7 +276,8 @@ impl Vm {
         let idx = call.index().ok_or_else(invalid)?;
         let site_needed = (idx + 1).saturating_sub(self.bridge.call_sites.len());
         if site_needed > 0 {
-            self.bytes.grow_vec(&mut self.bridge.call_sites, site_needed)?;
+            self.bytes
+                .grow_vec(&mut self.bridge.call_sites, site_needed)?;
         }
         let slot_needed = (idx + 1).saturating_sub(self.heap.tasks.call_slots.len());
         if slot_needed > 0 {

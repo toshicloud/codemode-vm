@@ -42,8 +42,7 @@ impl Vm {
             let label = v.label.join(name.label).join(msg.label);
             let name_s = self.heap.text(name)?;
             let msg_s = self.heap.text(msg)?;
-            self.fuel
-                .consume((name_s.len() + msg_s.len() + 1) as u64)?;
+            self.fuel.consume((name_s.len() + msg_s.len() + 1) as u64)?;
             if name_s.is_empty() {
                 return Ok(msg.tagged(label));
             }
@@ -51,8 +50,10 @@ impl Vm {
                 return Ok(name.tagged(label));
             }
             let mut out = String::new();
-            self.bytes
-                .grow_string(&mut out, name_s.len().saturating_add(2).saturating_add(msg_s.len()))?;
+            self.bytes.grow_string(
+                &mut out,
+                name_s.len().saturating_add(2).saturating_add(msg_s.len()),
+            )?;
             out.push_str(name_s);
             out.push_str(": ");
             out.push_str(msg_s);
@@ -129,8 +130,9 @@ impl Vm {
                             };
                             label = label.join(s.label);
                             let text = self.heap.text(s)?;
-                            let take = text
-                                .floor_char_boundary(remaining.saturating_sub(out.len()).min(text.len()));
+                            let take = text.floor_char_boundary(
+                                remaining.saturating_sub(out.len()).min(text.len()),
+                            );
                             self.fuel.consume(take as u64)?;
                             self.bytes.grow_string(&mut out, take)?;
                             out.push_str(text.get(..take).ok_or_else(invalid)?);
@@ -199,11 +201,7 @@ impl Vm {
         self.json_with(root, RegExpJson::RustPattern)
     }
 
-    fn json_with(
-        &mut self,
-        root: Value,
-        regexp_mode: RegExpJson,
-    ) -> Exec<(JsonValue, Label)> {
+    fn json_with(&mut self, root: Value, regexp_mode: RegExpJson) -> Exec<(JsonValue, Label)> {
         let mut stack: Vec<Container> = Vec::new();
         let mut next = Some(root);
         let mut result = None;
@@ -292,10 +290,7 @@ impl Vm {
                             result = Some(JsonValue::String(pattern));
                         }
                     },
-                    Kind::Map(_)
-                    | Kind::Set(_)
-                    | Kind::UrlSearchParams(_)
-                    | Kind::Promise(_) => {
+                    Kind::Map(_) | Kind::Set(_) | Kind::UrlSearchParams(_) | Kind::Promise(_) => {
                         result = Some(JsonValue::Object(serde_json::Map::new()))
                     }
                     Kind::Bool(b) => result = Some(JsonValue::Bool(b)),
@@ -362,7 +357,7 @@ impl Vm {
 
     // The host owns the projection until it crosses the result boundary.
     // Charge its tree just as for values built by the ordinary output walk.
-    fn charge_projection(&mut self, value: &JsonValue, depth: usize) -> Exec {
+    pub(super) fn charge_projection(&mut self, value: &JsonValue, depth: usize) -> Exec {
         self.fuel.consume(1)?;
         let limit = self.config.max_call_depth.min(128);
         match value {
@@ -468,11 +463,7 @@ enum RegExpJson {
     RustPattern,
 }
 
-fn format_rust_regex(
-    bytes: &mut ByteBudget,
-    raw_source: &str,
-    raw_flags: &str,
-) -> Exec<String> {
+fn format_rust_regex(bytes: &mut ByteBudget, raw_source: &str, raw_flags: &str) -> Exec<String> {
     let raw_body = if raw_source.is_empty() {
         "(?:)"
     } else {

@@ -111,6 +111,7 @@ pub(crate) enum Op {
     Append,
     Spread,
     Object,
+    ObjectCap(u16),
     Merge,
     Define,
     /// Like SetProp, but leave the object rather than the assigned value.

@@ -10,6 +10,34 @@ fn short_circuit(op: LogicalOperator) -> Test {
 }
 
 impl Compiler<'_> {
+    fn object_literal(properties: &[ObjectPropertyKind<'_>]) -> Op {
+        // Bound duplicate detection without allocating a set for small literals.
+        let mut keys = [""; 64];
+        let mut count = 0;
+        for item in properties {
+            let key = match item {
+                ObjectPropertyKind::ObjectProperty(p) => &p.key,
+                ObjectPropertyKind::MethodProperty(p) => &p.key,
+                ObjectPropertyKind::SpreadProperty(_) => return Op::Object,
+            };
+            let Some(name) = Self::static_key(key) else {
+                return Op::Object;
+            };
+            if name != "__proto__" && !keys[..count].contains(&name) {
+                keys[count] = name;
+                count += 1;
+                if count == keys.len() {
+                    break;
+                }
+            }
+        }
+        if count == 0 {
+            Op::Object
+        } else {
+            Op::ObjectCap(count as u16)
+        }
+    }
+
     pub(super) fn expr(&mut self, e: &Expression<'_>) -> Result {
         self.initializer(e, None)
     }
@@ -127,7 +155,7 @@ impl Compiler<'_> {
                 Ok(())
             }
             Expression::ObjectExpression(o) => {
-                self.emit(Op::Object)?;
+                self.emit(Self::object_literal(&o.properties))?;
                 for item in &o.properties {
                     match item {
                         ObjectPropertyKind::ObjectProperty(p) => {
@@ -364,12 +392,16 @@ impl Compiler<'_> {
         }
         Ok(argc)
     }
+    fn static_key<'a>(key: &'a PropertyKey<'_>) -> Option<&'a str> {
+        match key {
+            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_) => {
+                Self::key_name(key)
+            }
+            _ => None,
+        }
+    }
     fn definition(&mut self, key: &PropertyKey<'_>) -> Result<Op> {
-        if matches!(
-            key,
-            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
-        ) && let Some(name) = Self::key_name(key)
-        {
+        if let Some(name) = Self::static_key(key) {
             let key = self.text(name)?;
             return Ok(Op::DefineProp(self.prop_site(key)?));
         }

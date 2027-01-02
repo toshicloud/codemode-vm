@@ -48,6 +48,23 @@ fn file_view(c: &mut Criterion) {
 }
 
 fn workloads(c: &mut Criterion) {
+    let program = compile_script(
+        "if (secret !== 42) return -1; let sum=0; for (let i=0; i<50000; i++) sum+=i; return sum;",
+        &Default::default(),
+    )
+    .expect("fixed workload");
+    c.bench_function("tainted_locals_loop", |b| {
+        b.iter(|| {
+            let mut vm = Vm::new(VmConfig::default());
+            vm.load(program.clone());
+            vm.set_global_json("secret", 42.into(), Label::SECRET)
+                .expect("fixed global");
+            let out = performance::finish(&mut vm);
+            assert_eq!(out.value, 1_249_975_000);
+            black_box(out)
+        });
+    });
+
     for (name, script, expected) in [
         (
             "object_props_polymorphic",

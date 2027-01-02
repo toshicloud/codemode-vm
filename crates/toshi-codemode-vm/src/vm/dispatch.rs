@@ -42,14 +42,14 @@ impl Vm {
             Locals(n) if room >= usize::from(n) && step_budget > u64::from(n) => {
                 cost += u64::from(n);
                 self.stack
-                    .trusted_mut()?
+                    .batch_mut()
                     .resize(len + usize::from(n), RawValue::UNINITIALIZED);
             }
             ClearLocals(first, n) if step_budget > u64::from(n) => {
                 cost += u64::from(n);
                 let start = self.frame.base + usize::from(first);
                 self.stack
-                    .trusted_mut()?
+                    .batch_mut()
                     .get_mut(start..start + usize::from(n))?
                     .fill(RawValue::UNINITIALIZED);
             }
@@ -60,7 +60,7 @@ impl Vm {
                 if step_budget < cost || room < 2 + usize::from(postfix) {
                     return None;
                 }
-                let raw = self.stack.trusted_mut()?;
+                let raw = self.stack.batch_mut();
                 let target = raw.get_mut(self.frame.base + usize::from(slot))?;
                 let old = *target;
                 let new = RawValue::number(number(old)? + f64::from(delta));
@@ -89,21 +89,46 @@ impl Vm {
             }
             GetLocal2(a, b) if step_budget >= 2 && room >= 2 => {
                 let (a, b) = (self.local(a)?, self.local(b)?);
-                let raw = self.stack.trusted_mut()?;
+                let raw = self.stack.batch_mut();
                 raw.push(a);
                 raw.push(b);
                 next += 1;
                 cost = 2;
             }
+            Get | Set => {
+                let raw = self.stack.batch_mut();
+                let base = len.checked_sub(if matches!(op, Get) { 2 } else { 3 })?;
+                let id = raw[base].array()?;
+                let (i, extra) = arrays::numeric_index(number(raw[base + 1])?)?;
+                cost += extra;
+                if step_budget < cost {
+                    return None;
+                }
+                let Cell::Array(items) = self.heap.get_mut(id).ok()? else {
+                    return None;
+                };
+                raw[base] = if matches!(op, Get) {
+                    let value = *items.raw_only()?.get(i)?;
+                    if value == RawValue::HOLE {
+                        return None;
+                    }
+                    value
+                } else {
+                    let value = raw[base + 2];
+                    *items.trusted_mut()?.get_mut(i)? = value;
+                    value
+                };
+                raw.truncate(base + 1);
+            }
             GetPropLocal(slot, site) if step_budget >= 3 && room > 0 => {
                 let v = self.cached_raw(site, self.local(slot)?)?;
-                self.stack.trusted_mut()?.push(v);
+                self.stack.batch_mut().push(v);
                 next += 1;
                 cost = 3;
             }
             GetProp(site) if step_budget >= 2 => {
                 let v = self.cached_raw(site, *self.stack.raw().last()?)?;
-                *self.stack.trusted_mut()?.last_mut()? = v;
+                *self.stack.batch_mut().last_mut()? = v;
                 cost = 2;
             }
             GetMethodProp(site) if step_budget >= 2 && room > 0 => {
@@ -111,14 +136,14 @@ impl Vm {
                 if !matches!(v.kind(), Kind::Function(_) | Kind::Native(_)) {
                     return None;
                 }
-                self.stack.trusted_mut()?.push(v);
+                self.stack.batch_mut().push(v);
                 cost = 2;
             }
             SetProp(site) | DefineProp(site) if step_budget >= 2 && len >= 2 => {
                 let raw = self.stack.raw();
                 let value = raw[len - 1];
                 self.write_raw(site, raw[len - 2], value)?;
-                let raw = self.stack.trusted_mut()?;
+                let raw = self.stack.batch_mut();
                 if matches!(op, SetProp(_)) {
                     raw[len - 2] = value;
                 }
@@ -126,7 +151,7 @@ impl Vm {
                 cost = 2;
             }
             SetLocal(slot, store) => {
-                let raw = self.stack.trusted_mut()?;
+                let raw = self.stack.batch_mut();
                 let v = *raw.last()?;
                 let target = raw.get_mut(self.frame.base + usize::from(slot))?;
                 match store {
@@ -148,7 +173,7 @@ impl Vm {
                 if v == RawValue::UNINITIALIZED {
                     return None;
                 }
-                self.stack.trusted_mut()?.push(v);
+                self.stack.batch_mut().push(v);
                 cost += u64::from(hops);
             }
             Write(hops, slot, store) if step_budget > u64::from(hops) => {
@@ -159,7 +184,7 @@ impl Vm {
                 for _ in 0..hops {
                     id = self.heap.env(id).ok()?.0?;
                 }
-                let raw = self.stack.trusted_mut()?;
+                let raw = self.stack.batch_mut();
                 let v = *raw.last()?;
                 let Cell::Env { vars, .. } = self.heap.get_mut(id).ok()? else {
                     return None;
@@ -176,14 +201,14 @@ impl Vm {
                 cost += u64::from(hops);
             }
             Binary(op) if len >= 2 => {
-                let raw = self.stack.trusted_mut()?;
+                let raw = self.stack.batch_mut();
                 let x = number(raw[len - 2])?;
                 let y = number(raw[len - 1])?;
                 raw[len - 2] = RawValue::encode(Self::numeric_kind(op, x, y)?);
                 raw.pop();
             }
             Unary(op) => {
-                let v = self.stack.trusted_mut()?.last_mut()?;
+                let v = self.stack.batch_mut().last_mut()?;
                 *v = trusted(Self::numeric_unary(op, Value::new(v.kind()))?)?;
             }
             Jump(to) => next = to,
@@ -192,10 +217,10 @@ impl Vm {
                 if self.branch(test, v).ok()? {
                     next = to;
                 }
-                self.stack.trusted_mut()?.pop();
+                self.stack.batch_mut().pop();
             }
             Pop => {
-                self.stack.trusted_mut()?.pop()?;
+                self.stack.batch_mut().pop()?;
             }
             Swap if len >= 2 => self.stack.swap(len - 1, len - 2),
             _ if room == 0 => return None,
@@ -226,7 +251,7 @@ impl Vm {
                     },
                     _ => return None,
                 };
-                self.stack.trusted_mut()?.push(value);
+                self.stack.batch_mut().push(value);
             }
         }
         self.frame.pc = next;
@@ -355,6 +380,163 @@ impl Vm {
 mod tests {
     use super::*;
     use crate::compile_script;
+
+    #[test]
+    fn raw_batch_resumes_only_after_last_label_is_removed() -> Exec {
+        let mut vm = Vm::new(VmConfig::default());
+        let chunk = Chunk {
+            code: vec![Op::Dup; 7],
+            ..Default::default()
+        };
+        let secret = Value::number(1.).tagged(Label::SECRET);
+        vm.stack
+            .reserve_to(&mut vm.bytes, 8, Label::TRUSTED_LOCAL)?;
+        vm.push(secret)?;
+        vm.push(Value::number(2.))?;
+        vm.pop()?;
+        assert!(vm.stack.trusted_mut().is_none());
+        assert_eq!(vm.pop()?.label, Label::SECRET);
+        assert!(vm.stack.trusted_mut().is_some());
+        vm.push(Value::number(3.))?;
+        for _ in 0..7 {
+            assert_eq!(vm.fast_op(&chunk, 1), Some(1));
+        }
+        assert!(vm.stack.iter().all(|v| v.label == Label::TRUSTED_LOCAL));
+        vm.stack.set(&mut vm.bytes, 7, secret)?;
+        assert!(vm.stack.raw_only().is_none());
+        vm.stack.set(&mut vm.bytes, 7, Value::UNDEFINED)?;
+        assert!(vm.stack.trusted_mut().is_some());
+        assert_eq!(vm.bytes.used(), vm.stack.bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn array_indices_agree_on_cost_and_guard_fallbacks() -> Exec {
+        let mut vm = Vm::new(VmConfig::default());
+        let chunk = Chunk {
+            code: vec![Op::Set, Op::Get],
+            ..Default::default()
+        };
+        let arr = vm.array()?;
+        let value = Value::number(42.);
+        vm.set(arr, Value::number(10.), value)?;
+        for (n, cost) in [(-0., 3), (10., 5)] {
+            vm.frame.pc = 0;
+            let key = Value::number(n);
+            vm.push(arr)?;
+            vm.push(key)?;
+            vm.push(value)?;
+            let before = vm.bytes.used();
+            assert_eq!(vm.fast_op(&chunk, cost - 1), None);
+            assert_eq!(vm.fast_op(&chunk, cost), Some(cost));
+            assert_eq!(vm.pop()?.kind, value.kind);
+            vm.push(arr)?;
+            vm.push(key)?;
+            assert_eq!(vm.fast_op(&chunk, cost - 1), None);
+            assert_eq!(vm.fast_op(&chunk, cost), Some(cost));
+            assert_eq!(vm.pop()?.kind, value.kind);
+            let fuel = vm.fuel.consumed();
+            vm.set(arr, key, value)?;
+            assert_eq!(vm.get(arr, key.tagged(Label::SECRET))?.label, Label::SECRET);
+            assert_eq!(vm.fuel.consumed() - fuel, 2 * (cost - 1));
+            assert_eq!(vm.bytes.used(), before);
+        }
+        vm.frame.pc = 1;
+        for n in [1., 11., -1., 0.1, f64::NAN, f64::INFINITY, u32::MAX as f64] {
+            let key = Value::number(n);
+            vm.push(arr)?;
+            vm.push(key)?;
+            assert_eq!(vm.fast_op(&chunk, 100), None);
+            vm.stack.clear();
+            assert_eq!(vm.get(arr, key)?.kind, Kind::Undefined);
+        }
+        let key = Value::number(0.);
+        vm.set(arr, key.tagged(Label::SECRET), value)?;
+        vm.push(arr)?;
+        vm.push(key)?;
+        assert_eq!(vm.fast_op(&chunk, 100), None);
+        assert_eq!(vm.get(arr, key)?.label, Label::SECRET);
+        vm.set(arr, key, value)?;
+        assert_eq!(vm.fast_op(&chunk, 3), Some(3));
+        Ok(())
+    }
+
+    #[test]
+    fn match_indices_skip_the_raw_loop_and_numeric_key_allocation() -> Exec {
+        use crate::arena::MatchData;
+        let mut vm = Vm::new(VmConfig::default());
+        let mut items = ValueVec::default();
+        items.push(&mut vm.bytes, Value::number(1.))?;
+        vm.bytes.try_alloc(size_of::<MatchData>())?;
+        let id = vm.alloc(Cell::Match(Box::new(MatchData {
+            items,
+            index: Value::number(0.),
+            input: Value::UNDEFINED,
+            groups: Value::UNDEFINED,
+        })))?;
+        let arr = Value::new(Kind::Array(id));
+        let key = Value::number(0.);
+        let chunk = Chunk {
+            code: vec![Op::Get, Op::Set],
+            ..Default::default()
+        };
+        vm.push(arr)?;
+        vm.push(key)?;
+        assert_eq!(vm.fast_op(&chunk, 3), None);
+        vm.push(Value::number(2.))?;
+        vm.frame.pc = 1;
+        assert_eq!(vm.fast_op(&chunk, 3), None);
+        let before = vm.bytes.used();
+        vm.execute(&chunk, Op::Set)?;
+        assert_eq!(vm.get(arr, key)?.kind, vm.pop()?.kind);
+        assert_eq!(vm.bytes.used(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn linked_literal_hits_all_five_append_sites_without_growth() -> Exec {
+        let mut vm = Vm::new(VmConfig::default());
+        let mut chunk = compile_script("return {prefix:0}", &Default::default())?.into_chunk();
+        let literal = compile_script("return {a:1,b:2,c:3,d:4,e:5}", &Default::default())?;
+        let start = chunk.link(literal.into_chunk(), &mut vm.bytes)?;
+        vm.resize_prop_ics(&chunk)?;
+        let code = &chunk.code[start as usize..];
+        assert!(matches!(code[1], Op::ObjectCap(5)));
+        let value = Value::number(1.);
+        let first = vm.object_with_cap(5)?;
+        let second = vm.object_with_cap(5)?;
+        let mut count = 0;
+        for (i, op) in code.iter().enumerate() {
+            if let Op::DefineProp(site) = op {
+                vm.set_prop(&chunk, *site, first, value)?;
+                vm.push(second)?;
+                vm.push(value)?;
+                vm.frame.pc = start + i as u32;
+                let before = vm.bytes.used();
+                assert_eq!(vm.fast_op(&chunk, 2), Some(2));
+                assert_eq!(before, vm.bytes.used());
+                assert_eq!(vm.pop()?.kind, second.kind);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 5);
+        let Cell::Object(fields, _) = vm.heap.get(second.id().unwrap())? else {
+            panic!()
+        };
+        assert_eq!((fields.len(), fields.capacity()), (5, 5));
+        for limit in [79, 80] {
+            let mut small = Vm::new(VmConfig {
+                max_heap_bytes: limit,
+                ..Default::default()
+            });
+            assert!(matches!(
+                small.object_with_cap(5),
+                Err(VmError::OutOfMemory { .. })
+            ));
+            assert_eq!(small.bytes.used(), 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn fused_locals_preserve_instruction_boundaries() -> Exec {

@@ -259,11 +259,8 @@ impl Vm {
     // Retry the budget check once, never the instruction itself.
     #[inline]
     pub(super) fn ensure_bytes(&mut self, chunk: &Chunk, op: Op) -> Exec {
-        let push = if self.stack.len() == self.stack.capacity() {
-            size_of::<RawValue>()
-        } else {
-            0
-        };
+        let slot = size_of::<RawValue>();
+        let push = usize::from(self.stack.len() == self.stack.capacity()) * slot;
         let needed = match op {
             Op::Constant(i)
             | Op::GetProp(crate::bytecode::PropSite { key: i, .. })
@@ -287,6 +284,7 @@ impl Vm {
                 }
             }
             Op::Array | Op::Rest(_) | Op::Object | Op::Closure(_) => push + self.heap.slot_cost(),
+            Op::ObjectCap(n) => push + self.heap.slot_cost() + usize::from(n) * 2 * slot,
             Op::Capture
             | Op::Fork(_)
             | Op::Call

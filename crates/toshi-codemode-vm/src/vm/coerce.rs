@@ -38,7 +38,10 @@ fn parse_number(s: &str) -> f64 {
 }
 
 pub(super) fn to_int32(n: f64) -> i32 {
-    if !n.is_finite() || n == 0.0 {
+    if (i32::MIN as f64..=i32::MAX as f64).contains(&n) {
+        return n as i32;
+    }
+    if !n.is_finite() {
         return 0;
     }
     (n.trunc() % 4_294_967_296.0) as i64 as i32
@@ -385,6 +388,52 @@ impl Vm {
         self.binary_general(op, a, b)
     }
 
+    fn concat(&mut self, a: Value, b: Value) -> Exec<Value> {
+        let combined = a.label.join(b.label);
+        let mut buffer = zmij_ecma::Buffer::new();
+        let (s, t) = match (a.kind, b.kind) {
+            (Kind::Number(Num(n)), _) | (_, Kind::Number(Num(n))) => {
+                let first = a.string();
+                let text = self.heap.text(if first { a } else { b })?;
+                let number = buffer.format(n);
+                if text.is_empty() {
+                    return Ok(self.text(number)?.tagged(combined));
+                }
+                self.fuel.consume(number.len() as u64)?;
+                if first {
+                    (text, number)
+                } else {
+                    (number, text)
+                }
+            }
+            _ => {
+                let (s, t) = (self.stringify(a)?, self.stringify(b)?);
+                let (left, right) = (self.heap.text(s)?, self.heap.text(t)?);
+                if right.is_empty() {
+                    return Ok(s.tagged(combined));
+                }
+                if left.is_empty() {
+                    return Ok(t.tagged(combined));
+                }
+                (left, right)
+            }
+        };
+        let total = s
+            .len()
+            .checked_add(t.len())
+            .ok_or_else(|| VmError::OutOfMemory {
+                requested: usize::MAX,
+                used: self.bytes.used(),
+                limit: self.bytes.limit(),
+            })?;
+        self.fuel.consume(total as u64)?;
+        let mut out = String::new();
+        self.bytes.try_reserve_string(&mut out, total)?;
+        out.push_str(s);
+        out.push_str(t);
+        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(combined))
+    }
+
     fn binary_general(&mut self, op: B, mut a: Value, mut b: Value) -> Exec<Value> {
         let label = a.label.join(b.label);
         let v = match op {
@@ -402,28 +451,7 @@ impl Vm {
                     b = self.stringify(b)?;
                 }
                 if op == B::Addition && (a.string() || b.string()) {
-                    let (s, t) = (self.stringify(a)?, self.stringify(b)?);
-                    let combined = s.label.join(t.label);
-                    let (s_len, t_len) = (self.heap.text(s)?.len(), self.heap.text(t)?.len());
-                    if t_len == 0 {
-                        return Ok(s.tagged(combined));
-                    }
-                    if s_len == 0 {
-                        return Ok(t.tagged(combined));
-                    }
-                    let total = s_len.checked_add(t_len).ok_or_else(|| VmError::OutOfMemory {
-                        requested: usize::MAX,
-                        used: self.bytes.used(),
-                        limit: self.bytes.limit(),
-                    })?;
-                    self.fuel.consume(total as u64)?;
-                    let mut out = String::new();
-                    self.bytes.try_reserve_string(&mut out, total)?;
-                    out.push_str(self.heap.text(s)?);
-                    out.push_str(self.heap.text(t)?);
-                    return Ok(
-                        Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(combined)
-                    );
+                    return self.concat(a, b);
                 }
                 if matches!(
                     op,
@@ -455,6 +483,49 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn int32_truncates_and_wraps() {
+        for (n, expected) in [
+            (-0., 0),
+            (f64::NAN, 0),
+            (f64::INFINITY, 0),
+            (f64::NEG_INFINITY, 0),
+            (2_147_483_648., i32::MIN),
+            (-2_147_483_649., i32::MAX),
+            (3.9, 3),
+            (-3.9, -3),
+            (2_f64.powi(52), 0),
+        ] {
+            assert_eq!(to_int32(n), expected);
+        }
+    }
+
+    #[test]
+    fn numeric_concat_preserves_labels_and_formatting_cost() -> Exec {
+        let mut vm = Vm::new(VmConfig::default());
+        for (n, text, cost) in [(-0., "0", 1), (1e21, "1e+21", 5), (f64::NAN, "NaN", 3)] {
+            let num = Value::number(n).tagged(Label::SECRET);
+            for key in ["k", ""] {
+                let string = vm.text(key)?.tagged(Label::UNTRUSTED_EXTERNAL);
+                for (a, b, expected) in [
+                    (num, string, format!("{text}{key}")),
+                    (string, num, format!("{key}{text}")),
+                ] {
+                    let start = vm.fuel.consumed();
+                    let result = vm.binary(B::Addition, a, b)?;
+                    assert_eq!(vm.heap.text(result)?, expected);
+                    assert_eq!(result.label, num.label.join(string.label));
+                    assert_eq!(
+                        vm.fuel.consumed() - start,
+                        if key.is_empty() { cost } else { cost * 2 + 1 }
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn numeric_operators_preserve_labels_and_js_edges() {
         for (op, x, y, expected) in [
