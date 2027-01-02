@@ -1,6 +1,9 @@
 //! Iterative host result conversion, console capture and source traces.
 use super::*;
 
+const MAX_CONSOLE_DEPTH: usize = 64;
+const MAX_CONSOLE_ERROR_NODES: usize = 256;
+
 struct Container {
     id: Id,
     index: usize,
@@ -8,6 +11,138 @@ struct Container {
 }
 
 impl Vm {
+    fn console_error_string(
+        &mut self,
+        v: Value,
+        depth: usize,
+        seen: &mut Vec<Id>,
+        node_budget: &mut usize,
+    ) -> Exec<Value> {
+        let Kind::Object(id) = v.kind else {
+            return self.scalar_at(v, 0);
+        };
+        if depth >= MAX_CONSOLE_DEPTH || *node_budget == 0 || seen.contains(&id) {
+            return Ok(Value::new(Kind::Static("[Object]")).tagged(v.label));
+        }
+        *node_budget -= 1;
+        self.bytes.push(seen, id)?;
+        let res = (|| {
+            let name_val = self.get(v, Value::new(Kind::Static("name")))?;
+            let msg_val = self.get(v, Value::new(Kind::Static("message")))?;
+            let name = if name_val.kind == Kind::Undefined {
+                Value::new(Kind::Static("Error")).tagged(name_val.label)
+            } else {
+                self.console_value(name_val, depth + 1, seen, node_budget, usize::MAX)?
+            };
+            let msg = if msg_val.kind == Kind::Undefined {
+                Value::new(Kind::Static("")).tagged(msg_val.label)
+            } else {
+                self.console_value(msg_val, depth + 1, seen, node_budget, usize::MAX)?
+            };
+            let label = v.label.join(name.label).join(msg.label);
+            let name_s = self.heap.text(name)?;
+            let msg_s = self.heap.text(msg)?;
+            self.fuel
+                .consume((name_s.len() + msg_s.len() + 1) as u64)?;
+            if name_s.is_empty() {
+                return Ok(msg.tagged(label));
+            }
+            if msg_s.is_empty() {
+                return Ok(name.tagged(label));
+            }
+            let mut out = String::new();
+            self.bytes
+                .grow_string(&mut out, name_s.len().saturating_add(2).saturating_add(msg_s.len()))?;
+            out.push_str(name_s);
+            out.push_str(": ");
+            out.push_str(msg_s);
+            Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+        })();
+        seen.pop();
+        res
+    }
+
+    fn console_value(
+        &mut self,
+        v: Value,
+        depth: usize,
+        seen: &mut Vec<Id>,
+        node_budget: &mut usize,
+        remaining: usize,
+    ) -> Exec<Value> {
+        match v.kind {
+            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) => {
+                self.console_error_string(v, depth, seen, node_budget)
+            }
+            Kind::Array(root) => {
+                if depth >= MAX_CONSOLE_DEPTH {
+                    return Ok(Value::new(Kind::Static("[Array]")).tagged(v.label));
+                }
+                let mut work = Vec::new();
+                let mut out = String::new();
+                let mut label = self.heap.label(v)?;
+                self.bytes.push(&mut work, (root, 0usize))?;
+                let res = (|| {
+                    while let Some((id, i)) = work.pop() {
+                        if out.len() >= remaining {
+                            break;
+                        }
+                        self.fuel.consume(1)?;
+                        let Some(&item) = self.heap.array(id)?.get(i) else {
+                            continue;
+                        };
+                        if i != 0 {
+                            self.bytes.grow_string(&mut out, 1)?;
+                            out.push(',');
+                        }
+                        self.bytes.push(&mut work, (id, i + 1))?;
+                        label = label.join(self.heap.label(item)?);
+                        if let Kind::Array(child) = item.kind {
+                            self.fuel.consume(work.len() as u64)?;
+                            if work.iter().any(|(wid, _)| *wid == child) {
+                                let marker = "[Circular]";
+                                self.bytes.grow_string(&mut out, marker.len())?;
+                                out.push_str(marker);
+                            } else if depth.saturating_add(work.len()) >= MAX_CONSOLE_DEPTH {
+                                let marker = "[Array]";
+                                self.bytes.grow_string(&mut out, marker.len())?;
+                                out.push_str(marker);
+                            } else {
+                                self.bytes.push(&mut work, (child, 0))?;
+                            }
+                        } else if !item.nullish() && item.kind != Kind::Hole {
+                            let s = match item.kind {
+                                Kind::Object(oid)
+                                    if matches!(self.heap.get(oid)?, Cell::Object(_, Some(_))) =>
+                                {
+                                    self.console_error_string(
+                                        item,
+                                        depth.saturating_add(work.len()),
+                                        seen,
+                                        node_budget,
+                                    )?
+                                }
+                                _ => self.scalar_at(item, 0)?,
+                            };
+                            label = label.join(s.label);
+                            let text = self.heap.text(s)?;
+                            let take = text
+                                .floor_char_boundary(remaining.saturating_sub(out.len()).min(text.len()));
+                            self.fuel.consume(take as u64)?;
+                            self.bytes.grow_string(&mut out, take)?;
+                            out.push_str(text.get(..take).ok_or_else(invalid)?);
+                        }
+                    }
+                    Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+                })();
+                self.bytes
+                    .release(work.capacity() * size_of::<(Id, usize)>());
+                res
+            }
+            _ => self.scalar_at(v, 0),
+        }
+    }
+
     pub(super) fn log(&mut self, level: ConsoleLevel, args: Id) -> Exec {
         let mut message = String::new();
         let mut label = Label::TRUSTED_LOCAL;
@@ -21,7 +156,12 @@ impl Vm {
         for i in 0..self.heap.array(args)?.len() {
             self.fuel.consume(1)?;
             let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
-            let s = self.stringify(v)?;
+            let mut seen = Vec::new();
+            let mut node_budget = MAX_CONSOLE_ERROR_NODES;
+            let room = remaining.saturating_sub(message.len());
+            let s = self.console_value(v, 0, &mut seen, &mut node_budget, room);
+            self.bytes.release(seen.capacity() * size_of::<Id>());
+            let s = s?;
             label = label.join(s.label);
             let text = self.heap.text(s)?;
             if i > 0 && message.len() < remaining {

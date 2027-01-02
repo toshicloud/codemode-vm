@@ -312,9 +312,9 @@ impl Vm {
                 }
                 let meter = d.decode().map_err(bad)?;
                 let tool_step = d.decode().map_err(bad)?;
-                vm.reject_with_detail(id, kind, data, meter, tool_step)?;
+                vm.reject_with_detail_labeled(id, kind, data, meter, tool_step, tag)?;
             } else if rejected {
-                vm.reject(id, kind, data)?;
+                vm.reject_with_detail_labeled(id, kind, data, None, None, tag)?;
             } else {
                 // Use the ordinary delivery path to keep fuel, GC safepoints
                 // and labels identical across multi-slice replays.

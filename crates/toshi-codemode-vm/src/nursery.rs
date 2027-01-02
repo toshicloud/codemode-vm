@@ -245,6 +245,14 @@ impl CallNursery {
         self.slots.get(id.index()?).map(|slot| slot.disposition)
     }
 
+    pub(crate) fn has_queued_calls(&self, fuel: &mut FuelBudget) -> Result<bool, VmError> {
+        fuel.consume(self.slots.len() as u64)?;
+        Ok(self
+            .slots
+            .iter()
+            .any(|slot| slot.disposition == CallDisposition::Queued))
+    }
+
     pub(crate) fn has_active_calls(&self, fuel: &mut FuelBudget) -> Result<bool, VmError> {
         fuel.consume(self.slots.len() as u64)?;
         Ok(self.slots.iter().any(|slot| {

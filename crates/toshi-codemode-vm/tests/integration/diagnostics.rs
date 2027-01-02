@@ -152,9 +152,14 @@ fn tool_error_stack_is_readable_but_not_enumerable() {
         "name": "ToolError", "message": "full", "kind": "limit", "step": "fetch", "meter": "bytes"
     });
     let keys = json!(["name", "message", "kind", "step", "meter"]);
+    let tool_stack = out.value[1].as_str().unwrap();
+    assert!(
+        tool_stack.starts_with("ToolError: full\n    at <script> (4:"),
+        "{tool_stack}"
+    );
     assert_eq!(
         out.value,
-        json!([stack, "ToolError: full", true, false, fields, keys, fields, keys,
+        json!([stack, tool_stack, true, false, fields, keys, fields, keys,
             "custom", keys, false])
     );
 }

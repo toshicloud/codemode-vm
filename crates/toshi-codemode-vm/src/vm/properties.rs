@@ -582,8 +582,19 @@ impl Vm {
         message: Value,
         call_id: Option<crate::CallId>,
     ) -> Exec<Value> {
+        self.make_tagged_error_with_site(chunk, kind, message, call_id, None)
+    }
+
+    pub(super) fn make_tagged_error_with_site(
+        &mut self,
+        chunk: Option<&Chunk>,
+        kind: &'static str,
+        message: Value,
+        call_id: Option<crate::CallId>,
+        call_site: Option<&str>,
+    ) -> Exec<Value> {
         use crate::arena::ErrorTag;
-        let stack = self.error_stack(chunk, kind, message)?;
+        let stack = self.error_stack_with_site(chunk, kind, message, call_site)?;
         self.bytes.try_alloc(size_of::<ErrorTag>())?;
         let tag = Box::new(ErrorTag {
             class: kind,
@@ -627,7 +638,7 @@ impl Vm {
                 self.resolve_once(id, token, Reply::err(first))?;
                 Ok(Value::UNDEFINED)
             }
-            Native::Tool(path) => self.dispatch_tool(path, first),
+            Native::Tool(path) => self.dispatch_tool(chunk, path, first),
             Native::Tools | Native::Server(_) | Native::Mcp | Native::Promise => {
                 Err(exception("TypeError", "not callable"))
             }

@@ -68,6 +68,8 @@ pub struct VmConfig {
     pub cpu_budget: Option<std::time::Duration>,
     pub max_call_depth: usize,
     pub max_console_bytes: usize,
+    /// Maximum number of host-work suspensions allowed per run (`None` = unlimited).
+    pub max_suspensions: Option<usize>,
     pub rng_seed: u64,
     pub clock_ms: Option<fn() -> f64>,
     pub compile: CompileOptions,
@@ -88,6 +90,7 @@ impl Default for VmConfig {
             cpu_budget: None,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_console_bytes: DEFAULT_MAX_CONSOLE_BYTES,
+            max_suspensions: None,
             rng_seed: 0x544f_5348_495f_564d,
             clock_ms: None,
             compile: CompileOptions::default(),
@@ -167,6 +170,7 @@ pub struct Vm {
     heap: Arena,
     text_constants: Vec<Option<Id>>,
     stack: Vec<Value>,
+    method_keys: Vec<(usize, usize, Value)>,
     frames: Vec<Frame>,
     handlers: Vec<Handler>,
     frame: Frame,
@@ -196,6 +200,7 @@ impl Vm {
             heap: Arena::default(),
             text_constants: Vec::new(),
             stack: Vec::new(),
+            method_keys: Vec::new(),
             frames: Vec::new(),
             handlers: Vec::new(),
             frame: Frame::default(),
@@ -259,6 +264,7 @@ impl Vm {
         };
         self.text_constants = Vec::new();
         self.stack = Vec::new();
+        self.method_keys = Vec::new();
         self.frames = Vec::new();
         self.handlers = Vec::new();
         self.frame = Frame::default();
@@ -664,6 +670,9 @@ impl Vm {
                 if matches!(op, GetKeep) {
                     self.push(key)?;
                 }
+                if matches!(op, GetMethod) {
+                    self.record_method_key(self.frames.len(), self.stack.len(), key, v)?;
+                }
                 self.push(v)?;
             }
             Call => self.call(chunk)?,
@@ -686,6 +695,7 @@ impl Vm {
                     self.pop()?;
                     if receiver {
                         self.pop()?;
+                        self.prune_method_keys(self.frames.len(), self.stack.len());
                     }
                     self.push(Value::UNDEFINED)?;
                     self.frame.pc = to;

@@ -227,6 +227,10 @@ impl Vm {
         for v in &self.stack {
             self.heap.mark(v.id())?;
         }
+        self.fuel.consume(self.method_keys.len() as u64)?;
+        for &(_, _, key) in &self.method_keys {
+            self.heap.mark(key.id())?;
+        }
         self.heap.sweep(&mut self.bytes, &mut self.fuel)
     }
     pub(super) fn handler(&mut self, op: Op, pending: Flow) -> Exec {
@@ -244,6 +248,38 @@ impl Vm {
         self.frames.push(std::mem::take(&mut self.frame));
         Ok(())
     }
+    pub(super) fn record_method_key(
+        &mut self,
+        depth: usize,
+        slot: usize,
+        key: Value,
+        callee: Value,
+    ) -> Exec {
+        if matches!(callee.kind, Kind::Function(_) | Kind::Native(_)) {
+            return Ok(());
+        }
+        self.prune_method_keys(depth, slot);
+        if self.method_keys.len() < self.config.max_call_depth {
+            self.bytes.push(&mut self.method_keys, (depth, slot, key))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prune_method_keys(&mut self, depth: usize, slot: usize) {
+        self.method_keys
+            .retain(|&(d, s, _)| d < depth || (d == depth && s < slot));
+    }
+
+    fn take_method_key(&mut self, depth: usize, slot: usize) -> Option<Value> {
+        let found = self
+            .method_keys
+            .iter()
+            .position(|&(d, s, _)| d == depth && s == slot)
+            .map(|i| self.method_keys[i].2);
+        self.prune_method_keys(depth, slot);
+        found
+    }
+
     pub(super) fn call(&mut self, chunk: &Chunk) -> Exec {
         self.invoke(chunk, false)
     }
@@ -251,6 +287,7 @@ impl Vm {
         self.fuel.consume(1)?;
         let mut args = self.pop()?.id().ok_or_else(invalid)?;
         let mut callee = self.pop()?;
+        let mut method_key = self.take_method_key(self.frames.len(), self.stack.len());
         let mut receiver = self.pop()?;
         let mut construct = construct;
         let mut depth = self.frames.len();
@@ -302,11 +339,13 @@ impl Vm {
                     args = argv.id().ok_or_else(invalid)?;
                     callee = target;
                     receiver = this;
+                    method_key = None;
                 }
                 Kind::Native(Native::Builtin(
                     name @ ("Function.call" | "Function.apply" | "Function.bind"),
                 )) => {
                     callee = receiver;
+                    method_key = None;
                     receiver = self
                         .heap
                         .array(args)?
@@ -438,10 +477,7 @@ impl Vm {
                 let v = self.native(chunk, n, receiver, args)?;
                 self.push(v)
             }
-            other => Err(exception(
-                "TypeError",
-                not_a_function_message(other, receiver.kind),
-            )),
+            other => Err(self.not_a_function_error(callee, other, receiver, method_key)?),
         }
     }
     pub(super) fn unwind(&mut self, chunk: &Chunk, mut flow: Flow) -> Exec<Option<StepResult>> {
@@ -453,6 +489,7 @@ impl Vm {
                 self.handlers.pop();
                 self.frame.env = h.env;
                 self.stack.truncate(h.base);
+                self.prune_method_keys(self.frames.len(), self.stack.len());
                 match (h.op, flow) {
                     (Op::Catch(pc), Flow::Throw(v)) => {
                         self.frame.pc = pc;
@@ -493,6 +530,7 @@ impl Vm {
                     self.resolve_once(out, token, reply)?;
                 }
                 self.stack.truncate(self.frame.base);
+                self.prune_method_keys(self.frames.len(), self.stack.len());
                 self.restore_caller(Value::new(Kind::Promise(out)))?;
                 return Ok(None);
             }
@@ -509,6 +547,7 @@ impl Vm {
                     if let Some(caller) = self.frames.pop() {
                         self.stack.truncate(self.frame.base);
                         self.frame = caller;
+                        self.prune_method_keys(self.frames.len(), self.stack.len());
                         self.push(v)?;
                         return Ok(None);
                     }
@@ -527,10 +566,93 @@ impl Vm {
                     }
                     self.stack.truncate(self.frame.base);
                     self.frame = self.frames.pop().ok_or_else(invalid)?;
+                    self.prune_method_keys(self.frames.len(), self.stack.len());
                 }
                 _ => return Err(invalid()),
             }
         }
+    }
+}
+
+impl Vm {
+    fn not_a_function_error(
+        &mut self,
+        callee: Value,
+        callee_kind: Kind,
+        receiver: Value,
+        method_key: Option<Value>,
+    ) -> Exec<VmError> {
+        if let Some(key) = method_key
+            && key.string()
+        {
+            let raw = self.heap.text(key)?;
+            let name = &raw[..raw.floor_char_boundary(64)];
+            self.fuel.consume(name.len() as u64)?;
+            let label = callee.label.join(receiver.label).join(key.label);
+            let on = receiver_kind_name(receiver.kind);
+            let message = if matches!(callee_kind, Kind::Undefined | Kind::Hole | Kind::Uninitialized)
+            {
+                if let Some(on) = on {
+                    format!("undefined is not a function (missing property '{name}' on {on})")
+                } else {
+                    format!("undefined is not a function (missing property '{name}')")
+                }
+            } else {
+                let kind_name = non_callable_kind_name(callee_kind);
+                if let Some(on) = on {
+                    format!("{kind_name} is not a function (property '{name}' on {on})")
+                } else {
+                    format!("{kind_name} is not a function (property '{name}')")
+                }
+            };
+            return Ok(exception_owned("TypeError", message, label));
+        }
+        let message = not_a_function_message(callee_kind, receiver.kind);
+        let label = callee.label.join(receiver.label);
+        Ok(VmError::Exception {
+            kind: "TypeError",
+            message: Cow::Borrowed(message),
+            label,
+        })
+    }
+}
+
+fn receiver_kind_name(receiver: Kind) -> Option<&'static str> {
+    Some(match receiver {
+        Kind::Object(_) => "object",
+        Kind::Array(_) => "array",
+        Kind::Static(_) | Kind::Text(_) => "string",
+        Kind::Number(_) => "number",
+        Kind::Bool(_) => "boolean",
+        Kind::Promise(_) => "promise",
+        Kind::Map(_) => "Map",
+        Kind::Set(_) => "Set",
+        Kind::RegExp(_) => "RegExp",
+        Kind::Date(_) => "Date",
+        Kind::Url(_) => "URL",
+        Kind::UrlSearchParams(_) => "URLSearchParams",
+        Kind::Uint8Array(_) => "Uint8Array",
+        _ => return None,
+    })
+}
+
+fn non_callable_kind_name(callee: Kind) -> &'static str {
+    match callee {
+        Kind::Null => "null",
+        Kind::Bool(_) => "boolean",
+        Kind::Number(_) => "number",
+        Kind::Static(_) | Kind::Text(_) => "string",
+        Kind::Array(_) => "array",
+        Kind::Object(_) => "object",
+        Kind::Promise(_) => "promise",
+        Kind::Map(_) => "Map",
+        Kind::Set(_) => "Set",
+        Kind::RegExp(_) => "RegExp",
+        Kind::Date(_) => "Date",
+        Kind::Url(_) => "URL",
+        Kind::UrlSearchParams(_) => "URLSearchParams",
+        Kind::Uint8Array(_) => "Uint8Array",
+        _ => "value",
     }
 }
 

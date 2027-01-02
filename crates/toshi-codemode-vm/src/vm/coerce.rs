@@ -144,7 +144,7 @@ impl Vm {
         out.push_str(msg_s);
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
     }
-    fn scalar_at(&mut self, v: Value, depth: usize) -> Exec<Value> {
+    pub(super) fn scalar_at(&mut self, v: Value, depth: usize) -> Exec<Value> {
         let s = match v.kind {
             Kind::Text(_) | Kind::Static(_) => return Ok(v),
             Kind::Number(n) => {

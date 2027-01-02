@@ -16,6 +16,8 @@ pub(super) struct Bridge {
     pub now: u64,
     pub pending: Option<StepResult>,
     pub cancelled: Vec<CallId>,
+    pub call_sites: Vec<(CallId, String)>,
+    pub suspensions: usize,
     pub quiesce: u64,
 }
 impl Default for Bridge {
@@ -29,6 +31,8 @@ impl Default for Bridge {
             now: 0,
             pending: None,
             cancelled: Vec::new(),
+            call_sites: Vec::new(),
+            suspensions: 0,
             quiesce: 250,
         }
     }
@@ -105,7 +109,7 @@ impl Vm {
             Native::Tool(id)
         })))
     }
-    pub(super) fn dispatch_tool(&mut self, path: Id, args: Value) -> Exec<Value> {
+    pub(super) fn dispatch_tool(&mut self, chunk: &Chunk, path: Id, args: Value) -> Exec<Value> {
         let (args, label) = self.tool_args_json(args)?;
         let name = self.heap.text(Value::new(Kind::Text(path)))?;
         let mut found = None;
@@ -148,17 +152,40 @@ impl Vm {
         };
         self.bytes.try_alloc(reserve)?;
         self.bridge.reserved = self.bridge.reserved.saturating_add(reserve);
-        let call = self.nursery.try_register(
+        let call_site = self.capture_call_site(chunk)?;
+        let site_cap = call_site.capacity();
+        if let Err(err) = self.bytes.grow_vec(&mut self.bridge.call_sites, 1) {
+            self.bytes.release(site_cap);
+            return Err(err);
+        }
+        let name = self.heap.text(Value::new(Kind::Text(path)))?;
+        let call = match self.nursery.try_register(
             name,
             args,
             label,
             effect,
             &mut self.bytes,
             &mut self.fuel,
-        )?;
-        let id = self.promise()?;
+        ) {
+            Ok(call) => call,
+            Err(err) => {
+                self.bytes.release(site_cap);
+                return Err(err);
+            }
+        };
+        let id = match self.promise() {
+            Ok(id) => id,
+            Err(err) => {
+                self.bytes.release(site_cap);
+                return Err(err);
+            }
+        };
         self.state_mut(id)?.host = Some(call);
-        self.bytes.push(&mut self.heap.tasks.calls, (call, id))?;
+        if let Err(err) = self.bytes.push(&mut self.heap.tasks.calls, (call, id)) {
+            self.bytes.release(site_cap);
+            return Err(err);
+        }
+        self.bridge.call_sites.push((call, call_site));
         Ok(Value::new(Kind::Promise(id)))
     }
     // During shutdown the executor only owes the nursery an acknowledgement.
@@ -221,6 +248,7 @@ impl Vm {
         #[cfg(not(feature = "snapshots"))]
         prepared?;
         self.heap.tasks.calls.swap_remove(pos);
+        self.drop_call_site(id);
         self.session.has_read_secret |= reply.value.label.is_secret();
         #[cfg(feature = "snapshots")]
         if let Some(event) = event {
@@ -281,7 +309,7 @@ impl Vm {
 
     /// Reject a pending call with a catchable ToolError.
     pub fn reject(&mut self, id: CallId, kind: &str, message: &str) -> Exec {
-        self.reject_with_detail(id, kind, message, None, None)
+        self.reject_with_detail_labeled(id, kind, message, None, None, Label::TRUSTED_LOCAL)
     }
 
     /// Reject a pending call with optional meter and step names. Without a
@@ -294,12 +322,27 @@ impl Vm {
         meter: Option<&str>,
         step: Option<&str>,
     ) -> Exec {
+        self.reject_with_detail_labeled(id, kind, message, meter, step, Label::TRUSTED_LOCAL)
+    }
+
+    /// Reject a pending call with optional meter and step names and a provenance
+    /// label attached to the constructed `ToolError` and its fields. Secret
+    /// labels latch [`Self::has_read_secret`] even if the guest catches the error.
+    pub fn reject_with_detail_labeled(
+        &mut self,
+        id: CallId,
+        kind: &str,
+        message: &str,
+        meter: Option<&str>,
+        step: Option<&str>,
+        label: Label,
+    ) -> Exec {
         let Some(target) = self.delivery(id, false)? else {
             return Ok(());
         };
-        let v = self.tool_error(id, kind, message, step)?;
+        let v = self.tool_error(id, kind, message, step, label)?;
         if let Some(name) = meter {
-            let value = self.text(name)?;
+            let value = self.text(name)?.tagged(label);
             self.set(v, Value::new(Kind::Static("meter")), value)?;
         }
         #[cfg(feature = "snapshots")]
@@ -317,7 +360,7 @@ impl Vm {
                 error,
                 meter,
                 tool_step,
-                label: Label::TRUSTED_LOCAL,
+                label,
             })
         } else {
             None
@@ -331,20 +374,43 @@ impl Vm {
         )
     }
 
+    fn take_call_site(&mut self, id: CallId) -> Option<String> {
+        let pos = self.bridge.call_sites.iter().position(|(c, _)| *c == id)?;
+        Some(self.bridge.call_sites.swap_remove(pos).1)
+    }
+
+    fn drop_call_site(&mut self, id: CallId) {
+        if let Some(site) = self.take_call_site(id) {
+            self.bytes.release(site.capacity());
+        }
+    }
+
     fn tool_error(
         &mut self,
         id: CallId,
         kind: &str,
         message: &str,
         step: Option<&str>,
+        label: Label,
     ) -> Exec<Value> {
-        let msg = self.text(message)?;
-        let v = self.make_tagged_error(None, "ToolError", msg, Some(id))?;
-        let reason = self.text(kind)?;
+        let msg = self.text(message)?.tagged(label);
+        let call_site = self.take_call_site(id);
+        let v = self.make_tagged_error_with_site(
+            None,
+            "ToolError",
+            msg,
+            Some(id),
+            call_site.as_deref().filter(|s| !s.is_empty()),
+        );
+        if let Some(site) = call_site {
+            self.bytes.release(site.capacity());
+        }
+        let v = v?;
+        let reason = self.text(kind)?.tagged(label);
         self.set(v, Value::new(Kind::Static("kind")), reason)?;
         let step_value = match step {
-            Some(name) => self.text(name)?,
-            None => Value::number(id.0 as f64),
+            Some(name) => self.text(name)?.tagged(label),
+            None => Value::number(id.0 as f64).tagged(label),
         };
         self.set(v, Value::new(Kind::Static("step")), step_value)?;
         Ok(v)
@@ -387,7 +453,14 @@ impl Vm {
                 self.nursery.disposition(id),
                 Some(CallDisposition::Cancelled | CallDisposition::NeverDispatched)
             ) {
-                let error = self.tool_error(id, "cancelled", "call cancelled", None)?;
+                let error = self.tool_error(
+                    id,
+                    "cancelled",
+                    "call cancelled",
+                    None,
+                    Label::TRUSTED_LOCAL,
+                )?;
+                self.drop_call_site(id);
                 self.state_mut(promise)?.observed = true;
                 self.resolve(promise, Reply::err(error))?;
                 self.heap.tasks.calls.swap_remove(pos);
@@ -406,6 +479,25 @@ impl Vm {
                 "deadlock: pending promise has no active host calls",
             ));
             return self.failure(chunk, reason);
+        }
+        let has_work = !wait.draining.is_empty()
+            || !self.bridge.cancelled.is_empty()
+            || self.nursery.has_queued_calls(&mut self.fuel)?;
+        if has_work {
+            let next = self.bridge.suspensions.saturating_add(1);
+            if let Some(limit) = self.config.max_suspensions
+                && next > limit
+            {
+                self.bytes
+                    .release(wait.draining.capacity() * size_of::<CallId>());
+                self.bytes
+                    .release(wait.to_cancel.capacity() * size_of::<CallId>());
+                return Err(VmError::Runtime(RuntimeError::new(
+                    "SuspensionLimitExceeded",
+                    format!("maximum host suspensions {limit} exceeded"),
+                )));
+            }
+            self.bridge.suspensions = next;
         }
         wait.to_dispatch = self
             .nursery

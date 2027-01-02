@@ -16,16 +16,16 @@ When a host provides `CompileOptions::known_tools`, compilation validates static
 
 - **Declarations & scopes:** `const`, `let`, `var`, block scoping, per-iteration `for (let ...)` closure capture, object and array destructuring (defaults and rest `...`), spread (`...arr`, `{ ...obj }`).
 - **Functions & async:** function declarations and expressions, arrow functions, closures/upvalues, default and rest parameters, `async` functions, `await`, top-level `return`.
-- **Control flow:** `if`/`else`, ternary `?:`, `for`, `for..of`, `while`, `do..while`, `break`/`continue` (including labeled loops), `try`/`catch`/`finally`, `throw`.
+- **Control flow:** `if`/`else`, ternary `?:`, `switch`/`case`/`default`, `for`, `for..in`, `for..of`, `while`, `do..while`, `break`/`continue` (including labeled loops), `try`/`catch`/`finally`, `throw`.
 - **Operators:** arithmetic, bitwise, logical (`&&`, `||`, `??`, `&&=`, `||=`, `??=`), optional chaining (`?.`, `?.()`, `?.[i]`), strict and loose equality (`===`, `!==`, `==`, `!=`), `typeof`, `in`, `instanceof`, unary operators, template literals.
 
 ## Frozen Standard Builtins
 
-Builtins are implemented in Rust and frozen — global and prototype tables cannot be mutated by guest scripts, preventing prototype pollution.
+Intrinsic constructors, namespaces, and prototype tables are implemented in Rust and frozen — they cannot be mutated by guest scripts, preventing prototype pollution. By contrast, `globalThis` itself is a mutable per-run object holding run-scoped globals (host-injected bindings and properties assigned by the script).
 
 | Namespace / Type | Supported APIs |
 | --- | --- |
-| `Object` | `assign`, `create`, `entries`, `fromEntries`, `getOwnPropertyDescriptor`, `groupBy`, `hasOwn`, `hasOwnProperty`, `is`, `keys`, `values` |
+| `Object` | `assign`, `create`, `entries`, `fromEntries`, `getOwnPropertyDescriptor`, `getOwnPropertyNames`, `groupBy`, `hasOwn`, `hasOwnProperty`, `is`, `keys`, `values` |
 | `Reflect` | `ownKeys` |
 | `Array` | `from`, `isArray`, `of`, `at`, `concat`, `copyWithin`, `entries`, `every`, `fill`, `filter`, `find`, `findIndex`, `findLast`, `findLastIndex`, `flat`, `flatMap`, `forEach`, `includes`, `indexOf`, `join`, `keys`, `lastIndexOf`, `map`, `pop`, `push`, `reduce`, `reduceRight`, `reverse`, `shift`, `slice`, `some`, `sort`, `splice`, `toReversed`, `toSorted`, `toSpliced`, `unshift`, `values`, `with` |
 | `String` | `fromCharCode`, `fromCodePoint`, `raw`, `at`, `charAt`, `charCodeAt`, `codePointAt`, `endsWith`, `includes`, `indexOf`, `lastIndexOf`, `match`, `matchAll`, `padEnd`, `padStart`, `repeat`, `replace`, `replaceAll`, `search`, `slice`, `split`, `startsWith`, `substring`, `toLowerCase`, `toUpperCase`, `trim`, `trimEnd`, `trimStart` |
@@ -34,13 +34,13 @@ Builtins are implemented in Rust and frozen — global and prototype tables cann
 | `Date` | `now` (host clock / replay journal), `parse`, `UTC`, `getTime`, `getTimezoneOffset`, `getUTC*`, `toISOString`, `toJSON`, `toString`, `toUTCString`, `valueOf` |
 | `JSON` | `parse`, `stringify` (cycle-safe, fuel- and byte-budgeted) |
 | `RegExp` | Literals and `new RegExp(pattern, flags)` with `g`, `i`, `m`, `s`, `u`, `y`; named capture groups; `.test`, `.exec`, `.source`, `.flags`. Uses BurntSushi `regex` by default; bounded lookaround requires the `lookaround-regex` feature. |
-| `Promise` | `new Promise`, `resolve`, `reject`, `all`, `allSettled`, `race`, `any`, `.then`, `.catch`, `.finally` |
+| `Promise` | `new Promise`, `resolve`, `reject`, `withResolvers`, `all`, `allSettled`, `race`, `any`, `.then`, `.catch`, `.finally` |
 | `Map` / `Set` | `Map`: `get`, `set`, `has`, `delete`, `clear`, `keys`, `values`, `entries`, `forEach`. `Set`: `add`, `has`, `delete`, `clear`, `keys`, `values`, `entries`, `forEach`, `union`, `intersection`, `difference`, `symmetricDifference`, `isSubsetOf`, `isSupersetOf`, `isDisjointFrom`. |
 | `Uint8Array` | Byte-budgeted typed byte arrays with `length`, `byteLength`, `byteOffset`, `slice`, `subarray`, `fill`, `set`, indexing, and iteration. |
 | `URL` / `URLSearchParams` | `URL.canParse`, `toJSON`, `toString`; `URLSearchParams`: `append`, `delete`, `entries`, `forEach`, `get`, `getAll`, `has`, `keys`, `set`, `sort`, `toString`, `values`. |
 | Encoding & cloning | `TextEncoder`, `TextDecoder`, `encodeURI`, `decodeURI`, `encodeURIComponent`, `decodeURIComponent`, `atob`, `btoa`, `structuredClone` (iterative and byte-budgeted). |
-| Errors & diagnostics | `Error`, `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`, host `ToolError` (non-enumerable `.stack`, `.kind`, `.message`, `.step`), `console.{log,info,warn,error}`. |
-| Host & session globals | Isolated per-run `globalThis`, persistent JSON `state` (with per-key provenance labels), `codemode.define(name, fn)` for persistent helper functions, and `tools.*` / `tools.mcp.*` bridges. |
+| Errors & diagnostics | `Error`, `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`, `URIError`, `AggregateError`, host `ToolError` (`stack` is a special non-enumerable property that is readable, writable, and deletable, while `name`, `message`, `kind`, `step`, and optional `meter` are ordinary own enumerable properties), `console.{log,info,warn,error}`. |
+| Host & session globals | Mutable, isolated per-run `globalThis` (separate from frozen intrinsics), persistent JSON `state` (with per-key provenance labels), `codemode.define(name, fn)` for persistent helper functions, and `tools.*` / `tools.mcp.*` bridges. |
 
 ## Byte arrays and strings
 
