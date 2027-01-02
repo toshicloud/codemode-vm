@@ -308,6 +308,107 @@ fn uint8array_construct_index_methods_and_for_of() {
 }
 
 #[test]
+fn uint8array_subarray_shares_bytes_but_slice_copies() {
+    let out = run(
+        r#"
+        const a = new Uint8Array([1, 2, 3]);
+        const b = a.subarray(1);
+        b[0] = 42;
+        const observed = [a[1], b[0], b.byteOffset];
+        const copy = b.slice();
+        a[2] = 99;
+        copy[0] = 7;
+        return [observed, Array.from(b), Array.from(copy), copy.byteOffset, b !== a];
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(out, json!([[42, 42, 1], [42, 99], [7, 3], 0, true]));
+}
+
+#[test]
+fn uint8array_nested_views_bound_reads_writes_and_empty_offsets() {
+    let out = run(
+        r#"
+        const a = new Uint8Array([0, 1, 2, 3, 4, 5]);
+        const b = a.subarray(1, -1).subarray(-3, 99);
+        b.fill(65);
+        b.set([66], 1);
+        b.set(new Uint8Array([0, 67]).subarray(1), 2);
+        b[3] = 99;
+        let error = "";
+        try { b.set(a.subarray(0, 2), 2); } catch (e) { error = e.name; }
+        const empty = b.subarray(2, 1);
+        empty.fill(88);
+        return [Array.from(a), b.byteOffset, b.byteLength, b[3] === undefined,
+                new TextDecoder().decode(b), String(b), b, error,
+                empty.byteOffset, empty.length, b.subarray(99).byteOffset,
+                b.subarray(-0.5).length];
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!([
+            [0, 1, 65, 66, 67, 5], 2, 3, true, "ABC", "65,66,67",
+            {"0":65,"1":66,"2":67}, "RangeError", 4, 0, 5, 3
+        ])
+    );
+}
+
+#[test]
+fn uint8array_overlapping_set_uses_absolute_view_ranges() {
+    let out = run(
+        r#"
+        const a = new Uint8Array([0, 1, 2, 3, 4, 5, 6]);
+        const b = a.subarray(1, -1);
+        const left = b.subarray(0, 4);
+        const right = b.subarray(1);
+        b.set(left, 1);
+        const shifted = Array.from(a);
+        left.set(right);
+        return [shifted, Array.from(a)];
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(out, json!([[0, 1, 1, 2, 3, 4, 6], [0, 1, 2, 3, 4, 4, 6]]));
+}
+
+#[test]
+fn uint8array_views_retain_one_charged_buffer_across_collections() {
+    let config = VmConfig {
+        max_heap_bytes: 1024 * 1024,
+        ..VmConfig::default()
+    };
+    let out = run(
+        r#"
+        function make() {
+            const a = new Uint8Array(640 * 1024);
+            a[2] = 42;
+            return a.subarray(1).subarray(1);
+        }
+        const view = make();
+        view.set(view.subarray(0, -1), 1);
+        for (let i = 0; i < 80; i++) {
+            const temporary = new Uint8Array(32 * 1024).subarray(1);
+            temporary[1] = i;
+        }
+        return [view.byteOffset, view[0], view[1]];
+        "#,
+        config.clone(),
+    )
+    .unwrap();
+    assert_eq!(out, json!([2, 42, 42]));
+    let copy = run(
+        "const a = new Uint8Array(640 * 1024); return a.subarray(1).slice().length;",
+        config,
+    );
+    assert!(matches!(copy, Err(VmError::OutOfMemory { .. })));
+}
+
+#[test]
 fn uint8array_oversized_fails_oom_immediately() {
     let start = std::time::Instant::now();
     let err = run("return new Uint8Array(256 << 20).length;", VmConfig::default());

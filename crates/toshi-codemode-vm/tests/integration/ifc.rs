@@ -156,6 +156,33 @@ fn byte_provenance_follows_aliases_copies_and_overwrites() {
 }
 
 #[test]
+fn byte_view_provenance_follows_writes_across_existing_aliases() {
+    for write in [
+        "a[2] = x",
+        "v[0] = x",
+        "v.fill(x)",
+        "v.set([x])",
+        "v.set(new Uint8Array([x]))",
+    ] {
+        flows(
+            &format!(
+                "const a=new Uint8Array(3);const b=a.subarray(1);const v=b.subarray(1);{write};"
+            ),
+            &[
+                ("a[2]", json!(7)),
+                ("b[1]", json!(7)),
+                ("v.slice()[0]", json!(7)),
+                ("v.byteOffset", json!(2)),
+            ],
+        );
+    }
+    flows(
+        "const a=new Uint8Array(8);const v=a.subarray(Number(x));v.fill(1);",
+        &[("a[7]", json!(1))],
+    );
+}
+
+#[test]
 fn callbacks_preserve_sources_predicates_and_misses() {
     for label in LABELS {
         let body = "return [x,1].map(v=>v)[1]";

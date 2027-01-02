@@ -44,7 +44,7 @@ Builtins are implemented in Rust and frozen — global and prototype tables cann
 
 ## Byte arrays and strings
 
-`Uint8Array.prototype.subarray` returns a bounded copy, not a shared view. Each array owns its storage under `ByteBudget`, so writes to one array do not affect the other and `byteOffset` stays `0`.
+`Uint8Array.prototype.subarray` returns a bounded view of the same bytes. Writes are visible through overlapping views, and `byteOffset` is relative to the original buffer. `ByteBudget` charges the buffer once while any view is live. `slice` makes an independent copy with `byteOffset` `0`.
 
 The VM stores strings as valid UTF-8. Isolated UTF-16 surrogates produced by string operations become `U+FFFD` (the replacement character). Lengths and indices use UTF-16 code units, but repeated searches after an empty regex or string match advance by one Unicode scalar, never splitting an astral character's surrogate pair.
 
