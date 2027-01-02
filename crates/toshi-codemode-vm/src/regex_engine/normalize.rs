@@ -66,6 +66,7 @@ fn quantifier_len(raw: &[u8]) -> Option<usize> {
 
 /// Translates JS constructs that Rust's `regex` syntax rejects:
 /// - non-Unicode Annex B literal braces outside character classes
+/// - non-Unicode identity escapes and control characters
 /// - `[]` (empty class, matches nothing) -> `[^\s\S]`
 /// - `[^]` (empty negated class, matches any char incl. `\n`) -> `[\s\S]`
 /// - unescaped `[` inside `[...]` -> `\[` (JS non-`/v` treats it as literal `[`)
@@ -82,6 +83,7 @@ pub(crate) fn normalize_js_pattern<'a>(
     let mut escaped = false;
     let mut class = false;
     let mut lookaround = false;
+    let mut named_capture = false;
     for (i, b) in pattern.bytes().enumerate() {
         if escaped {
             // The parser also accepts non-JS anchors. Identity escapes must
@@ -97,8 +99,10 @@ pub(crate) fn normalize_js_pattern<'a>(
             b'[' => class = true,
             b']' => class = false,
             b'(' if !class => {
+                let suffix = &pattern.as_bytes()[i + 1..];
+                named_capture |= matches!(suffix, [b'?', b'<', c, ..] if !matches!(c, b'=' | b'!'));
                 lookaround |= matches!(
-                    &pattern.as_bytes()[i + 1..],
+                    suffix,
                     [b'?', b'=' | b'!', ..] | [b'?', b'<', b'=' | b'!', ..]
                 );
                 depth += 1;
@@ -153,6 +157,22 @@ pub(crate) fn normalize_js_pattern<'a>(
                     std::str::from_utf8(&hex).ok()
                 }
                 Some(b'0') if !raw.get(i + 2).is_some_and(u8::is_ascii_digit) => Some(r"\x00"),
+                Some(b'c') => match raw.get(i + 2) {
+                    Some(&ch)
+                        if ch.is_ascii_alphabetic()
+                            || (!unicode && in_class && (ch.is_ascii_digit() || ch == b'_')) =>
+                    {
+                        let control = ch & 31;
+                        hex[5] = b'0' + (control >> 4);
+                        hex[6] = b"0123456789abcdef"[usize::from(control & 15)];
+                        width = 3;
+                        std::str::from_utf8(&hex).ok()
+                    }
+                    // A malformed legacy control escape retains the backslash.
+                    _ if !unicode => Some(r"\\c"),
+                    _ => None,
+                },
+                Some(b'v') => Some(r"\x0B"),
                 // In JS, /u alone doesn't expand word characters or digits to Unicode.
                 Some(b'd') => Some(if in_class { "0-9" } else { "[0-9]" }),
                 Some(b'w') => Some(if in_class {
@@ -164,15 +184,24 @@ pub(crate) fn normalize_js_pattern<'a>(
                 Some(b'W') => Some("[^A-Za-z0-9_]"),
                 Some(b'b') if in_class => Some(r"\x08"),
                 Some(b'B') if in_class && !unicode => Some("B"),
-                // In non-Unicode JS these are literals, not Rust's anchors,
-                // directional word boundaries or bell character.
-                Some(b'A' | b'z' | b'Z' | b'<' | b'>' | b'a') if !unicode => {
-                    Some(&pattern[i + 1..i + 2])
-                }
                 // Only disable Unicode for the assertion. The lookaround
                 // backend lowers its boundaries separately, after validation.
                 Some(b'b') if !lookaround => Some(r"(?-u:\b)"),
                 Some(b'B') if !lookaround => Some(r"(?-u:\B)"),
+                Some(b'b' | b'B' | b'f' | b'n' | b'r' | b's' | b'S' | b't') => None,
+                Some(b'x')
+                    if raw
+                        .get(i + 2..i + 4)
+                        .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)) =>
+                {
+                    None
+                }
+                Some(b'k') if named_capture => None,
+                // After JS validation, remaining legacy letter escapes are
+                // literals, even if a backend gives them a special meaning.
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'<' | b'>') if !unicode => {
+                    Some(&pattern[i + 1..i + 2])
+                }
                 _ => None,
             };
             if let Some(replacement) = replacement {

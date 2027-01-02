@@ -1,7 +1,10 @@
 //! Test262 conformance suites using an external tc39/test262 checkout.
 //! Tested at 2d7b22ad527737bf5017469aacffb5fa7ba19c60:
 //!   TEST262_DIR=/path/to/test262 cargo test -p toshi-codemode-vm-conformance test262 -- --ignored --nocapture
-//! Optionally set TEST262_REPORT_OUT=/path/to/report.md (or .json) to save the full breakdown.
+//! Optionally set:
+//!   TEST262_REPORT_OUT=/path/to/report.md (or .json) to save the full breakdown.
+//!   TEST262_BASELINE=/path/to/baseline.json to override the committed baseline path.
+//!   TEST262_WRITE_BASELINE=1 to write/refresh the baseline file from this run.
 
 use std::{
     env, fs,
@@ -12,8 +15,8 @@ use std::{
 use toshi_codemode_vm::CompileOptions;
 
 use super::test262_harness::{
-    Frontmatter, SuiteSummary, build_source, normalize_error, parse_frontmatter, should_skip,
-    write_report,
+    Frontmatter, SuiteSummary, build_source, compare_baseline, normalize_error,
+    parse_frontmatter, read_baseline, should_skip, write_baseline, write_report,
 };
 
 const GROUPS: &[&str] = &[
@@ -309,7 +312,7 @@ fn full_supported_es2025_suite() -> Result<(), Box<dyn std::error::Error>> {
     for (label, dir_path) in dirs {
         let mut files = Vec::new();
         collect_js_files(&dir_path, &mut files)?;
-        let stats = summary.dirs.entry(label).or_default();
+        summary.dirs.entry(label.clone()).or_default();
 
         for path in files {
             let mut source = String::new();
@@ -318,37 +321,34 @@ fn full_supported_es2025_suite() -> Result<(), Box<dyn std::error::Error>> {
                 .read_to_string(&mut source)
                 .is_err()
             {
-                stats.skipped += 1;
+                summary.dirs.entry(label.clone()).or_default().skipped += 1;
                 *summary.skip_reasons.entry("non-utf8".into()).or_default() += 1;
                 continue;
             }
             if source.len() as u64 > MAX_FILE_BYTES {
-                stats.skipped += 1;
+                summary.dirs.entry(label.clone()).or_default().skipped += 1;
                 *summary.skip_reasons.entry("file > 128KiB".into()).or_default() += 1;
                 continue;
             }
             let Some((meta, body)) = parse_frontmatter(&source) else {
-                stats.skipped += 1;
+                summary.dirs.entry(label.clone()).or_default().skipped += 1;
                 *summary.skip_reasons.entry("missing frontmatter".into()).or_default() += 1;
                 continue;
             };
             let rel = path
                 .strip_prefix(&test_root)
                 .unwrap_or(&path)
-                .to_string_lossy();
+                .to_string_lossy()
+                .replace('\\', "/");
             if let Some(reason) = should_skip(&meta, body, &rel) {
-                stats.skipped += 1;
+                summary.dirs.entry(label.clone()).or_default().skipped += 1;
                 *summary.skip_reasons.entry(reason.into()).or_default() += 1;
                 continue;
             }
 
             match run_suite_case(&meta, body) {
-                Ok(()) => stats.record_pass(),
-                Err(err) => {
-                    let cat = normalize_error(&err);
-                    *summary.global_failures.entry(cat.clone()).or_default() += 1;
-                    stats.record_fail(cat);
-                }
+                Ok(()) => summary.record_pass(&label, rel),
+                Err(err) => summary.record_fail(&label, normalize_error(&err)),
             }
         }
     }
@@ -364,6 +364,38 @@ fn full_supported_es2025_suite() -> Result<(), Box<dyn std::error::Error>> {
     let (selected, _passed, _failed, _skipped) = summary.totals();
     if selected == 0 {
         return Err(io::Error::other("no Test262 tests were selected").into());
+    }
+
+    let default_baseline = Path::new(env!("CARGO_MANIFEST_DIR")).join("test262-baseline.json");
+    let baseline_path = env::var("TEST262_BASELINE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map_or(default_baseline, PathBuf::from);
+    let write_mode = env::var("TEST262_WRITE_BASELINE").is_ok_and(|v| v == "1" || v == "true");
+
+    if write_mode {
+        write_baseline(&baseline_path, &summary)?;
+        eprintln!(
+            "Wrote Test262 baseline to {} ({} passing tests)",
+            baseline_path.display(),
+            summary.passed_tests.len()
+        );
+    } else if baseline_path.exists() {
+        let baseline = read_baseline(&baseline_path).map_err(io::Error::other)?;
+        let diff = compare_baseline(&baseline, &summary);
+        if !diff.newly_passed_tests.is_empty() {
+            eprintln!(
+                "Test262 ratchet: {} newly passing tests (refresh with TEST262_WRITE_BASELINE=1)",
+                diff.newly_passed_tests.len()
+            );
+        }
+        if diff.is_regression() {
+            return Err(io::Error::other(diff.format_report()).into());
+        }
+        eprintln!(
+            "Test262 ratchet check PASSED (baseline: {}, current: {})",
+            diff.baseline_passed, diff.current_passed
+        );
     }
     Ok(())
 }

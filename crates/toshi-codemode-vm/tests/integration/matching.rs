@@ -18,6 +18,28 @@ fn run(src: &str) -> Value {
 }
 
 #[test]
+fn annex_b_letter_escapes_in_literals_classes_and_constructors() {
+    assert_eq!(
+        run(r#"
+        let strict;
+        try { new RegExp("\\q", "u") } catch (e) { strict = e.name }
+        return [/\q/.test("q"), /\j/.test("j"), /[\q]/.test("q"),
+                new RegExp("\\y\\o\\e").test("yoe"), /\q/.source, strict];
+        "#),
+        json!([true, true, true, true, r"\q", "SyntaxError"])
+    );
+}
+
+#[cfg(feature = "lookaround-regex")]
+#[test]
+fn lookahead_accepts_legacy_identity_escapes() {
+    assert_eq!(
+        run(r#"return [/(?=\q)q/.test("q"), /(?=[\j])\j/.test("j")]"#),
+        json!([true, true])
+    );
+}
+
+#[test]
 fn annex_b_literal_braces_leave_quantifiers_classes_and_unicode_alone() {
     assert_eq!(
         run(r#"

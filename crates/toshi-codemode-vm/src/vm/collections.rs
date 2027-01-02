@@ -78,7 +78,6 @@ enum View {
     Keys,
     Values,
     Entries,
-    Callbacks,
 }
 
 impl Vm {
@@ -195,6 +194,7 @@ impl Vm {
                         self.invalidate_keys(data.id)?;
                         data.items_mut(self)?.drain(i..i + data.width);
                         self.heap.join_label(data.id, label)?;
+                        self.collection_mutated(data.id, Some(i / data.width));
                     }
                 } else {
                     label = label.join(self.heap.label(receiver)?);
@@ -208,6 +208,7 @@ impl Vm {
                 self.fuel.consume(self.heap.array(data.id)?.len() as u64)?;
                 self.invalidate_keys(data.id)?;
                 data.items_mut(self)?.clear();
+                self.collection_mutated(data.id, None);
                 Ok(Value::UNDEFINED)
             }
             "Map.keys" => self.collection_view(receiver, View::Keys),
@@ -270,10 +271,25 @@ impl Vm {
         self.collection_view(obj, view)?.id().ok_or_else(invalid)
     }
 
-    pub(super) fn collection_callbacks(&mut self, obj: Value) -> Exec<Id> {
-        self.collection_view(obj, View::Callbacks)?
-            .id()
-            .ok_or_else(invalid)
+    pub(super) fn collection_callback_args(
+        &mut self,
+        obj: Value,
+        index: usize,
+    ) -> Exec<Option<Value>> {
+        let data = Storage::of(obj)?;
+        if index >= data.len(self)? {
+            return Ok(None);
+        }
+        self.fuel.consume(1)?;
+        let slot = index * data.width;
+        let label = obj.label.join(data.entry_label(self, slot)?);
+        let key = data.slot(self, slot)?.tagged(label);
+        let value = data.slot(self, slot + data.width - 1)?.tagged(label);
+        let args = self.array()?;
+        self.append(args, value)?;
+        self.append(args, key)?;
+        self.append(args, obj)?;
+        Ok(Some(args))
     }
 
     fn collection_view(&mut self, obj: Value, view: View) -> Exec<Value> {
@@ -292,13 +308,6 @@ impl Vm {
                     self.append(pair, key)?;
                     self.append(pair, value)?;
                     pair.tagged(label)
-                }
-                View::Callbacks => {
-                    let args = self.array()?;
-                    self.append(args, value)?;
-                    self.append(args, key)?;
-                    self.append(args, obj)?;
-                    args
                 }
             };
             self.append(out, item)?;

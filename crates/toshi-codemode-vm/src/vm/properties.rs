@@ -619,12 +619,12 @@ impl Vm {
             Native::Eval => Err(exception("TypeError", "invalid eval context")),
             Native::Builtin(name) => self.builtin_call(name, receiver, args),
             Native::PromiseMethod(method) => self.promise_call(chunk, method, receiver, args),
-            Native::PromiseResolve(id) => {
-                self.resolve_once(id, Reply::ok(first))?;
+            Native::PromiseResolve(id, token) => {
+                self.resolve_once(id, token, Reply::ok(first))?;
                 Ok(Value::UNDEFINED)
             }
-            Native::PromiseReject(id) => {
-                self.resolve_once(id, Reply::err(first))?;
+            Native::PromiseReject(id, token) => {
+                self.resolve_once(id, token, Reply::err(first))?;
                 Ok(Value::UNDEFINED)
             }
             Native::Tool(path) => self.dispatch_tool(path, first),

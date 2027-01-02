@@ -296,6 +296,14 @@ mod synchronous {
         optional_computed: "let i=0;null?.[++i];return i;" => 0;
         optional_call: "const a={};return a.f?.(missing)??5;" => 5;
         optional_method: "const a={x:3,f(){return this.x}};return a?.f?.();" => 3;
+        grouped_method: "const o={a:1,getA(){return this.a}};return [(o?.getA)(),((o?.getA))(),(o?.getA)?.()];" => [1,1,1];
+        grouped_nested_method: "const o={nested:{a:2,getA(){return this.a}}};return [(o?.nested?.getA)(),(o?.nested['getA'])()];" => [2,2];
+        grouped_asserted_method: "const o={a:3,getA(){return this.a}};return (o?.getA!!)();" => 3;
+        grouped_null_method: "try{(null?.getA)()}catch(e){return e.name}" => "TypeError";
+        grouped_undefined_method: "try{(undefined?.getA)()}catch(e){return e.name}" => "TypeError";
+        grouped_missing_method: "const o={};try{(o?.missing)()}catch(e){return e.name}" => "TypeError";
+        grouped_optional_call: "const o=null;return [1,(o?.getA)?.(missing)===undefined,2]" => [1,true,2];
+        grouped_optional_factory: "const o={};let n=0;try{(o.make?.().getA)(++n)}catch(e){return [e.name,n]}" => ["TypeError",1];
         string_index: "return ['hello'[1],'a😀'.length];" => ["e",3];
         interpolation: "let x=7;return `n=${x+1};${false}!`;" => "n=8;false!";
         array_conversion: "return ''+[1,[2,3],null];" => "1,2,3,";
@@ -514,6 +522,8 @@ mod arrays;
 mod callbacks;
 #[path = "integration/collections.rs"]
 mod collections;
+#[path = "integration/thenables_and_collections.rs"]
+mod thenables_and_collections;
 #[path = "integration/ifc.rs"]
 mod ifc;
 #[path = "integration/json.rs"]

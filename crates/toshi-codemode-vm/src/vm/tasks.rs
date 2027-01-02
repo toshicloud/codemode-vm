@@ -33,6 +33,12 @@ pub(super) enum Action {
         err: Value,
         finally: bool,
     },
+    Thenable {
+        out: Id,
+        value: Value,
+        then: Value,
+        token: u32,
+    },
     Member {
         out: Id,
         index: usize,
@@ -65,6 +71,12 @@ pub(crate) struct Tasks {
 }
 
 impl Tasks {
+    pub(super) fn reactions(&self) -> impl Iterator<Item = &Reaction> {
+        self.waiting
+            .iter()
+            .chain(self.ready[self.head..].iter().map(|x| &x.0))
+    }
+
     pub(super) fn trace(&self, heap: &mut Arena, fuel: &mut FuelBudget) -> Exec {
         for &(_, id) in &self.calls {
             fuel.consume(1)?;
@@ -74,11 +86,7 @@ impl Tasks {
             fuel.consume(1)?;
             heap.mark(Some(id))?;
         }
-        for r in self
-            .waiting
-            .iter()
-            .chain(self.ready.iter().skip(self.head).map(|x| &x.0))
-        {
+        for r in self.reactions() {
             fuel.consume(1)?;
             heap.mark(Some(r.source))?;
             match r.action {
@@ -91,6 +99,13 @@ impl Tasks {
                     heap.mark(Some(out))?;
                     heap.mark(ok.id())?;
                     heap.mark(err.id())?;
+                }
+                Action::Thenable {
+                    out, value, then, ..
+                } => {
+                    heap.mark(Some(out))?;
+                    heap.mark(value.id())?;
+                    heap.mark(then.id())?;
                 }
                 _ => {}
             }
@@ -195,14 +210,16 @@ impl Vm {
     }
     pub(super) fn finish_root(&mut self, reply: Reply) -> Exec {
         self.heap.tasks.idle = true;
-        if !reply.rejected
-            && let Kind::Promise(source) = reply.value.kind
-        {
-            self.subscribe(source, Action::Root)
-        } else {
-            self.heap.tasks.completed = Some(reply);
-            Ok(())
+        if !reply.rejected {
+            if let Kind::Promise(source) = reply.value.kind {
+                return self.subscribe(source, Action::Root);
+            }
+            if let Some(source) = self.thenable_promise(reply.value)? {
+                return self.subscribe(source, Action::Root);
+            }
         }
+        self.heap.tasks.completed = Some(reply);
+        Ok(())
     }
     pub(super) fn schedule(&mut self, chunk: &Chunk) -> Exec<Option<StepResult>> {
         let tasks = &mut self.heap.tasks;
@@ -223,7 +240,7 @@ impl Vm {
                 }
                 return self.failure(chunk, result.value).map(Some);
             }
-            return self.suspend_host().map(Some);
+            return self.suspend_host(chunk).map(Some);
         };
         tasks.head += 1;
         if tasks.head == tasks.ready.len() {
@@ -293,6 +310,12 @@ impl Vm {
                     self.resolve(out, reply)?;
                 }
             }
+            Action::Thenable {
+                out,
+                value,
+                then,
+                token,
+            } => self.run_thenable(chunk, out, value, then, token)?,
             Action::Forward(out, prior) => self.resolve(
                 out,
                 if reply.rejected {

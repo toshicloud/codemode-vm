@@ -13,8 +13,8 @@ pub(crate) enum Native {
     Prototype(&'static str),
     Promise,
     PromiseMethod(&'static str),
-    PromiseResolve(Id),
-    PromiseReject(Id),
+    PromiseResolve(Id, u32),
+    PromiseReject(Id, u32),
     Tools,
     Mcp,
     Server(Id),
@@ -92,8 +92,8 @@ impl Value {
             | Kind::Native(
                 Native::Tool(i)
                 | Native::Server(i)
-                | Native::PromiseResolve(i)
-                | Native::PromiseReject(i),
+                | Native::PromiseResolve(i, _)
+                | Native::PromiseReject(i, _),
             ) => Some(i),
             _ => None,
         }

@@ -347,7 +347,7 @@ impl Vm {
                 }
                 continue;
             }
-            if let Some(out) = self.frame.executor {
+            if let Some((out, _)) = self.frame.executor {
                 self.stack.truncate(self.frame.base);
                 self.restore_caller(Value::new(Kind::Promise(out)))?;
                 continue;

@@ -6,7 +6,7 @@ pub(super) struct Frame {
     pub pc: u32,
     pub driver: Option<Box<callbacks::Driver>>,
     pub output: Option<Id>,
-    pub executor: Option<Id>,
+    pub executor: Option<(Id, u32)>,
     pub callback: Option<(Id, Option<Reply>)>,
     pub env: Option<Id>,
     pub args: Option<Id>,
@@ -135,7 +135,7 @@ impl Frame {
         heap.mark(self.receiver.id())?;
         heap.mark(self.args)?;
         heap.mark(self.output)?;
-        heap.mark(self.executor)?;
+        heap.mark(self.executor.map(|(id, _)| id))?;
         if let Some((id, prior)) = self.callback {
             heap.mark(Some(id))?;
             heap.mark(prior.and_then(|r| r.value.id()))?;
@@ -277,12 +277,15 @@ impl Vm {
                     // handles its throw without unwinding the surrounding JS.
                     let out = self.promise()?;
                     let argv = self.array()?;
-                    for n in [Native::PromiseResolve(out), Native::PromiseReject(out)] {
+                    for n in [
+                        Native::PromiseResolve(out, 0),
+                        Native::PromiseReject(out, 0),
+                    ] {
                         self.append(argv, Value::new(Kind::Native(n)))?;
                     }
                     self.save_frame()?;
                     self.frame = Frame {
-                        executor: Some(out),
+                        executor: Some((out, 0)),
                         base: self.stack.len(),
                         ..Frame::default()
                     };
@@ -485,9 +488,9 @@ impl Vm {
                 Flow::Throw(v) => Reply::err(v),
                 _ => return Err(invalid()),
             };
-            if let Some(out) = self.frame.executor {
+            if let Some((out, token)) = self.frame.executor {
                 if reply.rejected {
-                    self.resolve_once(out, reply)?;
+                    self.resolve_once(out, token, reply)?;
                 }
                 self.stack.truncate(self.frame.base);
                 self.restore_caller(Value::new(Kind::Promise(out)))?;

@@ -2,13 +2,21 @@
 //! a FIFO job, even when its input is already settled.
 use super::tasks::{Action, Reaction, Reply};
 use super::*;
-use crate::CallId;
+use crate::{CallDisposition, CallId};
+
+enum CallRoots {
+    Promise(Id),
+    OtherConsumers(Id),
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Promise {
     pub(super) result: Option<Reply>,
     pub(super) observed: bool,
     resolving: bool,
+    // Active resolver-pair token and provenance for thenable assimilation.
+    token: u32,
+    pair_label: Label,
     pub(super) host: Option<CallId>,
     // A chain or aggregate keeps links to its dependencies until settlement
     // so shutdown can distinguish awaited calls from floating mutations.
@@ -21,6 +29,28 @@ pub(super) struct Group {
     values: Value,
     remaining: usize,
     method: &'static str,
+}
+
+fn callable(v: Value) -> bool {
+    matches!(v.kind, Kind::Function(_) | Kind::Native(_))
+}
+fn object_like(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Array(_)
+            | Kind::Object(_)
+            | Kind::Function(_)
+            | Kind::Promise(_)
+            | Kind::Host(_)
+            | Kind::Map(_)
+            | Kind::Set(_)
+            | Kind::RegExp(_)
+            | Kind::Date(_)
+            | Kind::Url(_)
+            | Kind::UrlSearchParams(_)
+            | Kind::Uint8Array(_)
+            | Kind::Native(_)
+    )
 }
 
 impl Promise {
@@ -63,31 +93,90 @@ impl Vm {
     }
     pub(super) fn observe(&mut self, id: Id) -> Exec {
         self.state_mut(id)?.observed = true;
-        self.visit_calls(id, |vm, call| vm.nursery.mark_awaited(call))
+        self.visit_calls(CallRoots::Promise(id), |vm, call| {
+            vm.nursery.mark_awaited(call)
+        })
     }
-    pub(super) fn visit_calls(
+    pub(super) fn unshared_calls(&mut self, out: Id, calls: &mut Vec<CallId>) -> Exec {
+        self.visit_calls(CallRoots::Promise(out), |vm, call| {
+            if matches!(
+                vm.nursery.disposition(call),
+                Some(CallDisposition::Queued | CallDisposition::InFlight)
+            ) {
+                vm.bytes.push(calls, call)?;
+            }
+            Ok(())
+        })?;
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.visit_calls(CallRoots::OtherConsumers(out), |vm, call| {
+            vm.fuel.consume(calls.len() as u64)?;
+            calls.retain(|&candidate| candidate != call);
+            Ok(())
+        })
+    }
+
+    fn visit_calls(&mut self, roots: CallRoots, f: impl FnMut(&mut Vm, CallId) -> Exec) -> Exec {
+        let mut work = Vec::new();
+        let result = self.walk_calls(roots, &mut work, f);
+        self.bytes.release(work.capacity() * size_of::<Id>());
+        result
+    }
+
+    fn walk_calls(
         &mut self,
-        id: Id,
+        roots: CallRoots,
+        work: &mut Vec<Id>,
         mut f: impl FnMut(&mut Vm, CallId) -> Exec,
     ) -> Exec {
-        let mut work = Vec::new();
-        self.bytes.push(&mut work, id)?;
+        // A consumer of the winning group needs its result, not its losers.
+        // Stop at that group even when reached through another promise.
+        let skip = match roots {
+            CallRoots::Promise(id) => {
+                self.bytes.push(work, id)?;
+                None
+            }
+            CallRoots::OtherConsumers(out) => {
+                for reaction in self.heap.tasks.reactions() {
+                    self.fuel.consume(1)?;
+                    if let Action::Member { out: group, .. } = reaction.action
+                        && (group == out || self.state_of(group)?.result.is_some())
+                    {
+                        continue;
+                    }
+                    self.bytes.push(work, reaction.source)?;
+                }
+                if let Some(reply) = self.heap.tasks.completed
+                    && let Kind::Promise(id) = reply.value.kind
+                {
+                    self.bytes.push(work, id)?;
+                }
+                Some(out)
+            }
+        };
         let mut i = 0;
         while let Some(&next) = work.get(i) {
             self.fuel.consume(1)?;
+            i += 1;
+            if Some(next) == skip {
+                continue;
+            }
             if let Some(call) = self.state_of(next)?.host {
                 f(self, call)?;
+            }
+            // Settled promises retain historical links, not live dependencies.
+            if self.state_of(next)?.result.is_some() {
+                continue;
             }
             for n in 0..self.state_of(next)?.sources.len() {
                 self.fuel.consume(work.len() as u64)?;
                 let dependency = *self.state_of(next)?.sources.get(n).ok_or_else(invalid)?;
                 if !work.contains(&dependency) {
-                    self.bytes.push(&mut work, dependency)?;
+                    self.bytes.push(work, dependency)?;
                 }
             }
-            i += 1;
         }
-        self.bytes.release(work.capacity() * size_of::<Id>());
         Ok(())
     }
     pub(super) fn subscribe(&mut self, id: Id, action: Action) -> Exec {
@@ -100,11 +189,20 @@ impl Vm {
         }
     }
     // Resolving with another pending promise also consumes the resolver pair.
-    pub(super) fn resolve_once(&mut self, id: Id, reply: Reply) -> Exec {
-        if self.state_of(id)?.resolving {
+    // A token distinguishes nested thenable jobs that adopt the same promise.
+    pub(super) fn resolve_once(&mut self, id: Id, token: u32, reply: Reply) -> Exec {
+        let state = self.state_of(id)?;
+        if state.resolving || state.token != token {
             return Ok(());
         }
+        let label = state.pair_label;
         self.state_mut(id)?.resolving = true;
+        let value = reply.value.tagged(label);
+        let reply = if reply.rejected {
+            Reply::err(value)
+        } else {
+            Reply::ok(value)
+        };
         self.resolve(id, reply)
     }
 
@@ -112,22 +210,114 @@ impl Vm {
         if self.state_of(id)?.result.is_some() {
             return Ok(());
         }
-        if !reply.rejected
-            && let Kind::Promise(source) = reply.value.kind
-        {
-            if source != id {
-                self.link(id, source)?;
-                return self.subscribe(source, Action::Forward(id, None));
+        if !reply.rejected {
+            match reply.value.kind {
+                Kind::Promise(source) => {
+                    if source == id {
+                        let label = self.state_of(id)?.pair_label.join(reply.value.label);
+                        let err = self.make_error(
+                            None,
+                            "TypeError",
+                            Value::new(Kind::Static("promise cannot resolve to itself")),
+                        )?;
+                        reply = Reply::err(err.tagged(label));
+                    } else {
+                        self.link(id, source)?;
+                        return self.subscribe(source, Action::Forward(id, None));
+                    }
+                }
+                kind if object_like(kind) => {
+                    match self.get(reply.value, Value::new(Kind::Static("then"))) {
+                        Ok(then) => {
+                            if callable(then) {
+                                let label = self
+                                    .state_of(id)?
+                                    .pair_label
+                                    .join(self.heap.label(reply.value)?)
+                                    .join(self.heap.label(then)?);
+                                let token = self.begin_thenable(id, label)?;
+                                let action = Action::Thenable {
+                                    out: id,
+                                    value: reply.value,
+                                    then,
+                                    token,
+                                };
+                                return self.enqueue(
+                                    Reaction { source: id, action },
+                                    Reply::ok(Value::UNDEFINED),
+                                );
+                            }
+                        }
+                        Err(VmError::Exception {
+                            kind,
+                            message,
+                            label,
+                        }) => {
+                            reply = Reply::err(self.exception_reason(kind, message, label)?);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => {}
             }
-            let err = self.make_error(
-                None,
-                "TypeError",
-                Value::new(Kind::Static("promise cannot resolve to itself")),
-            )?;
-            reply = Reply::err(err);
         }
         self.prepare_settlement(id, reply)?;
         self.commit_settlement(id, reply)
+    }
+    pub(super) fn thenable_promise(&mut self, v: Value) -> Exec<Option<Id>> {
+        if !object_like(v.kind) {
+            return Ok(None);
+        }
+        match self.get(v, Value::new(Kind::Static("then"))) {
+            Ok(then) if callable(then) => {
+                let id = self.promise()?;
+                let label = self.heap.label(v)?.join(self.heap.label(then)?);
+                let token = self.begin_thenable(id, label)?;
+                let action = Action::Thenable {
+                    out: id,
+                    value: v,
+                    then,
+                    token,
+                };
+                self.enqueue(Reaction { source: id, action }, Reply::ok(Value::UNDEFINED))?;
+                Ok(Some(id))
+            }
+            Ok(_) => Ok(None),
+            Err(VmError::Exception {
+                kind,
+                message,
+                label,
+            }) => {
+                let id = self.promise()?;
+                let reason = self.exception_reason(kind, message, label)?;
+                self.resolve(id, Reply::err(reason))?;
+                Ok(Some(id))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn begin_thenable(&mut self, id: Id, label: Label) -> Exec<u32> {
+        let state = self.state_mut(id)?;
+        state.token = state.token.wrapping_add(1);
+        state.resolving = false;
+        state.pair_label = label;
+        Ok(state.token)
+    }
+    fn exception_reason(
+        &mut self,
+        kind: &'static str,
+        message: std::borrow::Cow<'static, str>,
+        label: Label,
+    ) -> Exec<Value> {
+        let msg = match message {
+            std::borrow::Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
+            std::borrow::Cow::Owned(s) => {
+                self.fuel.consume(s.len() as u64)?;
+                self.bytes.try_alloc(s.capacity())?;
+                Value::new(Kind::Text(self.alloc(Cell::Text(s))?)).tagged(label)
+            }
+        };
+        self.make_error(None, kind, msg).map(|v| v.tagged(label))
     }
 
     // Pay for every queue update before publishing the result. A host call
@@ -185,6 +375,51 @@ impl Vm {
         self.resolve(id, Reply::ok(v))?;
         Ok(id)
     }
+    pub(super) fn run_thenable(
+        &mut self,
+        chunk: &Chunk,
+        out: Id,
+        value: Value,
+        then: Value,
+        token: u32,
+    ) -> Exec {
+        let label = self.state_of(out)?.pair_label;
+        self.frame = Frame {
+            executor: Some((out, token)),
+            base: self.stack.len(),
+            ..Default::default()
+        };
+        self.heap.tasks.idle = false;
+        let args = self.array()?;
+        self.append(
+            args,
+            Value::new(Kind::Native(Native::PromiseResolve(out, token))).tagged(label),
+        )?;
+        self.append(
+            args,
+            Value::new(Kind::Native(Native::PromiseReject(out, token))).tagged(label),
+        )?;
+        self.push(value)?;
+        self.push(then)?;
+        self.push(args)?;
+        if let Err(e) = self.call(chunk) {
+            if let VmError::Exception {
+                kind,
+                message,
+                label,
+            } = e
+            {
+                let reason = self.exception_value(chunk, kind, message, label)?;
+                self.stack.truncate(self.frame.base);
+                self.frame = Frame::default();
+                self.heap.tasks.idle = true;
+                self.resolve_once(out, token, Reply::err(reason))?;
+            } else {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn promise_call(
         &mut self,
         chunk: &Chunk,
@@ -203,8 +438,16 @@ impl Vm {
             "withResolvers" => {
                 let obj = self.object()?;
                 self.set(obj, Value::new(Kind::Static("promise")), Value::new(Kind::Promise(out)))?;
-                self.set(obj, Value::new(Kind::Static("resolve")), Value::new(Kind::Native(Native::PromiseResolve(out))))?;
-                self.set(obj, Value::new(Kind::Static("reject")), Value::new(Kind::Native(Native::PromiseReject(out))))?;
+                self.set(
+                    obj,
+                    Value::new(Kind::Static("resolve")),
+                    Value::new(Kind::Native(Native::PromiseResolve(out, 0))),
+                )?;
+                self.set(
+                    obj,
+                    Value::new(Kind::Static("reject")),
+                    Value::new(Kind::Native(Native::PromiseReject(out, 0))),
+                )?;
                 return Ok(obj);
             }
             "reject" => self.resolve(out, Reply::err(first))?,

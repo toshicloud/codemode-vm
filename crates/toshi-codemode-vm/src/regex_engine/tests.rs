@@ -4,6 +4,50 @@ use super::*;
 use crate::budget::{ByteBudget, FuelBudget};
 
 #[test]
+fn legacy_letter_escapes_are_literals_unless_js_assigns_a_meaning() -> Result<(), VmError> {
+    let engine = RegexEngine::default();
+    for ch in ('a'..='z').chain('A'..='Z') {
+        if "bBcdDfnrsStvwW".contains(ch) {
+            continue;
+        }
+        for pattern in [format!(r"\{ch}"), format!(r"[\{ch}]")] {
+            let re = engine.compile(&pattern, "")?;
+            assert!(re.is_match(&ch.to_string()), "{pattern}");
+            assert_eq!(re.source(), pattern);
+            assert!(engine.compile(&pattern, "u").is_err(), "{pattern}");
+        }
+    }
+    for (pattern, text) in [
+        (r"^\k<name>$", "k<name>"),
+        (r"^\c!$", r"\c!"),
+        (r"^[\c0][\c_]$", "\x10\x1f"),
+        (r"^\cA\cz\v\f\n\r\t$", "\x01\x1a\x0b\x0c\n\r\t"),
+        (r"^\x71\u006a$", "qj"),
+        (r"^\\q$", r"\q"),
+        (r"^\p{Letter}$", "p{Letter}"),
+    ] {
+        assert!(engine.compile(pattern, "")?.is_match(text), "{pattern}");
+    }
+    assert!(engine.compile(r"(?<name>a)\k<name>", "").is_err());
+    Ok(())
+}
+
+#[cfg(feature = "lookaround-regex")]
+#[test]
+fn lookaround_uses_normalized_legacy_escapes() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::default());
+    let re = RegexEngine::default().compile_budgeted(
+        r"(?=\q)\b[\q]\j\B\y\b",
+        "",
+        &mut bytes,
+        &mut fuel,
+    )?;
+    assert_eq!(bytes.used(), re.charged_bytes());
+    assert_eq!(re.search_at(" qjy", 0, &mut bytes, &mut fuel)?, Some(1..4));
+    Ok(())
+}
+
+#[test]
 fn js_boundaries_and_identity_escapes_use_js_character_rules() -> Result<(), VmError> {
     let engine = RegexEngine::default();
     for flags in ["", "u"] {

@@ -286,6 +286,9 @@ fn real_corpus_pure_js_differential() -> Result<(), Box<dyn std::error::Error>> 
     let mut node_ok_vm_err = 0usize;
     let mut node_err_vm_ok = 0usize;
     let mut mismatch_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mismatches: Vec<Value> = Vec::new();
+    let verbose = env::var("CORPUS_VERBOSE").is_ok_and(|v| v == "1" || v == "true");
+    let write_report = env::var("CORPUS_REPORT_OUT").ok();
 
     let opts = toshi_codemode_vm::CompileOptions {
         implicit_async_body: true,
@@ -293,7 +296,7 @@ fn real_corpus_pure_js_differential() -> Result<(), Box<dyn std::error::Error>> 
         ..toshi_codemode_vm::CompileOptions::default()
     };
 
-    for (code, want) in scripts.iter().zip(&node_results) {
+    for (index, (code, want)) in scripts.iter().zip(&node_results).enumerate() {
         let got = super::execute_detailed(code, opts.clone(), 1_000_000, 16 << 20, 1024);
         let want_ok = want.get("ok").and_then(Value::as_bool).unwrap_or(false);
         let want_val = want.get("value").cloned().unwrap_or(Value::Null);
@@ -333,26 +336,31 @@ fn real_corpus_pure_js_differential() -> Result<(), Box<dyn std::error::Error>> 
         if same_ok && same_val && same_logs && same_err {
             exact_parity += 1;
         } else {
-            let reason = match (want_ok, got.ok) {
-                (true, false) => {
-                    let e = got.error.as_deref().unwrap_or("unknown");
-                    let head = e.split(" (line ").next().unwrap_or(e);
-                    format!("node=ok, vm=err: {head}")
-                }
-                (false, true) => {
-                    format!("node=err({}), vm=ok", error_prefix(want_err).unwrap_or("?"))
-                }
-                (true, true) if !same_val && !same_logs => "both=ok, value+logs mismatch".into(),
-                (true, true) if !same_val => "both=ok, value mismatch".into(),
-                (true, true) => "both=ok, logs mismatch".into(),
-                (false, false) if !same_err_kind => format!(
-                    "both=err, kind mismatch (node={}, vm={})",
-                    error_prefix(want_err).unwrap_or("?"),
-                    error_prefix(got.error.as_deref()).unwrap_or("?")
-                ),
-                (false, false) => "both=err, message/logs mismatch".into(),
-            };
-            *mismatch_reasons.entry(reason).or_default() += 1;
+            let reason = classify_corpus_mismatch(
+                want_ok,
+                got.ok,
+                same_val,
+                same_logs,
+                same_err_kind,
+                want_err,
+                got.error.as_deref(),
+            );
+            *mismatch_reasons.entry(reason.clone()).or_default() += 1;
+            if verbose || write_report.is_some() {
+                mismatches.push(format_mismatch_sample(
+                    index,
+                    &reason,
+                    code,
+                    want_ok,
+                    got.ok,
+                    &want_val,
+                    &got.value,
+                    &want_logs,
+                    &got.logs,
+                    want_err,
+                    got.error.as_deref(),
+                ));
+            }
         }
 
         match (want_ok, got.ok) {
@@ -399,7 +407,22 @@ fn real_corpus_pure_js_differential() -> Result<(), Box<dyn std::error::Error>> 
         }
     }
 
-    if let Ok(out_path) = env::var("CORPUS_REPORT_OUT") {
+    if verbose && !mismatches.is_empty() {
+        eprintln!("- Mismatch samples ({}):", mismatches.len());
+        for sample in &mismatches {
+            eprintln!("{}", serde_json::to_string_pretty(sample)?);
+        }
+    }
+
+    if let Some(out_path) = write_report {
+        let value_mismatches: Vec<&Value> = mismatches
+            .iter()
+            .filter(|m| {
+                m.get("reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.starts_with("both=ok, value"))
+            })
+            .collect();
         let report = serde_json::json!({
             "total_rows": total_rows,
             "selected": selected,
@@ -414,9 +437,107 @@ fn real_corpus_pure_js_differential() -> Result<(), Box<dyn std::error::Error>> 
             "node_ok_vm_err": node_ok_vm_err,
             "node_err_vm_ok": node_err_vm_ok,
             "mismatch_reasons": mismatch_reasons,
+            "value_mismatches": value_mismatches,
+            "mismatches": mismatches,
         });
         fs::write(out_path, serde_json::to_string_pretty(&report)?)?;
     }
 
     Ok(())
+}
+
+fn classify_corpus_mismatch(
+    want_ok: bool,
+    got_ok: bool,
+    same_val: bool,
+    same_logs: bool,
+    same_err_kind: bool,
+    want_err: Option<&str>,
+    got_err: Option<&str>,
+) -> String {
+    match (want_ok, got_ok) {
+        (true, false) => {
+            let e = got_err.unwrap_or("unknown");
+            let head = e.split(" (line ").next().unwrap_or(e);
+            format!("node=ok, vm=err: {head}")
+        }
+        (false, true) => {
+            format!("node=err({}), vm=ok", error_prefix(want_err).unwrap_or("?"))
+        }
+        (true, true) if !same_val && !same_logs => "both=ok, value+logs mismatch".into(),
+        (true, true) if !same_val => "both=ok, value mismatch".into(),
+        (true, true) => "both=ok, logs mismatch".into(),
+        (false, false) if !same_err_kind => format!(
+            "both=err, kind mismatch (node={}, vm={})",
+            error_prefix(want_err).unwrap_or("?"),
+            error_prefix(got_err).unwrap_or("?")
+        ),
+        (false, false) => "both=err, message/logs mismatch".into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_mismatch_sample(
+    index: usize,
+    reason: &str,
+    script: &str,
+    node_ok: bool,
+    vm_ok: bool,
+    node_value: &Value,
+    vm_value: &Value,
+    node_logs: &[String],
+    vm_logs: &[String],
+    node_error: Option<&str>,
+    vm_error: Option<&str>,
+) -> Value {
+    let preview_limit = 2048;
+    let truncated = script.len() > preview_limit;
+    let script_preview = if truncated {
+        &script[..script.floor_char_boundary(preview_limit)]
+    } else {
+        script
+    };
+    serde_json::json!({
+        "index": index,
+        "reason": reason,
+        "script": script_preview,
+        "script_truncated": truncated,
+        "node_ok": node_ok,
+        "vm_ok": vm_ok,
+        "node_value": node_value,
+        "vm_value": vm_value,
+        "node_logs": node_logs,
+        "vm_logs": vm_logs,
+        "node_error": node_error,
+        "vm_error": vm_error,
+    })
+}
+
+#[cfg(test)]
+mod mismatch_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_and_formats_value_mismatch() {
+        let reason = classify_corpus_mismatch(true, true, false, true, true, None, None);
+        assert_eq!(reason, "both=ok, value mismatch");
+        let sample = format_mismatch_sample(
+            3,
+            &reason,
+            "return 1 + 1;",
+            true,
+            true,
+            &serde_json::json!(2),
+            &serde_json::json!(3),
+            &[],
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(sample["index"], 3);
+        assert_eq!(sample["reason"], "both=ok, value mismatch");
+        assert_eq!(sample["node_value"], 2);
+        assert_eq!(sample["vm_value"], 3);
+        assert_eq!(sample["script_truncated"], false);
+    }
 }

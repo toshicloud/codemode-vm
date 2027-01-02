@@ -1,7 +1,11 @@
 //! Test262 YAML frontmatter parsing, feature filtering, minimal prelude injection,
 //! failure normalization, and markdown/JSON reporting.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
 
 use serde_json::{Value, json};
 
@@ -288,13 +292,42 @@ pub(crate) fn build_source(meta: &Frontmatter, body: &str) -> String {
     } else {
         body.to_string()
     };
+
+    let has_prop_helper = meta.includes.iter().any(|i| i == "propertyHelper.js");
+    let uses_verify_equal_to = body.contains("verifyEqualTo");
+    let uses_verify_writable = body.contains("verifyWritable");
+    let uses_verify_not_writable = body.contains("verifyNotWritable");
+    let uses_verify_enumerable = body.contains("verifyEnumerable");
+    let uses_verify_not_enumerable = body.contains("verifyNotEnumerable");
+    let uses_verify_configurable = body.contains("verifyConfigurable");
+    let uses_verify_not_configurable = body.contains("verifyNotConfigurable");
+    let uses_other_prop_helper = uses_verify_equal_to
+        || uses_verify_writable
+        || uses_verify_not_writable
+        || uses_verify_enumerable
+        || uses_verify_not_enumerable
+        || uses_verify_configurable
+        || uses_verify_not_configurable;
+    let uses_verify_property =
+        body.contains("verifyProperty") || (has_prop_helper && !uses_other_prop_helper);
+    let emits_prop_helper = uses_verify_property || uses_other_prop_helper;
+    let uses_build_string =
+        body.contains("buildString") || meta.includes.iter().any(|i| i == "regExpUtils.js");
+
     let uses_sv = effective_body.contains("__t262_is_sv(")
         || effective_body.contains("__t262_sv(")
         || effective_body.contains("__t262_nsv(")
-        || effective_body.contains("__t262_ca(");
+        || effective_body.contains("__t262_ca(")
+        || uses_verify_property
+        || uses_verify_equal_to
+        || uses_verify_writable
+        || uses_verify_not_writable;
     let uses_assert_fn = effective_body.contains("assert(");
-    let uses_t262_err =
-        uses_assert_fn || uses_sv || effective_body.contains("__t262_th(") || body.contains("Test262Error");
+    let uses_t262_err = uses_assert_fn
+        || uses_sv
+        || effective_body.contains("__t262_th(")
+        || body.contains("Test262Error")
+        || emits_prop_helper;
     let uses_dne = body.contains("$DONOTEVALUATE");
     let uses_cmp_arr =
         body.contains("compareArray") || meta.includes.iter().any(|i| i == "compareArray.js");
@@ -341,6 +374,53 @@ pub(crate) fn build_source(meta: &Frontmatter, body: &str) -> String {
     if uses_cmp_arr {
         out.push_str(
             "function compareArray(a,b){if(a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(!__t262_is_sv(a[i],b[i]))return false;return true}\n",
+        );
+    }
+    // Minimal spec-faithful shims for `propertyHelper.js` avoiding `arguments` and `delete`.
+    if uses_verify_property {
+        out.push_str(
+            "function verifyProperty(o,n,d,opt){const l=opt&&opt.label?opt.label:String(n);const r=Object.getOwnPropertyDescriptor(o,n);if(d===undefined){if(r!==undefined)throw Test262Error(l+\" descriptor should be undefined\");return true}if(r===undefined)throw Test262Error(l+\" should be an own property\");if(d===null||typeof d!==\"object\")throw Test262Error(\"desc should be object or undefined\");if(Object.hasOwn(d,\"value\")&&!__t262_is_sv(r.value,d.value))throw Test262Error(l+\" value mismatch\");if(Object.hasOwn(d,\"writable\")&&r.writable!==d.writable)throw Test262Error(l+\" writable mismatch\");if(Object.hasOwn(d,\"enumerable\")&&r.enumerable!==d.enumerable)throw Test262Error(l+\" enumerable mismatch\");if(Object.hasOwn(d,\"configurable\")&&r.configurable!==d.configurable)throw Test262Error(l+\" configurable mismatch\");if(Object.hasOwn(d,\"get\")&&!__t262_is_sv(r.get,d.get))throw Test262Error(l+\" get mismatch\");if(Object.hasOwn(d,\"set\")&&!__t262_is_sv(r.set,d.set))throw Test262Error(l+\" set mismatch\");return true}\n",
+        );
+    }
+    if uses_verify_equal_to {
+        out.push_str(
+            "function verifyEqualTo(o,n,v){if(!__t262_is_sv(o[n],v))throw Test262Error(\"Expected \"+String(n)+\" to equal \"+v)}\n",
+        );
+    }
+    if uses_verify_writable {
+        out.push_str(
+            "function verifyWritable(o,n,vp,v){const d=Object.getOwnPropertyDescriptor(o,n);if(!vp&&(!d||d.writable!==true))throw Test262Error(\"Expected \"+String(n)+\" writable:true\");const k=vp||n,orig=o[k],nxt=v===undefined?(orig===\"unlikelyValue\"?\"unlikelyValue2\":\"unlikelyValue\"):v;try{o[k]=nxt}catch(e){throw Test262Error(\"Expected \"+String(n)+\" to be writable\")}const ok=__t262_is_sv(o[k],nxt);if(!vp)o[k]=orig;if(!ok)throw Test262Error(\"Expected \"+String(n)+\" to be writable\")}\n",
+        );
+    }
+    if uses_verify_not_writable {
+        out.push_str(
+            "function verifyNotWritable(o,n,vp,v){const d=Object.getOwnPropertyDescriptor(o,n);if(!vp&&(!d||d.writable!==false))throw Test262Error(\"Expected \"+String(n)+\" writable:false\");const k=vp||n,orig=o[k],nxt=v===undefined?(orig===\"unlikelyValue\"?\"unlikelyValue2\":\"unlikelyValue\"):v;let ok=false;try{o[k]=nxt;ok=__t262_is_sv(o[k],nxt)}catch(e){ok=false}if(ok){if(!vp)o[k]=orig;throw Test262Error(\"Expected \"+String(n)+\" NOT to be writable\")}}\n",
+        );
+    }
+    if uses_verify_enumerable {
+        out.push_str(
+            "function verifyEnumerable(o,n){const d=Object.getOwnPropertyDescriptor(o,n);if(!d||d.enumerable!==true)throw Test262Error(\"Expected \"+String(n)+\" enumerable:true\");const k=String(n);if(o!==null&&typeof o===\"object\"&&Object.keys(o).indexOf(k)===-1)throw Test262Error(\"Expected \"+k+\" to be enumerable\")}\n",
+        );
+    }
+    if uses_verify_not_enumerable {
+        out.push_str(
+            "function verifyNotEnumerable(o,n){const d=Object.getOwnPropertyDescriptor(o,n);if(!d||d.enumerable!==false)throw Test262Error(\"Expected \"+String(n)+\" enumerable:false\");const k=String(n);if(o!==null&&typeof o===\"object\"&&Object.keys(o).indexOf(k)!==-1)throw Test262Error(\"Expected \"+k+\" NOT to be enumerable\")}\n",
+        );
+    }
+    if uses_verify_configurable {
+        out.push_str(
+            "function verifyConfigurable(o,n){const d=Object.getOwnPropertyDescriptor(o,n);if(!d||d.configurable!==true)throw Test262Error(\"Expected \"+String(n)+\" configurable:true\")}\n",
+        );
+    }
+    if uses_verify_not_configurable {
+        out.push_str(
+            "function verifyNotConfigurable(o,n){const d=Object.getOwnPropertyDescriptor(o,n);if(!d||d.configurable!==false)throw Test262Error(\"Expected \"+String(n)+\" configurable:false\")}\n",
+        );
+    }
+    // Minimal spec-faithful shim for `regExpUtils.js`'s `buildString`.
+    if uses_build_string {
+        out.push_str(
+            "function buildString(args){const l=args.loneCodePoints||[],r=args.ranges||[];let s=l.length?String.fromCodePoint.apply(null,l):\"\";for(let i=0;i<r.length;i++){const a=r[i][0],b=r[i][1];let c=[];for(let p=a;p<=b;p++){c.push(p);if(c.length===4096){s+=String.fromCodePoint.apply(null,c);c=[]}}if(c.length)s+=String.fromCodePoint.apply(null,c)}return s}\n",
         );
     }
     if uses_nans {
@@ -401,12 +481,177 @@ pub(crate) fn normalize_error(raw: &str) -> String {
     }
 }
 
+/// High-level bucket separating harness gaps, intentionally excluded syntax/features,
+/// and real VM runtime or semantic discrepancies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FailureKind {
+    MissingHarness,
+    UnsupportedConstruct,
+    VmSemanticGap,
+}
+
+impl FailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingHarness => "missing_harness",
+            Self::UnsupportedConstruct => "unsupported_construct",
+            Self::VmSemanticGap => "vm_semantic_gap",
+        }
+    }
+}
+
+const KNOWN_HARNESS_HELPERS: &[&str] = &[
+    "verifyProperty",
+    "verifyEqualTo",
+    "verifyWritable",
+    "verifyNotWritable",
+    "verifyEnumerable",
+    "verifyNotEnumerable",
+    "verifyConfigurable",
+    "verifyNotConfigurable",
+    "verifyCallableProperty",
+    "verifyAccessorProperty",
+    "buildString",
+    "printCodePoint",
+    "printStringCodePoints",
+    "testPropertyEscapes",
+    "testPropertyOfStrings",
+    "testExtendedCharacterClass",
+    "matchValidator",
+    "asyncTest",
+    "checkSequence",
+    "checkSettledPromises",
+    "compareIterator",
+    "assertRelativeDateMs",
+    "fnGlobalObject",
+    "isConstructor",
+    "decimalToHexString",
+    "decimalToPercentHexString",
+    "assertThrowsInstanceOf",
+    "assertSameValue",
+    "compareArray",
+    "NaNs",
+    "NativeErrors",
+    "Test262Error",
+    "$DONE",
+    "$DONOTEVALUATE",
+];
+
+const UNSUPPORTED_GLOBAL_IDENTS: &[&str] = &[
+    "Symbol",
+    "Proxy",
+    "BigInt",
+    "Reflect",
+    "WeakRef",
+    "FinalizationRegistry",
+    "SharedArrayBuffer",
+    "Atomics",
+    "Intl",
+    "Temporal",
+    "ShadowRealm",
+    "WeakMap",
+    "WeakSet",
+    "DataView",
+    "ArrayBuffer",
+    "Function",
+    "eval",
+];
+
+/// Classifies a normalized Test262 failure message into one of the three reporting buckets.
+pub(crate) fn classify_failure(normalized: &str) -> FailureKind {
+    if let Some(ident) = normalized
+        .strip_prefix("runtime: ReferenceError: ")
+        .and_then(|s| s.strip_suffix(" is not defined"))
+    {
+        if KNOWN_HARNESS_HELPERS.contains(&ident) {
+            return FailureKind::MissingHarness;
+        }
+        if UNSUPPORTED_GLOBAL_IDENTS.contains(&ident) {
+            return FailureKind::UnsupportedConstruct;
+        }
+    }
+
+    if normalized.starts_with("compile: ") {
+        let lower = normalized.to_ascii_lowercase();
+        let excluded_patterns = [
+            "outside the code mode subset",
+            "outside the synchronous subset",
+            "is not supported",
+            "are not supported",
+            "is not allowed",
+            "exceeds syntax complexity limit",
+            "unpaired surrogate",
+            "`class`",
+            "`bigint`",
+            "`with`",
+            "`super`",
+            "`new.target`",
+            "generator functions",
+            "private ",
+            "decorator",
+            "dynamic import",
+        ];
+        if excluded_patterns.iter().any(|p| lower.contains(p)) {
+            return FailureKind::UnsupportedConstruct;
+        }
+    }
+
+    if normalized.starts_with("runtime: TypeError: unsupported constructor: new Proxy(") {
+        return FailureKind::UnsupportedConstruct;
+    }
+
+    FailureKind::VmSemanticGap
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FailureBreakdown {
+    pub missing_harness: usize,
+    pub unsupported_construct: usize,
+    pub vm_semantic_gap: usize,
+}
+
+impl FailureBreakdown {
+    pub fn record(&mut self, kind: FailureKind) {
+        match kind {
+            FailureKind::MissingHarness => self.missing_harness += 1,
+            FailureKind::UnsupportedConstruct => self.unsupported_construct += 1,
+            FailureKind::VmSemanticGap => self.vm_semantic_gap += 1,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "missing_harness": self.missing_harness,
+            "unsupported_construct": self.unsupported_construct,
+            "vm_semantic_gap": self.vm_semantic_gap,
+        })
+    }
+
+    pub fn from_json(val: &Value) -> Self {
+        Self {
+            missing_harness: val
+                .get("missing_harness")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            unsupported_construct: val
+                .get("unsupported_construct")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            vm_semantic_gap: val
+                .get("vm_semantic_gap")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DirStats {
     pub selected: usize,
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
+    pub failure_kinds: FailureBreakdown,
     pub failures: BTreeMap<String, usize>,
 }
 
@@ -416,9 +661,10 @@ impl DirStats {
         self.passed += 1;
     }
 
-    pub fn record_fail(&mut self, category: String) {
+    pub fn record_fail(&mut self, kind: FailureKind, category: String) {
         self.selected += 1;
         self.failed += 1;
+        self.failure_kinds.record(kind);
         *self.failures.entry(category).or_default() += 1;
     }
 
@@ -442,10 +688,34 @@ impl DirStats {
 pub(crate) struct SuiteSummary {
     pub dirs: BTreeMap<String, DirStats>,
     pub skip_reasons: BTreeMap<String, usize>,
+    pub failure_kinds: FailureBreakdown,
     pub global_failures: BTreeMap<String, usize>,
+    pub failures_by_kind: BTreeMap<FailureKind, BTreeMap<String, usize>>,
+    pub passed_tests: BTreeSet<String>,
 }
 
 impl SuiteSummary {
+    pub fn record_pass(&mut self, dir: &str, rel_path: String) {
+        self.dirs.entry(dir.to_string()).or_default().record_pass();
+        self.passed_tests.insert(rel_path);
+    }
+
+    pub fn record_fail(&mut self, dir: &str, category: String) {
+        let kind = classify_failure(&category);
+        self.failure_kinds.record(kind);
+        *self
+            .failures_by_kind
+            .entry(kind)
+            .or_default()
+            .entry(category.clone())
+            .or_default() += 1;
+        *self.global_failures.entry(category.clone()).or_default() += 1;
+        self.dirs
+            .entry(dir.to_string())
+            .or_default()
+            .record_fail(kind, category);
+    }
+
     pub fn totals(&self) -> (usize, usize, usize, usize) {
         self.dirs.values().fold((0, 0, 0, 0), |acc, d| {
             (
@@ -471,10 +741,33 @@ impl SuiteSummary {
              - Passed: **{passed}** ({pct:.2}%)\n\
              - Failed: **{failed}**\n\
              - Skipped (out-of-scope): **{skipped}**\n\n\
-             ## Per-Directory Breakdown\n\n\
-             | directory | selected | passed | failed | pass% | top 3 failure reasons |\n\
-             | --- | ---: | ---: | ---: | ---: | --- |\n"
+             ## Failure Category Breakdown\n\n\
+             | category | count | share of failures |\n\
+             | --- | ---: | ---: |\n"
         ));
+        let share = |n: usize| {
+            if failed == 0 {
+                0.0
+            } else {
+                (n as f64) * 100.0 / (failed as f64)
+            }
+        };
+        s.push_str(&format!(
+            "| missing harness helpers | {} | {:.1}% |\n\
+             | unsupported / excluded constructs | {} | {:.1}% |\n\
+             | VM runtime/semantic gaps & assertions | {} | {:.1}% |\n\n",
+            self.failure_kinds.missing_harness,
+            share(self.failure_kinds.missing_harness),
+            self.failure_kinds.unsupported_construct,
+            share(self.failure_kinds.unsupported_construct),
+            self.failure_kinds.vm_semantic_gap,
+            share(self.failure_kinds.vm_semantic_gap),
+        ));
+        s.push_str(
+            "## Per-Directory Breakdown\n\n\
+             | directory | selected | passed | failed | harness | excluded | vm_gap | pass% | top 3 failure reasons |\n\
+             | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
+        );
         for (dir, st) in &self.dirs {
             if st.selected == 0 {
                 continue;
@@ -487,10 +780,13 @@ impl SuiteSummary {
                 .join("; ")
                 .replace('|', "\\|");
             s.push_str(&format!(
-                "| `{dir}` | {} | {} | {} | {:.1}% | {top} |\n",
+                "| `{dir}` | {} | {} | {} | {} | {} | {} | {:.1}% | {top} |\n",
                 st.selected,
                 st.passed,
                 st.failed,
+                st.failure_kinds.missing_harness,
+                st.failure_kinds.unsupported_construct,
+                st.failure_kinds.vm_semantic_gap,
                 st.pass_rate()
             ));
         }
@@ -499,7 +795,8 @@ impl SuiteSummary {
         let mut global: Vec<_> = self.global_failures.iter().collect();
         global.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         for (i, (reason, count)) in global.into_iter().take(30).enumerate() {
-            s.push_str(&format!("{}. **[{count}]** `{reason}`\n", i + 1));
+            let kind = classify_failure(reason).as_str();
+            s.push_str(&format!("{}. **[{count}]** `{kind}` — `{reason}`\n", i + 1));
         }
 
         s.push_str("\n## Skip Reasons\n\n");
@@ -521,7 +818,13 @@ impl SuiteSummary {
                 let top: Vec<Value> = st
                     .top_reasons(5)
                     .into_iter()
-                    .map(|(reason, count)| json!({ "reason": reason, "count": count }))
+                    .map(|(reason, count)| {
+                        json!({
+                            "kind": classify_failure(&reason).as_str(),
+                            "reason": reason,
+                            "count": count,
+                        })
+                    })
                     .collect();
                 (
                     dir.clone(),
@@ -530,6 +833,7 @@ impl SuiteSummary {
                         "passed": st.passed,
                         "failed": st.failed,
                         "skipped": st.skipped,
+                        "failure_kinds": st.failure_kinds.to_json(),
                         "pass_pct": st.pass_rate(),
                         "top_failures": top,
                     }),
@@ -541,14 +845,38 @@ impl SuiteSummary {
         let top_global: Vec<Value> = global
             .into_iter()
             .take(50)
-            .map(|(reason, count)| json!({ "reason": reason, "count": count }))
+            .map(|(reason, count)| {
+                json!({
+                    "kind": classify_failure(reason).as_str(),
+                    "reason": reason,
+                    "count": count,
+                })
+            })
             .collect();
+        let by_kind_top = |kind: FailureKind| -> Vec<Value> {
+            let Some(map) = self.failures_by_kind.get(&kind) else {
+                return Vec::new();
+            };
+            let mut items: Vec<_> = map.iter().collect();
+            items.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            items
+                .into_iter()
+                .take(25)
+                .map(|(reason, count)| json!({ "reason": reason, "count": count }))
+                .collect()
+        };
         json!({
             "selected": selected,
             "passed": passed,
             "failed": failed,
             "skipped": skipped,
             "pass_pct": if selected == 0 { 0.0 } else { (passed as f64) * 100.0 / (selected as f64) },
+            "failure_kinds": self.failure_kinds.to_json(),
+            "top_failures_by_kind": {
+                "missing_harness": by_kind_top(FailureKind::MissingHarness),
+                "unsupported_construct": by_kind_top(FailureKind::UnsupportedConstruct),
+                "vm_semantic_gap": by_kind_top(FailureKind::VmSemanticGap),
+            },
             "directories": dirs,
             "top_failures": top_global,
             "skip_reasons": self.skip_reasons,
@@ -556,15 +884,208 @@ impl SuiteSummary {
     }
 }
 
-pub(crate) fn write_report(path: &Path, summary: &SuiteSummary) -> std::io::Result<()> {
+/// Ratchet snapshot of passing Test262 cases so future runs fail on regressions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Baseline {
+    pub selected: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub failure_kinds: FailureBreakdown,
+    pub per_dir_passed: BTreeMap<String, usize>,
+    pub passed_tests: Vec<String>,
+}
+
+impl Baseline {
+    pub fn from_summary(summary: &SuiteSummary) -> Self {
+        let (selected, passed, failed, skipped) = summary.totals();
+        let per_dir_passed = summary
+            .dirs
+            .iter()
+            .filter(|(_, st)| st.selected > 0)
+            .map(|(dir, st)| (dir.clone(), st.passed))
+            .collect();
+        let passed_tests: Vec<String> = summary.passed_tests.iter().cloned().collect();
+        Self {
+            selected,
+            passed,
+            failed,
+            skipped,
+            failure_kinds: summary.failure_kinds.clone(),
+            per_dir_passed,
+            passed_tests,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "selected": self.selected,
+            "passed": self.passed,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "failure_kinds": self.failure_kinds.to_json(),
+            "per_dir_passed": self.per_dir_passed,
+            "passed_tests": self.passed_tests,
+        })
+    }
+
+    pub fn from_json(val: &Value) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "baseline JSON must be an object".to_string())?;
+        let get_usize = |key: &str| {
+            obj.get(key).and_then(Value::as_u64).unwrap_or(0) as usize
+        };
+        let mut per_dir_passed = BTreeMap::new();
+        if let Some(dirs) = obj.get("per_dir_passed").and_then(Value::as_object) {
+            for (k, v) in dirs {
+                let count = v
+                    .as_u64()
+                    .ok_or_else(|| format!("per_dir_passed[{k}] must be an integer"))?;
+                per_dir_passed.insert(k.clone(), count as usize);
+            }
+        }
+        let mut passed_tests: Vec<String> = Vec::new();
+        if let Some(tests) = obj.get("passed_tests").and_then(Value::as_array) {
+            for item in tests {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "passed_tests entries must be strings".to_string())?;
+                passed_tests.push(s.to_string());
+            }
+            passed_tests.sort();
+            passed_tests.dedup();
+        }
+        let failure_kinds = obj
+            .get("failure_kinds")
+            .map(FailureBreakdown::from_json)
+            .unwrap_or_default();
+        Ok(Self {
+            selected: get_usize("selected"),
+            passed: get_usize("passed"),
+            failed: get_usize("failed"),
+            skipped: get_usize("skipped"),
+            failure_kinds,
+            per_dir_passed,
+            passed_tests,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RatchetDiff {
+    pub baseline_passed: usize,
+    pub current_passed: usize,
+    pub regressed_tests: Vec<String>,
+    pub newly_passed_tests: Vec<String>,
+    pub regressed_dirs: Vec<(String, usize, usize)>,
+}
+
+impl RatchetDiff {
+    pub fn is_regression(&self) -> bool {
+        self.current_passed < self.baseline_passed
+            || !self.regressed_tests.is_empty()
+            || !self.regressed_dirs.is_empty()
+    }
+
+    pub fn format_report(&self) -> String {
+        let delta = self.current_passed as isize - self.baseline_passed as isize;
+        let mut out = format!(
+            "Test262 ratchet check FAILED (baseline passed: {}, current passed: {}, delta: {:+})\n",
+            self.baseline_passed, self.current_passed, delta
+        );
+        if !self.regressed_dirs.is_empty() {
+            out.push_str(&format!(
+                "Regressed directories ({}):\n",
+                self.regressed_dirs.len()
+            ));
+            for (dir, before, after) in &self.regressed_dirs {
+                out.push_str(&format!("  - {dir}: {before} -> {after}\n"));
+            }
+        }
+        if !self.regressed_tests.is_empty() {
+            out.push_str(&format!(
+                "Regressed tests ({}):\n",
+                self.regressed_tests.len()
+            ));
+            for path in self.regressed_tests.iter().take(50) {
+                out.push_str(&format!("  - {path}\n"));
+            }
+            if self.regressed_tests.len() > 50 {
+                out.push_str(&format!(
+                    "  ... and {} more\n",
+                    self.regressed_tests.len() - 50
+                ));
+            }
+        }
+        if !self.newly_passed_tests.is_empty() {
+            out.push_str(&format!(
+                "Newly passing tests: {} (refresh with TEST262_WRITE_BASELINE=1)\n",
+                self.newly_passed_tests.len()
+            ));
+        }
+        out
+    }
+}
+
+pub(crate) fn compare_baseline(baseline: &Baseline, summary: &SuiteSummary) -> RatchetDiff {
+    let (_, current_passed, _, _) = summary.totals();
+    let baseline_set: BTreeSet<&str> = baseline.passed_tests.iter().map(String::as_str).collect();
+    let current_set: BTreeSet<&str> = summary.passed_tests.iter().map(String::as_str).collect();
+
+    let regressed_tests: Vec<String> = baseline_set
+        .difference(&current_set)
+        .map(|s| (*s).to_string())
+        .collect();
+    let newly_passed_tests: Vec<String> = current_set
+        .difference(&baseline_set)
+        .map(|s| (*s).to_string())
+        .collect();
+
+    let mut regressed_dirs = Vec::new();
+    for (dir, &want) in &baseline.per_dir_passed {
+        let got = summary.dirs.get(dir).map_or(0, |st| st.passed);
+        if got < want {
+            regressed_dirs.push((dir.clone(), want, got));
+        }
+    }
+
+    RatchetDiff {
+        baseline_passed: baseline.passed,
+        current_passed,
+        regressed_tests,
+        newly_passed_tests,
+        regressed_dirs,
+    }
+}
+
+pub(crate) fn write_baseline(path: &Path, summary: &SuiteSummary) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let baseline = Baseline::from_summary(summary);
+    let content = serde_json::to_string_pretty(&baseline.to_json()).map_err(io::Error::other)?;
+    fs::write(path, content)
+}
+
+pub(crate) fn read_baseline(path: &Path) -> Result<Baseline, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read baseline {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse baseline {}: {e}", path.display()))?;
+    Baseline::from_json(&val)
+}
+
+pub(crate) fn write_report(path: &Path, summary: &SuiteSummary) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
     let content = if path.extension().is_some_and(|e| e == "json") {
-        serde_json::to_string_pretty(&summary.to_json())
-            .map_err(std::io::Error::other)?
+        serde_json::to_string_pretty(&summary.to_json()).map_err(io::Error::other)?
     } else {
         summary.format_markdown()
     };
@@ -615,6 +1136,200 @@ negative:
         assert_eq!(
             normalize_error("Test262Error: expected true"),
             "runtime: Test262Error assertion failed"
+        );
+    }
+
+    #[test]
+    fn classifies_failure_categories_distinctly() {
+        assert_eq!(
+            classify_failure("runtime: ReferenceError: verifyProperty is not defined"),
+            FailureKind::MissingHarness
+        );
+        assert_eq!(
+            classify_failure("runtime: ReferenceError: testExtendedCharacterClass is not defined"),
+            FailureKind::MissingHarness
+        );
+        assert_eq!(
+            classify_failure(
+                "compile: `class` declarations/expressions are outside the Code Mode subset"
+            ),
+            FailureKind::UnsupportedConstruct
+        );
+        assert_eq!(
+            classify_failure("runtime: ReferenceError: Symbol is not defined"),
+            FailureKind::UnsupportedConstruct
+        );
+        assert_eq!(
+            classify_failure("runtime: TypeError: unsupported constructor: new Proxy(...)"),
+            FailureKind::UnsupportedConstruct
+        );
+        assert_eq!(
+            classify_failure("compile: delete is not supported"),
+            FailureKind::UnsupportedConstruct
+        );
+        assert_eq!(
+            classify_failure("runtime: Test262Error assertion failed"),
+            FailureKind::VmSemanticGap
+        );
+        assert_eq!(
+            classify_failure("runtime: TypeError: undefined is not a function"),
+            FailureKind::VmSemanticGap
+        );
+        assert_eq!(
+            classify_failure("runtime: ReferenceError: arguments is not defined"),
+            FailureKind::VmSemanticGap
+        );
+    }
+
+    #[test]
+    fn baseline_ratchet_detects_regressions_and_improvements() {
+        let mut base_summary = SuiteSummary::default();
+        base_summary.record_pass("built-ins/Array", "built-ins/Array/a.js".into());
+        base_summary.record_pass("built-ins/Array", "built-ins/Array/b.js".into());
+        base_summary.record_fail(
+            "built-ins/Object",
+            "runtime: ReferenceError: asyncTest is not defined".into(),
+        );
+        base_summary.record_fail(
+            "language/expressions/class",
+            "compile: `class` declarations/expressions are outside the Code Mode subset".into(),
+        );
+
+        let baseline = Baseline::from_summary(&base_summary);
+        let roundtrip = Baseline::from_json(&baseline.to_json()).expect("roundtrip baseline");
+        assert_eq!(roundtrip, baseline);
+        assert_eq!(
+            roundtrip.passed_tests,
+            vec!["built-ins/Array/a.js", "built-ins/Array/b.js"]
+        );
+        assert_eq!(roundtrip.failure_kinds.missing_harness, 1);
+        assert_eq!(roundtrip.failure_kinds.unsupported_construct, 1);
+        assert_eq!(roundtrip.failure_kinds.vm_semantic_gap, 0);
+
+        let mut improved = SuiteSummary::default();
+        improved.record_pass("built-ins/Array", "built-ins/Array/a.js".into());
+        improved.record_pass("built-ins/Array", "built-ins/Array/b.js".into());
+        improved.record_pass("built-ins/Object", "built-ins/Object/c.js".into());
+        let diff_ok = compare_baseline(&roundtrip, &improved);
+        assert!(!diff_ok.is_regression());
+        assert_eq!(diff_ok.newly_passed_tests, vec!["built-ins/Object/c.js"]);
+
+        let mut swapped = SuiteSummary::default();
+        swapped.record_pass("built-ins/Array", "built-ins/Array/a.js".into());
+        swapped.record_pass("built-ins/Object", "built-ins/Object/c.js".into());
+        let diff_bad = compare_baseline(&roundtrip, &swapped);
+        assert!(diff_bad.is_regression());
+        assert_eq!(diff_bad.regressed_tests, vec!["built-ins/Array/b.js"]);
+        assert_eq!(
+            diff_bad.regressed_dirs,
+            vec![("built-ins/Array".to_string(), 2, 1)]
+        );
+        let report = diff_bad.format_report();
+        assert!(report.contains("FAILED"));
+        assert!(report.contains("built-ins/Array/b.js"));
+        assert!(report.contains("built-ins/Array: 2 -> 1"));
+
+        let md = base_summary.format_markdown();
+        assert!(md.contains("missing harness helpers"));
+        assert!(md.contains("unsupported / excluded constructs"));
+        assert!(md.contains("VM runtime/semantic gaps & assertions"));
+        let js = base_summary.to_json();
+        assert_eq!(js["failure_kinds"]["missing_harness"], 1);
+        assert_eq!(js["failure_kinds"]["unsupported_construct"], 1);
+        assert_eq!(js["failure_kinds"]["vm_semantic_gap"], 0);
+    }
+
+    #[test]
+    fn verify_property_shim_executes_in_vm() {
+        let meta = Frontmatter {
+            includes: vec!["propertyHelper.js".into()],
+            ..Frontmatter::default()
+        };
+        let body = r#"
+const obj = { x: 42, zero: -0, nan: NaN };
+verifyProperty(obj, "x", { value: 42, writable: true, enumerable: true, configurable: true });
+verifyProperty(obj, "zero", { value: -0 });
+verifyProperty(obj, "nan", { value: NaN });
+verifyProperty(obj, "missing", undefined);
+verifyEqualTo(obj, "x", 42);
+verifyWritable(obj, "x");
+verifyEnumerable(obj, "x");
+verifyConfigurable(obj, "x");
+let rejected = false;
+try {
+    verifyProperty(obj, "x", { value: 99 });
+} catch (e) {
+    rejected = e.name === "Test262Error";
+}
+let rejectedNonWritable = false;
+try {
+    verifyProperty(obj, "x", { writable: false });
+} catch (e) {
+    rejectedNonWritable = e.name === "Test262Error";
+}
+let rejectedNonEnumerable = false;
+try {
+    verifyNotEnumerable(obj, "x");
+} catch (e) {
+    rejectedNonEnumerable = e.name === "Test262Error";
+}
+return { rejected, rejectedNonWritable, rejectedNonEnumerable, x: obj.x };
+"#;
+        let src = build_source(&meta, body);
+        let val = crate::execute(&src).expect("verifyProperty shim should succeed");
+        assert_eq!(
+            val,
+            json!({
+                "rejected": true,
+                "rejectedNonWritable": true,
+                "rejectedNonEnumerable": true,
+                "x": 42,
+            })
+        );
+    }
+
+    #[test]
+    fn verify_property_shim_handles_non_enumerable_error_stack() {
+        let meta = Frontmatter {
+            includes: vec!["propertyHelper.js".into()],
+            ..Frontmatter::default()
+        };
+        let body = r#"
+const err = new Error("boom");
+verifyNotEnumerable(err, "stack");
+verifyProperty(err, "stack", { enumerable: false });
+verifyNotWritable(err, "stack");
+return true;
+"#;
+        let src = build_source(&meta, body);
+        let err = crate::execute(&src).expect_err("VM reports stack as writable: true");
+        assert!(err.contains("Test262Error"), "expected Test262Error, got: {err}");
+    }
+
+    #[test]
+    fn build_string_shim_executes_in_vm() {
+        let meta = Frontmatter {
+            includes: vec!["regExpUtils.js".into()],
+            ..Frontmatter::default()
+        };
+        let body = r#"
+const s = buildString({
+    loneCodePoints: [0x0041, 0x1F600],
+    ranges: [[0x0061, 0x0063], [0x0030, 0x0032]],
+});
+const empty = buildString({ loneCodePoints: [], ranges: [] });
+const big = buildString({ loneCodePoints: [], ranges: [[0x0041, 0x1140]] });
+return { s, empty, bigLen: big.length };
+"#;
+        let src = build_source(&meta, body);
+        let val = crate::execute(&src).expect("buildString shim should succeed");
+        assert_eq!(
+            val,
+            json!({
+                "s": "A\u{1F600}abc012",
+                "empty": "",
+                "bigLen": 0x1140 - 0x0041 + 1,
+            })
         );
     }
 }
