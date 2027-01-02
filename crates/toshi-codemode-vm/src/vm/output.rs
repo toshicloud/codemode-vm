@@ -71,7 +71,7 @@ impl Vm {
         remaining: usize,
     ) -> Exec<Value> {
         match v.kind {
-            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) => {
+            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) => {
                 self.console_error_string(v, depth, seen, node_budget)
             }
             Kind::Array(root) => {
@@ -113,7 +113,10 @@ impl Vm {
                         } else if !item.nullish() && item.kind != Kind::Hole {
                             let s = match item.kind {
                                 Kind::Object(oid)
-                                    if matches!(self.heap.get(oid)?, Cell::Object(_, Some(_))) =>
+                                    if matches!(
+                                        self.heap.get(oid)?,
+                                        Cell::Object(_, Some(_), _)
+                                    ) =>
                                 {
                                     self.console_error_string(
                                         item,
@@ -325,7 +328,7 @@ impl Vm {
                     }
                     next = items.get(parent.index).copied();
                 }
-                (Cell::Object(fields, _), JsonValue::Object(out)) => {
+                (Cell::Object(fields, _, _), JsonValue::Object(out)) => {
                     if let Some(value) = result.take() {
                         let (key, _) = fields.get(parent.index).ok_or_else(invalid)?;
                         label = label.join(key.label);
@@ -434,7 +437,7 @@ impl Vm {
         self.fuel.consume((name.len() + text.len()) as u64)?;
         let mut error = RuntimeError::new(self.bytes.copy(name)?, self.bytes.copy(text)?);
         if let Kind::Object(id) = v.kind
-            && let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+            && let Cell::Object(_, Some(tag), _) = self.heap.get(id)?
         {
             error.call_id = tag.call_id;
         }

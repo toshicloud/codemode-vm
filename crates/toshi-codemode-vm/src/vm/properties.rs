@@ -206,13 +206,13 @@ impl Vm {
         out.id().ok_or_else(invalid)
     }
     pub(super) fn property(&mut self, id: Id, key: Value) -> Exec<Option<(usize, Value)>> {
-        let Cell::Object(fields, _) = self.heap.get(id)? else {
+        let Cell::Object(fields, _, _) = self.heap.get(id)? else {
             return Err(invalid());
         };
         let Some(i) = self.find_key(id, super::index::Keys::Fields, fields.len(), key)? else {
             return Ok(None);
         };
-        let Cell::Object(fields, _) = self.heap.get(id)? else {
+        let Cell::Object(fields, _, _) = self.heap.get(id)? else {
             return Err(invalid());
         };
         let &(k, v) = fields.get(i).ok_or_else(invalid)?;
@@ -221,11 +221,22 @@ impl Vm {
     /// Own value and enumerability. Keep indexed storage limited to ordinary
     /// fields: callers that mutate fields need a real position in that vector.
     pub(super) fn own_property(&mut self, id: Id, key: Value) -> Exec<Option<(Value, bool)>> {
-        if let Some((_, value)) = self.property(id, key)? {
+        self.own_property_at(id, key, None)
+    }
+    fn own_property_at(
+        &mut self,
+        id: Id,
+        key: Value,
+        site: Option<u32>,
+    ) -> Exec<Option<(Value, bool)>> {
+        if let Some((slot, value)) = self.property(id, key)? {
+            if let Some(site) = site {
+                self.cache_field(site, id, slot)?;
+            }
             return Ok(Some((value, true)));
         }
         if self.heap.text(key)? == "stack"
-            && let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+            && let Cell::Object(_, Some(tag), _) = self.heap.get(id)?
         {
             return Ok(tag.stack.map(|value| (value.tagged(key.label), false)));
         }
@@ -275,7 +286,7 @@ impl Vm {
         let id = rest.id().ok_or_else(invalid)?;
         let key = self.stringify(key)?;
         if let Some((i, _)) = self.property(id, key)? {
-            let Cell::Object(fields, _) = self.heap.get_mut(id)? else {
+            let Cell::Object(fields, _, shape) = self.heap.get_mut(id)? else {
                 return Err(invalid());
             };
             self.fuel.consume(fields.len() as u64)?;
@@ -283,11 +294,15 @@ impl Vm {
                 return Err(invalid());
             }
             fields.remove(i);
+            *shape = 0;
             self.invalidate_keys(id)?;
         }
         Ok(())
     }
     pub(super) fn get(&mut self, obj: Value, key: Value) -> Exec<Value> {
+        self.get_at(obj, key, None)
+    }
+    pub(super) fn get_at(&mut self, obj: Value, key: Value, site: Option<u32>) -> Exec<Value> {
         if obj.nullish() {
             return Err(exception(
                 "TypeError",
@@ -355,12 +370,12 @@ impl Vm {
             Kind::Object(id) => {
                 let own = name == "hasOwnProperty";
                 let is_to_string = name == "toString";
-                if let Some((v, _)) = self.own_property(id, key)? {
+                if let Some((v, _)) = self.own_property_at(id, key, site)? {
                     v
                 } else if own && !self.heap.null_prototype(id)? {
                     Value::new(Kind::Native(Native::Builtin(Bi::ObjectHasOwnProperty)))
                 } else if is_to_string && !self.heap.null_prototype(id)? {
-                    let method = if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) {
+                    let method = if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) {
                         Bi::ErrorToString
                     } else {
                         Bi::ObjectToString
@@ -374,7 +389,6 @@ impl Vm {
                 let items = self.heap.array(id)?;
                 match name {
                     "length" => Value::number(items.len() as f64).tagged(self.heap.label(obj)?),
-                    "push" => Value::new(Kind::Native(Native::Push)),
                     _ => index(name)
                         .and_then(|i| items.get(i))
                         .copied()
@@ -410,6 +424,16 @@ impl Vm {
         Ok(result.tagged(obj.label).tagged(key.label))
     }
     pub(super) fn set(&mut self, obj: Value, key: Value, value: Value) -> Exec {
+        self.set_at(obj, key, value, None)
+    }
+    pub(super) fn set_at(
+        &mut self,
+        obj: Value,
+        key: Value,
+        value: Value,
+        site: Option<u32>,
+    ) -> Exec {
+        let string = key.string();
         let key = self.stringify(key)?;
         let name = self.heap.text(key)?;
         self.fuel.consume(name.len() as u64)?;
@@ -424,26 +448,7 @@ impl Vm {
         }
         let name = self.heap.text(key)?;
         match obj.kind {
-            Kind::Object(id) => {
-                let is_stack = name == "stack";
-                let entry = self.property(id, key)?;
-                let Cell::Object(fields, tag) = self.heap.get_mut(id)? else {
-                    return Err(invalid());
-                };
-                if let Some((i, _)) = entry {
-                    let (stored_key, stored_value) = fields.get_mut(i).ok_or_else(invalid)?;
-                    *stored_key = stored_key.tagged(key.label);
-                    *stored_value = value;
-                    Ok(())
-                } else if is_stack
-                    && let Some(stack) = tag.as_mut().and_then(|tag| tag.stack.as_mut())
-                {
-                    *stack = value.tagged(key.label);
-                    Ok(())
-                } else {
-                    self.bytes.push(fields, (key, value))
-                }
-            }
+            Kind::Object(id) => self.set_object(id, key, value, string, site),
             Kind::Array(id) => {
                 let pos = index(name);
                 let length = if name == "length" {
@@ -502,7 +507,7 @@ impl Vm {
         match obj.kind {
             Kind::Object(id) => {
                 if self.heap.text(key)? == "stack"
-                    && let Cell::Object(_, Some(tag)) = self.heap.get_mut(id)?
+                    && let Cell::Object(_, Some(tag), _) = self.heap.get_mut(id)?
                     && tag.stack.take().is_some()
                 {
                     return Ok(true);
@@ -550,7 +555,7 @@ impl Vm {
         if let Kind::Object(id) = from.kind {
             let mut i = 0;
             loop {
-                let Cell::Object(fields, _) = self.heap.get(id)? else {
+                let Cell::Object(fields, _, _) = self.heap.get(id)? else {
                     return Err(invalid());
                 };
                 let Some(&(k, v)) = fields.get(i) else { break };
@@ -613,9 +618,11 @@ impl Vm {
             call_id,
             stack: Some(stack),
         });
-        let error = Value::new(Kind::Object(
-            self.alloc(Cell::Object(Vec::new(), Some(tag)))?,
-        ));
+        let error = Value::new(Kind::Object(self.alloc(Cell::Object(
+            Vec::new(),
+            Some(tag),
+            0,
+        ))?));
         let name = match Atom::lookup(kind) {
             Some(atom) => Value::atom(atom),
             None => self.text(kind)?,
@@ -627,7 +634,7 @@ impl Vm {
     pub(super) fn error_is_error(&mut self, args: Args) -> Exec<Value> {
         let value = args.first(self)?;
         let is = match value.kind {
-            Kind::Object(id) => matches!(self.heap.get(id)?, Cell::Object(_, Some(_))),
+            Kind::Object(id) => matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)),
             _ => false,
         };
         Ok(Value::new(Kind::Bool(is)).tagged(value.label))

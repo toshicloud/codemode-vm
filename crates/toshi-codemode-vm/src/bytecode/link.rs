@@ -11,6 +11,10 @@ impl Chunk {
         let code = self.code.len() as u32;
         let constants = self.pool.len() as u32;
         let functions = self.functions.len() as u32;
+        let sites = self.prop_sites;
+        let total_sites = sites
+            .checked_add(other.prop_sites)
+            .ok_or(VmError::Snapshot)?;
         for op in &mut other.code {
             match op {
                 // The linked entry must not use the enclosing script's slot count.
@@ -18,6 +22,10 @@ impl Chunk {
                 Op::Closure(i) => *i = i.checked_add(functions).ok_or(VmError::Snapshot)?,
                 Op::Constant(i) | Op::Global(i, _) | Op::Constructor(Some(i)) => {
                     *i = i.checked_add(constants).ok_or(VmError::Snapshot)?
+                }
+                Op::GetProp(site) | Op::GetMethodProp(site) | Op::SetProp(site) => {
+                    site.key = site.key.checked_add(constants).ok_or(VmError::Snapshot)?;
+                    site.ic = site.ic.checked_add(sites).ok_or(VmError::Snapshot)?;
                 }
                 Op::Branch(_, t)
                 | Op::Guard(_, t)
@@ -56,6 +64,7 @@ impl Chunk {
         ));
         bytes.grow_vec(&mut self.locations, other.locations.len() - skip)?;
         bytes.grow_vec(&mut self.functions, other.functions.len())?;
+        self.prop_sites = total_sites;
         self.pool.append(&mut other.pool);
         self.code.append(&mut other.code);
         self.locations

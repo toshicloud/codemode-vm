@@ -19,7 +19,7 @@ impl Vm {
                 Atom::TagString
             }
             Kind::Array(_) | Kind::Native(Native::Prototype(ProtoId::Array)) => Atom::TagArray,
-            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) => {
+            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) => {
                 Atom::TagError
             }
             Kind::RegExp(_) => Atom::TagRegExp,
@@ -228,7 +228,7 @@ impl Vm {
                     Kind::Static(_) | Kind::Text(_) => &[Atom::Length],
                     Kind::RegExp(_) => &[Atom::LastIndex],
                     Kind::Object(id)
-                        if let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+                        if let Cell::Object(_, Some(tag), _) = self.heap.get(id)?
                             && let Some(stack) = tag.stack =>
                     {
                         self.append(out, Value::atom(Atom::Stack).tagged(stack.label))?;
@@ -277,7 +277,7 @@ impl Vm {
             Kind::Object(id) => {
                 let mut ordered = Vec::new();
                 let result: Exec = (|| {
-                    let Cell::Object(fields, _) = self.heap.get(id)? else {
+                    let Cell::Object(fields, _, _) = self.heap.get(id)? else {
                         return Err(invalid());
                     };
                     for (pos, &(key, value)) in fields.iter().enumerate() {

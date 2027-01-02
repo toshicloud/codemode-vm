@@ -157,10 +157,10 @@ impl Compiler<'_> {
                 let target = self.target(&u.argument, true)?;
                 self.emit(Op::Unary(UnaryOperator::UnaryPlus))?;
                 if !u.prefix {
-                    self.emit(if matches!(target, Target::Member) {
-                        Op::SaveOld
-                    } else {
-                        Op::Dup
+                    self.emit(match target {
+                        Target::Member => Op::SaveOld,
+                        Target::Prop(_) => Op::SaveOldProp,
+                        _ => Op::Dup,
                     })?;
                 }
                 let one = self.constant(Constant::Number(1.))?;
@@ -328,6 +328,9 @@ impl Compiler<'_> {
             self.patch(skip)?;
             if matches!(target, Target::Member) {
                 self.emit(Op::DropPair)?;
+            } else if matches!(target, Target::Prop(_)) {
+                self.emit(Op::Swap)?;
+                self.emit(Op::Pop)?;
             }
             self.patch(end)
         } else {
@@ -383,6 +386,16 @@ impl Compiler<'_> {
         self.chain(m.object(), guards)?;
         if m.optional() {
             self.guard(guards, false)?;
+        }
+        if let MemberExpression::StaticMemberExpression(member) = m {
+            let key = self.text(member.property.name.as_str())?;
+            let site = self.prop_site(key)?;
+            self.at(m.span());
+            return self.emit(if method {
+                Op::GetMethodProp(site)
+            } else {
+                Op::GetProp(site)
+            });
         }
         self.member_key(m)?;
         self.at(m.span());

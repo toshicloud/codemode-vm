@@ -79,7 +79,7 @@ impl Keys {
     fn at(self, heap: &Arena, id: Id, pos: usize) -> Exec<Value> {
         match self {
             Self::Fields => {
-                let Cell::Object(fields, _) = heap.get(id)? else {
+                let Cell::Object(fields, _, _) = heap.get(id)? else {
                     return Err(invalid());
                 };
                 fields.get(pos).map(|p| p.0).ok_or_else(invalid)

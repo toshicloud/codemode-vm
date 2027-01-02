@@ -664,13 +664,13 @@ impl Vm {
             }
             Kind::Object(obj) => {
                 let len = match self.heap.get(obj)? {
-                    Cell::Object(f, _) => f.len(),
+                    Cell::Object(f, _, _) => f.len(),
                     _ => return Err(invalid()),
                 };
                 for i in 0..len {
                     self.fuel.consume(1)?;
                     let (k, rv) = match self.heap.get(obj)? {
-                        Cell::Object(f, _) => *f.get(i).ok_or_else(invalid)?,
+                        Cell::Object(f, _, _) => *f.get(i).ok_or_else(invalid)?,
                         _ => return Err(invalid()),
                     };
                     let ks = self.stringify(k)?;

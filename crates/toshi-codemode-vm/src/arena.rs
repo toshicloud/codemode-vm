@@ -65,7 +65,8 @@ pub(crate) enum Cell {
     Iterator(Box<crate::vm::iterators::IteratorData>),
     Array(Vec<Value>),
     Match(Box<MatchData>),
-    Object(Vec<(Value, Value)>, Option<Box<ErrorTag>>),
+    // Shape zero is reserved for tagged errors and dictionary layouts.
+    Object(Vec<(Value, Value)>, Option<Box<ErrorTag>>, u32),
     Bound(Box<BoundData>),
     Closure {
         template: u32,
@@ -140,7 +141,7 @@ impl Cell {
             Self::Bound(_) => size_of::<BoundData>(),
             Self::Match(m) => size_of::<MatchData>() + m.items.capacity() * size_of::<Value>(),
             Self::Array(v) => v.capacity() * size_of::<Value>(),
-            Self::Object(v, tag) => {
+            Self::Object(v, tag, _) => {
                 v.capacity() * size_of::<(Value, Value)>() + tag.as_deref().map_or(0, size_of_val)
             }
             Self::Env { vars, .. } => vars.capacity() * size_of::<Value>(),
@@ -160,10 +161,10 @@ impl Cell {
             Self::Match(m) if index == 1 => Some([m.groups.id(), None]),
             Self::Match(m) => Some([m.items.get(index - 2)?.id(), None]),
             Self::Array(v) => Some([v.get(index)?.id(), None]),
-            Self::Object(fields, Some(tag)) if index == fields.len() => {
+            Self::Object(fields, Some(tag), _) if index == fields.len() => {
                 Some([tag.stack?.id(), None])
             }
-            Self::Object(v, _) => {
+            Self::Object(v, _, _) => {
                 let (k, v) = v.get(index)?;
                 Some([k.id(), v.id()])
             }

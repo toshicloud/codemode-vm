@@ -241,34 +241,42 @@ impl Vm {
     // Only collect at instruction boundaries. Once an opcode has popped
     // values, its Rust locals can be the sole roots for live arena cells.
     // Retry the budget check once, never the instruction itself.
+    #[inline]
     pub(super) fn ensure_bytes(&mut self, chunk: &Chunk, op: Op) -> Exec {
-        let slot = self.heap.slot_cost();
         let push = if self.stack.len() == self.stack.capacity() {
             size_of::<Value>()
         } else {
             0
         };
         let needed = match op {
-            Op::Constant(i) => {
+            Op::Constant(i)
+            | Op::GetProp(crate::bytecode::PropSite { key: i, .. })
+            | Op::GetMethodProp(crate::bytecode::PropSite { key: i, .. })
+            | Op::SetProp(crate::bytecode::PropSite { key: i, .. }) => {
+                let push = if matches!(op, Op::SetProp(_) | Op::GetProp(_)) {
+                    0
+                } else {
+                    push
+                };
                 let i = i as usize;
                 match chunk.pool.get(i) {
                     Some(Constant::Text(s))
                         if !matches!(self.text_constants.get(i), Some(Some(_))) =>
                     {
                         let entries = (i + 1).saturating_sub(self.text_constants.capacity());
-                        push + slot + s.len() + entries * size_of::<Option<Id>>()
+                        push + self.heap.slot_cost() + s.len() + entries * size_of::<Option<Id>>()
                     }
                     _ => push,
                 }
             }
-            Op::Array | Op::Rest(_) | Op::Object | Op::Closure(_) => push + slot,
+            Op::Array | Op::Rest(_) | Op::Object | Op::Closure(_) => push + self.heap.slot_cost(),
             Op::Capture
             | Op::Fork(_)
             | Op::Call
             | Op::CallN(_)
             | Op::Construct
             | Op::ConstructN(_)
-            | Op::Tick => slot,
+            | Op::Tick => self.heap.slot_cost(),
             Op::Enter | Op::Locals(_) => {
                 let count = if let Op::Locals(n) = op {
                     n
@@ -285,10 +293,12 @@ impl Vm {
             | Op::Read(..)
             | Op::Argument(_)
             | Op::GetLocal(_)
+            | Op::SaveOldProp
             | Op::Dup => push,
-            _ => 0,
+            _ => return Ok(()),
         };
         if self.bytes.remaining() < needed {
+            std::hint::cold_path();
             self.collect()?;
         }
         Ok(())

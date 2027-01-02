@@ -166,7 +166,9 @@ impl ByteBudget {
             .map_err(|_| self.allocation_failed(bytes))
     }
     pub(crate) fn push<T>(&mut self, values: &mut Vec<T>, value: T) -> Result<(), VmError> {
-        self.grow_vec(values, 1)?;
+        if values.len() == values.capacity() {
+            self.grow_vec(values, 1)?;
+        }
         values.push(value);
         Ok(())
     }

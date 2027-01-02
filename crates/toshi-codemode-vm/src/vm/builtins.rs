@@ -128,6 +128,10 @@ impl Vm {
         };
         dest.copy_from_slice(name.as_bytes());
         let key = std::str::from_utf8(dest).map_err(|_| invalid())?;
+        self.builtin_named(obj, key)
+    }
+
+    pub(super) fn builtin_named(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         if key == "prototype" {
             let name = match obj.kind {
                 Kind::Native(Native::Builtin(Bi::Object)) => ProtoId::Object,
@@ -162,6 +166,7 @@ impl Vm {
                     }
                 }
                 let method = match key {
+                    "push" => return Ok(Some(Value::new(Kind::Native(Native::Push)))),
                     "map" => Bi::ArrayMap,
                     "filter" => Bi::ArrayFilter,
                     "find" => Bi::ArrayFind,
@@ -415,14 +420,14 @@ impl Vm {
                     };
                     self.bytes.push(items, value)?;
                 }
-                Cell::Object(fields, _) => {
+                Cell::Object(fields, _, _) => {
                     let Some(&(k, v)) = fields.get(index) else {
                         work.pop();
                         continue;
                     };
                     let key = self.clone_text(k)?;
                     let value = self.clone_value(v, memo, work)?;
-                    let Cell::Object(fields, _) = self.heap.get_mut(dest)? else {
+                    let Cell::Object(fields, _, _) = self.heap.get_mut(dest)? else {
                         return Err(invalid());
                     };
                     self.bytes.push(fields, (key, value))?;
@@ -496,11 +501,11 @@ impl Vm {
             }
             Kind::Object(source) | Kind::Array(source) | Kind::Map(source) | Kind::Set(source) => {
                 let cell = match self.heap.get(source)? {
-                    Cell::Object(_, tag) => {
+                    Cell::Object(_, tag, shape) => {
                         if tag.is_some() {
                             self.bytes.try_alloc(size_of::<crate::arena::ErrorTag>())?;
                         }
-                        Cell::Object(Vec::new(), tag.clone())
+                        Cell::Object(Vec::new(), tag.clone(), *shape)
                     }
                     Cell::Array(_) => Cell::Array(Vec::new()),
                     _ => return Err(invalid()),

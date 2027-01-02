@@ -56,6 +56,7 @@ pub(super) fn compile(
 enum Target {
     Local(SymbolId),
     Member,
+    Prop(crate::bytecode::PropSite),
     Missing,
 }
 
@@ -209,6 +210,13 @@ impl Compiler<'_> {
         let id = self.constant(Constant::Text(owned))?;
         self.text_pool.insert(self.bytes.copy(s)?, id);
         Ok(id)
+    }
+    fn prop_site(&mut self, key: u32) -> Result<crate::bytecode::PropSite> {
+        let ic = self.chunk.prop_sites;
+        self.chunk.prop_sites = ic
+            .checked_add(1)
+            .ok_or_else(|| self.error("too many property sites"))?;
+        Ok(crate::bytecode::PropSite { key, ic })
     }
     fn string(&mut self, s: &str) -> Result {
         let id = self.text(s)?;

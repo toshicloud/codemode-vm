@@ -71,7 +71,7 @@ pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
     if filter.kind != Kind::Undefined {
         return Ok(filter);
     }
-    let Cell::Object(fields, _) = vm.heap.get(id)? else {
+    let Cell::Object(fields, _, _) = vm.heap.get(id)? else {
         return Err(invalid());
     };
     let mut keys = Vec::new();

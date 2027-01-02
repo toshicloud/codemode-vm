@@ -353,6 +353,7 @@ impl Vm {
             return Ok(());
         }
         self.session.prepared = true;
+        self.resize_prop_ics(&program.chunk)?;
         // load resets the run budget. Re-account retained session storage
         // before allocating a new realm, even on a restored VM.
         for list in [&self.session.saved, &self.session.helpers] {
@@ -411,7 +412,7 @@ impl Vm {
         let id = state.id().ok_or_else(invalid)?;
         let mut i = 0;
         loop {
-            let Cell::Object(fields, _) = self.heap.get(id)? else {
+            let Cell::Object(fields, _, _) = self.heap.get(id)? else {
                 return Err(invalid());
             };
             let Some(&(key, v)) = fields.get(i) else {
@@ -494,6 +495,7 @@ impl Vm {
             .checked_add(chunk.functions.len() as u32)
             .ok_or_else(invalid)?;
         chunk.link(compiled, &mut self.bytes)?;
+        self.resize_prop_ics(chunk)?;
         let id = self.alloc(Cell::Closure {
             template,
             env: None,
@@ -569,6 +571,7 @@ impl Vm {
         let expression = self.expression(&text);
         self.bytes.release(text.capacity());
         let pc = chunk.link(expression?, &mut self.bytes)?;
+        self.resize_prop_ics(chunk)?;
         self.save_frame()?;
         self.frame = Frame {
             pc,

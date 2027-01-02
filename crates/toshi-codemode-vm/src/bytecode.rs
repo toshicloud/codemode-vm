@@ -39,6 +39,12 @@ pub(crate) enum Store {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) struct PropSite {
+    pub key: u32,
+    pub ic: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Op {
     Constant(u32),
     Undefined,
@@ -86,6 +92,10 @@ pub(crate) enum Op {
     /// Retain base and key below the value for a compound assignment.
     GetKeep,
     GetMethod,
+    GetProp(PropSite),
+    GetMethodProp(PropSite),
+    SetProp(PropSite),
+    SaveOldProp,
     Set,
     Delete,
     TemplateRaw,
@@ -128,6 +138,7 @@ const _: () = assert!(size_of::<Op>() <= 12);
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Chunk {
     pub locals: u16,
+    pub prop_sites: u32,
     pub code: Vec<Op>,
     /// Start PC of each run of identical source positions.
     pub locations: Vec<(u32, Location)>,

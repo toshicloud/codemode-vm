@@ -162,6 +162,8 @@ impl Compiler<'_> {
                 )?;
                 if matches!(target, Target::Member) {
                     self.emit(Op::Rotate)?;
+                } else if matches!(target, Target::Prop(_)) {
+                    self.emit(Op::Swap)?;
                 }
                 self.store(target)?;
                 self.emit(Op::Pop)
@@ -179,12 +181,7 @@ impl Compiler<'_> {
                 .unwrap_or(Target::Missing));
         }
         if let Some(m) = t.as_member_expression() {
-            self.expr(m.object())?;
-            self.member_key(m)?;
-            if read {
-                self.emit(Op::GetKeep)?;
-            }
-            return Ok(Target::Member);
+            return self.member_target(m, read);
         }
         if let Some(e) = t.get_expression() {
             match e.get_inner_expression() {
@@ -199,18 +196,31 @@ impl Compiler<'_> {
                 }
                 other if other.is_member_expression() => {
                     let m = other.to_member_expression();
-                    self.expr(m.object())?;
-                    self.member_key(m)?;
-                    if read {
-                        self.emit(Op::GetKeep)?;
-                    }
-                    return Ok(Target::Member);
+                    return self.member_target(m, read);
                 }
                 _ => {}
             }
         }
         Err(self.error("invalid assignment target"))
     }
+    fn member_target(&mut self, m: &MemberExpression<'_>, read: bool) -> Result<Target> {
+        self.expr(m.object())?;
+        if let MemberExpression::StaticMemberExpression(member) = m {
+            let key = self.text(member.property.name.as_str())?;
+            if read {
+                let site = self.prop_site(key)?;
+                self.emit(Op::Dup)?;
+                self.emit(Op::GetProp(site))?;
+            }
+            return Ok(Target::Prop(self.prop_site(key)?));
+        }
+        self.member_key(m)?;
+        if read {
+            self.emit(Op::GetKeep)?;
+        }
+        Ok(Target::Member)
+    }
+
     pub(super) fn store(&mut self, t: Target) -> Result {
         self.emit(match t {
             Target::Local(s) => {
@@ -222,6 +232,7 @@ impl Compiler<'_> {
                 return self.write(s, store);
             }
             Target::Member => Op::Set,
+            Target::Prop(site) => Op::SetProp(site),
             Target::Missing => Op::Unbound,
         })
     }

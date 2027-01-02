@@ -166,7 +166,7 @@ impl Vm {
             Kind::Map(_) => Atom::TagMap,
             Kind::Set(_) => Atom::TagSet,
             Kind::Object(id) => {
-                if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) {
+                if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) {
                     return self.error_string_at(v, depth);
                 }
                 Atom::TagObject
@@ -304,14 +304,29 @@ impl Vm {
                 let Kind::Object(id) = a.kind else {
                     return Ok(false);
                 };
-                Ok(matches!(self.heap.get(id)?, Cell::Object(_, Some(tag))
+                Ok(matches!(self.heap.get(id)?, Cell::Object(_, Some(tag), _)
                         if name == ErrorKind::Base || tag.class == name.as_str()))
             }
             Kind::Function(_) | Kind::Native(_) => Ok(false),
             _ => Err(exception("TypeError", "invalid instanceof operand")),
         }
     }
-    pub(super) fn binary(&mut self, op: B, mut a: Value, mut b: Value) -> Exec<Value> {
+    #[inline]
+    pub(super) fn binary(&mut self, op: B, a: Value, b: Value) -> Exec<Value> {
+        if let (Kind::Number(Num(x)), Kind::Number(Num(y))) = (a.kind, b.kind) {
+            let v = match op {
+                B::Addition => Value::number(x + y),
+                B::Subtraction => Value::number(x - y),
+                B::LessThan => Value::new(Kind::Bool(x < y)),
+                B::GreaterThan => Value::new(Kind::Bool(x > y)),
+                _ => return self.binary_general(op, a, b),
+            };
+            return Ok(v.tagged(a.label.join(b.label)));
+        }
+        self.binary_general(op, a, b)
+    }
+
+    fn binary_general(&mut self, op: B, mut a: Value, mut b: Value) -> Exec<Value> {
         let label = a.label.join(b.label);
         let v = match op {
             B::In => return self.has(b, a),

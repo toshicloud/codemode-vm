@@ -152,7 +152,10 @@ fn end_to_end(c: &mut Criterion) {
             let StepResult::Completed(out) = vm.step().expect("fixed script") else {
                 panic!("fixture must complete in one default slice");
             };
-            assert_eq!(out.value, 42);
+            assert_eq!(
+                out.value,
+                "4 files, 76 lines\nsrc: 53 (70%)\ntests: 20 (26%)"
+            );
             out
         })
     });

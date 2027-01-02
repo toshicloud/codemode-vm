@@ -22,6 +22,7 @@ mod builtins;
 mod callbacks;
 mod collections;
 mod date;
+mod dispatch;
 mod encoding;
 mod import;
 pub(crate) mod index;
@@ -31,6 +32,7 @@ mod matching;
 mod numeric;
 mod objects;
 mod session;
+mod shapes;
 #[cfg(feature = "snapshots")]
 mod snapshot;
 use session::Session;
@@ -178,6 +180,8 @@ pub struct Vm {
     program: Option<Program>,
     heap: Arena,
     text_constants: Vec<Option<Id>>,
+    shapes: shapes::ShapeTable,
+    prop_ics: Vec<shapes::PropIc>,
     stack: Vec<Value>,
     method_keys: Vec<(usize, usize, Value)>,
     frames: Vec<Frame>,
@@ -208,6 +212,8 @@ impl Vm {
             program: None,
             heap: Arena::default(),
             text_constants: Vec::new(),
+            shapes: Default::default(),
+            prop_ics: Vec::new(),
             stack: Vec::new(),
             method_keys: Vec::new(),
             frames: Vec::new(),
@@ -272,6 +278,8 @@ impl Vm {
             ..Default::default()
         };
         self.text_constants = Vec::new();
+        self.shapes = Default::default();
+        self.prop_ics = Vec::new();
         self.stack = Vec::new();
         self.method_keys = Vec::new();
         self.frames = Vec::new();
@@ -329,90 +337,6 @@ impl Vm {
         result
     }
 
-    fn run_slice(&mut self, program: &mut Program) -> Exec<StepResult> {
-        self.fuel.check_time()?;
-        let start = self.fuel.consumed();
-        loop {
-            self.fuel.consume(1)?;
-            if self.heap.due(&self.bytes) {
-                std::hint::cold_path();
-                self.collect()?;
-            }
-            #[cfg(feature = "indirect-eval")]
-            if let Some(source) = self.session.eval.take() {
-                std::hint::cold_path();
-                match self.indirect(program.chunk_mut(), source) {
-                    Ok(()) => continue,
-                    Err(VmError::Exception {
-                        kind,
-                        message,
-                        label,
-                    }) => {
-                        let v = self.exception_value(&program.chunk, kind, message, label)?;
-                        if let Some(r) = self.unwind(&program.chunk, Flow::Throw(v))? {
-                            return Ok(r);
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if self.heap.tasks.idle {
-                if let Some(result) = self.schedule(&program.chunk)? {
-                    return Ok(result);
-                }
-                if self.fuel.consumed() - start >= SLICE {
-                    std::hint::cold_path();
-                    return Ok(StepResult::Yielded);
-                }
-                continue;
-            }
-            if let Some((out, _)) = self.frame.executor {
-                self.stack.truncate(self.frame.base);
-                self.restore_caller(Value::new(Kind::Promise(out)))?;
-                continue;
-            }
-            if let Some((out, prior)) = self.frame.callback {
-                let result = self.pop()?;
-                self.finish_callback(out, prior, Reply::ok(result))?;
-                continue;
-            }
-            let op = if self.frame.driver.is_some() {
-                Op::Tick
-            } else {
-                let op = *program.chunk.code.get(self.frame.pc as usize).ok_or_else(invalid)?;
-                self.frame.pc = self.frame.pc.checked_add(1).ok_or_else(invalid)?;
-                op
-            };
-            self.ensure_bytes(&program.chunk, op)?;
-            let flow = match self.execute(&program.chunk, op) {
-                Ok(flow) => flow,
-                Err(VmError::Exception {
-                    kind,
-                    message,
-                    label,
-                }) => {
-                    std::hint::cold_path();
-                    let value = self.exception_value(&program.chunk, kind, message, label)?;
-                    Flow::Throw(value)
-                }
-                Err(e) => {
-                    std::hint::cold_path();
-                    return Err(e);
-                }
-            };
-            if !matches!(flow, Flow::Normal)
-                && let Some(result) = self.unwind(&program.chunk, flow)?
-            {
-                return Ok(result);
-            }
-            if self.fuel.consumed() - start >= SLICE {
-                std::hint::cold_path();
-                return Ok(StepResult::Yielded);
-            }
-        }
-    }
-
     fn push(&mut self, v: Value) -> Exec {
         self.bytes.push(&mut self.stack, v)
     }
@@ -436,9 +360,11 @@ impl Vm {
         )))
     }
     fn object(&mut self) -> Exec<Value> {
-        Ok(Value::new(Kind::Object(
-            self.alloc(Cell::Object(Vec::new(), None))?,
-        )))
+        Ok(Value::new(Kind::Object(self.alloc(Cell::Object(
+            Vec::new(),
+            None,
+            shapes::ROOT,
+        ))?)))
     }
 
     fn reserve_locals(&mut self, count: u16) -> Exec {
@@ -462,6 +388,7 @@ impl Vm {
         Ok(value)
     }
 
+    #[inline(always)]
     fn execute(&mut self, chunk: &Chunk, op: Op) -> Exec<Flow> {
         use Op::*;
         match op {
@@ -683,6 +610,32 @@ impl Vm {
                 }
                 let id = self.iterable(v)?;
                 self.push(Value::new(Kind::Array(id)).tagged(v.label))?;
+            }
+            GetProp(site) | GetMethodProp(site) => {
+                let obj = self.top()?;
+                let v = self.get_prop(chunk, site, obj)?;
+                if matches!(op, GetMethodProp(_)) {
+                    if !matches!(v.kind, Kind::Function(_) | Kind::Native(_)) {
+                        let key = self.prop_key(chunk, site)?;
+                        self.record_method_key(self.frames.len(), self.stack.len(), key, v)?;
+                    }
+                    self.push(v)?;
+                } else {
+                    *self.stack.last_mut().ok_or_else(invalid)? = v;
+                }
+            }
+            SetProp(site) => {
+                let v = self.pop()?;
+                let obj = self.pop()?;
+                self.set_prop(chunk, site, obj, v)?;
+                self.push(v)?;
+            }
+            SaveOldProp => {
+                let old = self.pop()?;
+                let obj = self.pop()?;
+                self.push(old)?;
+                self.push(obj)?;
+                self.push(old)?;
             }
             Set | Define => {
                 let v = self.pop()?;
