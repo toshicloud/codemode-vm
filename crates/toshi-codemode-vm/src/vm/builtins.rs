@@ -274,7 +274,9 @@ impl Vm {
         }
         self.fuel.consume(memo.len() as u64)?;
         if let Some((_, existing)) = memo.iter().find(|(k, _)| *k == v.kind) {
-            return Ok(*existing);
+            // A view can memoize its backing bytes before the original
+            // reference is visited. Preserve the label of this access, too.
+            return Ok(existing.tagged(v.label));
         }
         let cloned = match v.kind {
             Kind::Date(_) => {

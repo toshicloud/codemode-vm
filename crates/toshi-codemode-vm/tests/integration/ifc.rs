@@ -34,6 +34,14 @@ fn run(body: &str, label: Label, host: Option<Arc<dyn HostObject>>) -> StepResul
     }
 }
 
+#[test]
+fn cloned_byte_views_preserve_later_owner_reference_labels() {
+    flows(
+        r#"const a = new Uint8Array([42]); const owner = ({"7":a})[x];"#,
+        &[("structuredClone([a.subarray(), owner])[1][0]", json!(42))],
+    );
+}
+
 fn flows(setup: &str, cases: &[(&str, Value)]) {
     for (expr, expected) in cases {
         let body = format!("{setup} return {expr}");
