@@ -420,3 +420,38 @@ fn for_each_preserves_key_value_and_receiver_labels() {
     assert_eq!(out.value, json!(2));
     assert!(out.label.is_untrusted());
 }
+
+#[test]
+fn top_level_return_thenable_and_deadlock_interaction() {
+    assert_eq!(run("return { then(ok) { ok(42); } };"), json!(42));
+    assert_eq!(run("return { then: 123 };"), json!({"then": 123}));
+
+    let StepResult::Failed(report) = drive(&mut load("await { then() {} };")) else {
+        panic!("unsettled thenable should fail with deadlock");
+    };
+    assert_eq!(report.error.kind, "Error");
+    assert!(
+        report.error.message.contains("deadlock"),
+        "unexpected error: {:?}",
+        report.error
+    );
+}
+
+#[test]
+fn thenable_shared_host_call_survives_race_cancellation() {
+    let mut vm = load(
+        r#"
+        const slow = tools.read({ path: "b" });
+        const wrapped = { then(ok) { ok(slow); } };
+        const observer = Promise.allSettled([wrapped]);
+        await Promise.race([0, slow]);
+        return (await observer)[0];
+        "#,
+    );
+    let w = wait(&mut vm);
+    assert!(w.to_cancel.is_empty(), "shared call must not be cancelled: {w:?}");
+    assert_eq!(w.to_dispatch.len(), 1);
+    vm.resume(w.to_dispatch[0].id, json!("ok"), Label::TRUSTED_LOCAL)
+        .unwrap();
+    assert_eq!(value(&mut vm), json!({"status": "fulfilled", "value": "ok"}));
+}

@@ -210,14 +210,16 @@ impl Vm {
     }
     pub(super) fn finish_root(&mut self, reply: Reply) -> Exec {
         self.heap.tasks.idle = true;
-        if !reply.rejected
-            && let Kind::Promise(source) = reply.value.kind
-        {
-            self.subscribe(source, Action::Root)
-        } else {
-            self.heap.tasks.completed = Some(reply);
-            Ok(())
+        if !reply.rejected {
+            if let Kind::Promise(source) = reply.value.kind {
+                return self.subscribe(source, Action::Root);
+            }
+            if let Some(source) = self.thenable_promise(reply.value)? {
+                return self.subscribe(source, Action::Root);
+            }
         }
+        self.heap.tasks.completed = Some(reply);
+        Ok(())
     }
     pub(super) fn schedule(&mut self, chunk: &Chunk) -> Exec<Option<StepResult>> {
         let tasks = &mut self.heap.tasks;

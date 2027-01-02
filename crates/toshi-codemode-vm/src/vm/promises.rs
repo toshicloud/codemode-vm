@@ -264,6 +264,38 @@ impl Vm {
         self.prepare_settlement(id, reply)?;
         self.commit_settlement(id, reply)
     }
+    pub(super) fn thenable_promise(&mut self, v: Value) -> Exec<Option<Id>> {
+        if !object_like(v.kind) {
+            return Ok(None);
+        }
+        match self.get(v, Value::new(Kind::Static("then"))) {
+            Ok(then) if callable(then) => {
+                let id = self.promise()?;
+                let label = self.heap.label(v)?.join(self.heap.label(then)?);
+                let token = self.begin_thenable(id, label)?;
+                let action = Action::Thenable {
+                    out: id,
+                    value: v,
+                    then,
+                    token,
+                };
+                self.enqueue(Reaction { source: id, action }, Reply::ok(Value::UNDEFINED))?;
+                Ok(Some(id))
+            }
+            Ok(_) => Ok(None),
+            Err(VmError::Exception {
+                kind,
+                message,
+                label,
+            }) => {
+                let id = self.promise()?;
+                let reason = self.exception_reason(kind, message, label)?;
+                self.resolve(id, Reply::err(reason))?;
+                Ok(Some(id))
+            }
+            Err(e) => Err(e),
+        }
+    }
     fn begin_thenable(&mut self, id: Id, label: Label) -> Exec<u32> {
         let state = self.state_mut(id)?;
         state.token = state.token.wrapping_add(1);
