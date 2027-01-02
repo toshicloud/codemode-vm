@@ -180,7 +180,11 @@ impl Compiler<'_> {
             Expression::NewExpression(n) => {
                 if !matches!(&n.callee,Expression::Identifier(id) if matches!(id.name.as_str(),"Error"|"TypeError"|"RangeError"|"ReferenceError"|"SyntaxError"|"ToolError"|"Map"|"Set"|"RegExp"|"Array"|"Date"|"URL"|"URLSearchParams"|"Uint8Array"|"Promise"|"TextEncoder"|"TextDecoder"|"AggregateError"|"URIError"))
                 {
-                    return self.emit(Op::Constructor);
+                    let name = match &n.callee {
+                        Expression::Identifier(id) => Some(self.text(id.name.as_str())?),
+                        _ => None,
+                    };
+                    return self.emit(Op::Constructor(name));
                 }
                 self.emit(Op::Undefined)?;
                 self.expr(&n.callee)?;

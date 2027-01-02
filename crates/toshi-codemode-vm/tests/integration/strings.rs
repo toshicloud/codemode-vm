@@ -15,6 +15,72 @@ fn run(src: &str, config: VmConfig) -> Result<Value, VmError> {
 }
 
 #[test]
+fn locale_compare_coerces_operands_and_orders_strings() {
+    let result = run(
+        r#"return ["a".localeCompare("b"), "z".localeCompare("a"), "2".localeCompare(2),
+                   String.prototype.localeCompare.call("apple", "Banana")]"#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(result, json!([-1, 1, 0, -1]));
+}
+
+#[test]
+fn object_to_string_uses_runtime_tags_and_respects_own_properties() {
+    let result = run(
+        r#"
+        const tag = Object.prototype.toString;
+        const values = [{}, [], null, undefined, "s", 1, false, () => 1, Math.max, /r/,
+                        new Date(0), new TypeError("x"), new Map(), new Set(), Promise.resolve(1),
+                        new Uint8Array(2), new URL("https://example.org"), new URLSearchParams()];
+        return [({}).toString(), ({toString: "own"}).toString, typeof Object.create(null).toString,
+                values.map(x => tag.call(x))];
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        json!([
+            "[object Object]",
+            "own",
+            "undefined",
+            [
+                "[object Object]",
+                "[object Array]",
+                "[object Null]",
+                "[object Undefined]",
+                "[object String]",
+                "[object Number]",
+                "[object Boolean]",
+                "[object Function]",
+                "[object Function]",
+                "[object RegExp]",
+                "[object Date]",
+                "[object Error]",
+                "[object Map]",
+                "[object Set]",
+                "[object Promise]",
+                "[object Uint8Array]",
+                "[object URL]",
+                "[object URLSearchParams]"
+            ]
+        ])
+    );
+}
+
+#[test]
+fn array_to_string_joins_holes_nested_arrays_and_cycles() {
+    let result = run(
+        r#"const a = [1,,null,[2,3]]; a.push(a);
+           return [a.toString(";"), Array.prototype.toString.call([4,5])]"#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(result, json!(["1,,,2,3,", "4,5"]));
+}
+
+#[test]
 fn primitive_methods_preserve_values_and_number_radix() {
     let result = run(
         r#"

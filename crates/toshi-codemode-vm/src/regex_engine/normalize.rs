@@ -46,7 +46,26 @@ fn push_replacement(
     Ok(())
 }
 
-/// Translates JS character-class constructs that Rust's `regex` syntax rejects:
+// Validation already checked the bounds. Skip both braces of {m}, {m,} or {m,n}.
+fn quantifier_len(raw: &[u8]) -> Option<usize> {
+    let mut i = 1;
+    while raw.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == 1 {
+        return None;
+    }
+    if raw.get(i) == Some(&b',') {
+        i += 1;
+        while raw.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    (raw.get(i) == Some(&b'}')).then_some(i + 1)
+}
+
+/// Translates JS constructs that Rust's `regex` syntax rejects:
+/// - non-Unicode Annex B literal braces outside character classes
 /// - `[]` (empty class, matches nothing) -> `[^\s\S]`
 /// - `[^]` (empty negated class, matches any char incl. `\n`) -> `[\s\S]`
 /// - unescaped `[` inside `[...]` -> `\[` (JS non-`/v` treats it as literal `[`)
@@ -169,6 +188,19 @@ pub(crate) fn normalize_js_pattern<'a>(
             continue;
         }
         if !in_class {
+            if !unicode && matches!(b, b'{' | b'}') {
+                if b == b'{'
+                    && let Some(len) = quantifier_len(&raw[i..])
+                {
+                    i += len;
+                    continue;
+                }
+                let literal = if b == b'{' { r"\{" } else { r"\}" };
+                push_replacement(&mut out, pattern, &mut copied, i, literal, &mut bytes)?;
+                i += 1;
+                copied = i;
+                continue;
+            }
             if b == b'[' {
                 if raw.get(i + 1) == Some(&b']') {
                     push_replacement(&mut out, pattern, &mut copied, i, r"[^\s\S]", &mut bytes)?;

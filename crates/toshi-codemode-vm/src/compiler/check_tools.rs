@@ -79,7 +79,7 @@ fn tool_name<'a>(
     Ok(Some(Cow::Owned(path)))
 }
 
-// One Levenshtein row shared across candidates. Limit diagnostic work on
+// Reuse three optimal string alignment rows across candidates. Limit work on
 // pathological identifiers; validation itself never depends on a suggestion.
 fn closest<'a>(
     name: &str,
@@ -87,32 +87,43 @@ fn closest<'a>(
     bytes: &mut ByteBudget,
 ) -> Result<Option<&'a str>, VmError> {
     let width = name.chars().count();
-    let mut row = Vec::new();
-    bytes.grow_vec(&mut row, width)?;
+    let mut rows = Vec::new();
+    let stride = width + 1;
+    // Distances above the suggestion threshold need not be exact.
+    bytes.grow_vec(&mut rows, 3 * stride)?;
+    rows.resize(3 * stride, 0u8);
+    let (mut older, rest) = rows.split_at_mut(stride);
+    let (mut previous, mut current) = rest.split_at_mut(stride);
     let mut best = None;
-    let mut distance = usize::MAX;
+    // Allow one typo in short names and up to three in longer tool paths.
+    let mut distance = (width / 3).clamp(1, 3) as u8 + 1;
     let mut work = 2_000_000usize;
     for candidate in known {
         let Some(left) = work.checked_sub(width.saturating_mul(candidate.len())) else {
             return Ok(None);
         };
         work = left;
-        row.clear();
-        row.extend(1..=width);
-        for (i, c) in candidate.chars().enumerate() {
-            let mut diagonal = i;
-            let mut prior = i + 1;
-            for (slot, ch) in row.iter_mut().zip(name.chars()) {
-                let next = (diagonal + usize::from(ch != c)).min(prior.min(*slot) + 1);
-                diagonal = *slot;
-                *slot = next;
-                prior = next;
-            }
+        for (j, slot) in previous.iter_mut().enumerate() {
+            *slot = j.min(distance as usize) as u8;
         }
-        if let Some(&d) = row.last()
-            && d < distance
-        {
-            distance = d;
+        let mut last_candidate = None;
+        for c in candidate.chars() {
+            current[0] = (previous[0] + 1).min(distance);
+            let mut last_name = None;
+            for (j, ch) in name.chars().enumerate() {
+                let mut next =
+                    (previous[j] + u8::from(ch != c)).min(current[j].min(previous[j + 1]) + 1);
+                if last_candidate == Some(ch) && last_name == Some(c) {
+                    next = next.min(older[j - 1] + 1);
+                }
+                current[j + 1] = next.min(distance);
+                last_name = Some(ch);
+            }
+            (older, previous, current) = (previous, current, older);
+            last_candidate = Some(c);
+        }
+        if previous[width] < distance {
+            distance = previous[width];
             best = Some(candidate.as_str());
         }
     }

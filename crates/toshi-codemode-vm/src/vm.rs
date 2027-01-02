@@ -722,7 +722,18 @@ impl Vm {
             Await => self.pause()?,
             Tick => return self.tick(chunk),
             Construct => self.invoke(chunk, true)?,
-            Constructor => return Err(VmError::Unimplemented("constructor")),
+            Constructor(Some(i)) => {
+                let Some(crate::bytecode::Constant::Text(name)) = chunk.pool.get(i as usize) else {
+                    return Err(invalid());
+                };
+                let name = &name[..name.floor_char_boundary(96)];
+                return Err(exception_owned(
+                    "TypeError",
+                    format!("unsupported constructor: new {name}(...)"),
+                    Label::TRUSTED_LOCAL,
+                ));
+            }
+            Constructor(None) => return Err(VmError::Unimplemented("constructor")),
         }
         Ok(Flow::Normal)
     }

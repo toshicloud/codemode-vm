@@ -101,7 +101,7 @@ pub(crate) enum Op {
     Await,
     Construct,
     Tick,
-    Constructor,
+    Constructor(Option<u32>),
 }
 
 #[derive(Debug, Clone, Default)]

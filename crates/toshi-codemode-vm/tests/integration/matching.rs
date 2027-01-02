@@ -18,6 +18,53 @@ fn run(src: &str) -> Value {
 }
 
 #[test]
+fn annex_b_literal_braces_leave_quantifiers_classes_and_unicode_alone() {
+    assert_eq!(
+        run(r#"
+        let strict;
+        try { new RegExp("{", "u") } catch (e) { strict = e.name }
+        return [/\n \${/g.test("\n ${"), /a{2x}/.test("a{2x}"), /}/.test("}"),
+                /[{}]\{x\}/.test("}{x}"), /^a{2}b{1,}c{2,3}$/.test("aabcc"),
+                new RegExp("x{").test("x{"), strict];
+        "#),
+        json!([true, true, true, true, true, true, "SyntaxError"])
+    );
+}
+
+#[cfg(feature = "lookaround-regex")]
+#[test]
+fn lookaround_reports_input_backtracking_size_and_compile_errors() {
+    let errors = run(r#"
+        function failure(pattern, input) {
+            try { new RegExp(pattern).test(input) } catch (e) { return e.name + ": " + e.message }
+        }
+        return [failure("(?=a)a", "a".repeat(262145)),
+                failure("^(?:(?=a)a|aa)+$", "a".repeat(32) + "!"),
+                failure("(?=a)".repeat(129), "a"),
+                failure("(?<=a+)b", "ab")];
+    "#);
+    for (i, reason) in [
+        "input exceeds 256 KiB",
+        "backtrack limit",
+        "size limit",
+        "compile",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let message = errors[i].as_str().unwrap();
+        assert!(
+            message.starts_with(if i == 3 {
+                "SyntaxError:"
+            } else {
+                "RangeError:"
+            }) && message.contains(reason),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
 fn sticky_cursor_and_named_groups() {
     assert_eq!(
         run(r#"

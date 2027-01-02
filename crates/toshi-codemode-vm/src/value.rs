@@ -10,6 +10,7 @@ pub(crate) enum Native {
     #[cfg(feature = "indirect-eval")]
     Eval,
     Builtin(&'static str),
+    Prototype(&'static str),
     Promise,
     PromiseMethod(&'static str),
     PromiseResolve(Id),

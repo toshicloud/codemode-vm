@@ -39,6 +39,7 @@ impl Vm {
                 "splice" => "Array.splice",
                 "concat" => "Array.concat",
                 "join" => "Array.join",
+                "toString" => "Array.toString",
                 "pop" => "Array.pop",
                 "shift" => "Array.shift",
                 "unshift" => "Array.unshift",
@@ -262,6 +263,7 @@ impl Vm {
                 self.array_flat(receiver, depth)?.tagged(a.label)
             }
             "Array.join" => self.array_join(id, a)?,
+            "Array.toString" => self.stringify(receiver)?,
             "Array.sort" if a.kind == Kind::Undefined => {
                 self.array_sort(id)?;
                 receiver

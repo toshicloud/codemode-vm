@@ -101,15 +101,19 @@ impl Vm {
         };
         let mut message = String::new();
         self.bytes.grow_string(&mut message, 160)?;
-        let resource_error = if kind.is_none() {
-            message.push_str("execution stopped");
-            None
-        } else {
+        let (kind, resource_error) = if let Some(kind) = kind {
             write!(message, "{cause}").map_err(|_| invalid())?;
-            Some(cause)
+            (kind, Some(cause))
+        } else if let VmError::Unimplemented(what) = cause
+            && cause != invalid()
+        {
+            write!(message, "not implemented: {what}").map_err(|_| invalid())?;
+            ("TypeError", None)
+        } else {
+            message.push_str("execution stopped");
+            ("ExecutionError", None)
         };
-        let mut error =
-            RuntimeError::new(self.bytes.copy(kind.unwrap_or("ExecutionError"))?, message);
+        let mut error = RuntimeError::new(self.bytes.copy(kind)?, message);
         // Guest fuel or deadline may already be exhausted. Bound both the
         // number of frames and bytes per name independently of guest input.
         let frames = std::iter::once(&self.frame)
@@ -132,4 +136,27 @@ impl Vm {
             fuel_consumed: self.fuel.consumed(),
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stopped_distinguishes_invalid_bytecode_from_missing_features() -> Exec {
+    let program = crate::compile_script("return 1", &Default::default())?;
+    for (cause, kind, message) in [
+        (invalid(), "ExecutionError", "execution stopped"),
+        (
+            VmError::Unimplemented("constructor"),
+            "TypeError",
+            "not implemented: constructor",
+        ),
+    ] {
+        let mut vm = Vm::new(VmConfig::default());
+        vm.bytes.try_alloc(REPORT_BYTES)?;
+        vm.bridge.reserved = REPORT_BYTES;
+        let report = vm.stopped(&program.chunk, cause)?;
+        assert_eq!(report.error.kind, kind);
+        assert_eq!(report.error.message, message);
+        assert!(report.resource_error.is_none());
+    }
+    Ok(())
 }

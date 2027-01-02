@@ -159,7 +159,7 @@ fn lookaround_limits_the_whole_input_to_256_kib() -> Result<(), VmError> {
     assert!(matches!(
         re.search_at(&input, 1, &mut bytes, &mut fuel),
         Err(VmError::Exception { kind: "RangeError", message, .. })
-            if message == "regex execution limit exceeded"
+            if message == "lookaround input exceeds 256 KiB"
     ));
     Ok(())
 }
