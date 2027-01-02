@@ -49,7 +49,80 @@ pub(super) fn compile(
     c.emit(Op::Undefined)?;
     c.emit(Op::Return)?;
     c.chunk.locals = c.locals.peak;
+    fuse_locals(&mut c.chunk);
     Ok(c.chunk)
+}
+
+// Patch only GetLocal, never remove an instruction: jumps, source positions,
+// saved PCs and allocation accounting all continue to use the original code.
+fn fuse_locals(chunk: &mut Chunk) {
+    use BinaryOperator::LessThan;
+    use Op::*;
+    for pc in 0..chunk.code.len() {
+        let [GetLocal(slot), tail @ ..] = &chunk.code[pc..] else {
+            continue;
+        };
+        let slot = *slot;
+        chunk.code[pc] = match tail {
+            [GetLocal(rhs), Binary(LessThan), Branch(Test::Falsy, to), ..] => {
+                LessLocalJump(slot, *rhs, *to)
+            }
+            [Constant(i), Binary(LessThan), Branch(Test::Falsy, to), ..]
+                if matches!(
+                    chunk.pool[*i as usize],
+                    crate::bytecode::Constant::Number(_)
+                ) =>
+            {
+                LessLocalConstJump(slot, *i, *to)
+            }
+            [GetProp(site), ..] => GetPropLocal(slot, *site),
+            _ => local_update(slot, tail, &chunk.pool).unwrap_or(GetLocal(slot)),
+        };
+    }
+    // Prefer a fused property or update on the RHS over a simple pair.
+    for pc in 1..chunk.code.len() {
+        if let (GetLocal(a), GetLocal(b)) = (chunk.code[pc - 1], chunk.code[pc]) {
+            chunk.code[pc - 1] = GetLocal2(a, b);
+        }
+    }
+}
+
+fn local_update(slot: u16, tail: &[Op], pool: &[Constant]) -> Option<Op> {
+    use crate::bytecode::Update;
+    use Op::*;
+    use UnaryOperator::UnaryPlus;
+    let (form, tail) = match tail {
+        [Unary(UnaryPlus), Dup, rest @ ..] => (Update::Postfix, rest),
+        [Unary(UnaryPlus), rest @ ..] => (Update::Prefix, rest),
+        _ => (Update::Compound, tail),
+    };
+    let [
+        Constant(i),
+        Binary(op),
+        SetLocal(dest, Store::Assign),
+        rest @ ..,
+    ] = tail
+    else {
+        return None;
+    };
+    let crate::bytecode::Constant::Number(n) = pool[*i as usize] else {
+        return None;
+    };
+    if *dest != slot || n <= 0. || f64::from(n as i8) != n {
+        return None;
+    }
+    let delta = match op {
+        BinaryOperator::Addition => n as i8,
+        BinaryOperator::Subtraction => -(n as i8),
+        _ => return None,
+    };
+    let rest = if matches!(form, Update::Postfix) {
+        let [Pop, tail @ ..] = rest else { return None };
+        tail
+    } else {
+        rest
+    };
+    Some(AddLocalI8(slot, delta, form, matches!(rest, [Pop, ..])))
 }
 
 #[derive(Clone, Copy)]

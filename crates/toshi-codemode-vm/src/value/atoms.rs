@@ -5,6 +5,7 @@ macro_rules! atoms {
         pub(crate) enum Atom { $($name,)+ }
 
         impl Atom {
+            pub(crate) const ALL: &[Self] = &[$(Self::$name,)+];
             pub(crate) const fn as_str(self) -> &'static str {
                 match self { $(Self::$name => $text,)+ }
             }
@@ -32,6 +33,7 @@ atoms! {
     CircularArray => "[Array]",
     CircularObject => "[Object]",
     Codemode => "codemode",
+    Concat => "concat",
     Configurable => "configurable",
     Console => "console",
     Date => "Date",
@@ -148,6 +150,7 @@ atoms! {
     ToHex => "toHex",
     ToLocaleString => "toLocaleString",
     ToString => "toString",
+    ValueOf => "valueOf",
     ToWellFormed => "toWellFormed",
     ToolError => "ToolError",
     Tools => "tools",
@@ -180,6 +183,18 @@ pub(crate) enum ErrorKind {
     Tool,
 }
 
+impl ErrorKind {
+    pub(crate) const ALL: &[Self] = &[
+        Self::Base,
+        Self::Type,
+        Self::Range,
+        Self::Reference,
+        Self::Syntax,
+        Self::Uri,
+        Self::Aggregate,
+        Self::Tool,
+    ];
+}
 impl ErrorKind {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {

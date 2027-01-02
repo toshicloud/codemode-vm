@@ -22,6 +22,21 @@ pub const DEFAULT_MAX_SCRIPT_BYTES: usize = 64 * 1024;
 /// Wrapper prefix injected when compiling implicit async Code Mode bodies.
 const ASYNC_WRAP_PREFIX: &str = "async function __codemode_main__() {\n";
 const ASYNC_WRAP_SUFFIX: &str = "\n}\n";
+const MAX_REUSED_ARENA_BYTES: usize = 1024 * 1024;
+thread_local! {
+    static PARSE_ARENA: std::cell::RefCell<Allocator> = std::cell::RefCell::new(Allocator::default());
+}
+fn with_parse_arena<R>(f: impl FnOnce(&Allocator) -> R) -> R {
+    PARSE_ARENA.with(|cell| {
+        if let Ok(mut arena) = cell.try_borrow_mut() {
+            let out = f(&arena);
+            if arena.capacity() > MAX_REUSED_ARENA_BYTES { *arena = Allocator::default(); } else { arena.reset(); }
+            out
+        } else {
+            f(&Allocator::default())
+        }
+    })
+}
 
 /// Compilation options for [`compile_script`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -174,14 +189,13 @@ fn compile_inner(source: &str, options: &CompileOptions) -> Result<Program, VmEr
         )
     };
 
-    let allocator = Allocator::default();
     let source_type = if options.typescript {
         SourceType::ts()
     } else {
         SourceType::mjs()
     };
-
-    let parsed = Parser::new(&allocator, &wrapped, source_type).parse();
+    let (chunk, uses_await, has_return, statement_count) = with_parse_arena(|allocator| {
+    let parsed = Parser::new(allocator, &wrapped, source_type).parse();
     if let Some(diag) = parsed.diagnostics.first() {
         let offset = diag
             .labels
@@ -441,6 +455,8 @@ fn compile_inner(source: &str, options: &CompileOptions) -> Result<Program, VmEr
         line_offset,
         options.max_heap_bytes,
     )?;
+    Ok::<_, VmError>((chunk, uses_await, has_return, statement_count))
+    })?;
     Ok(Program {
         inner: Arc::new(ProgramInner {
             chunk,

@@ -71,10 +71,10 @@ fn push_hex(out: &mut String, value: u32, digits: usize) {
     }
 }
 
-fn arguments(args: &[Value]) -> (Value, Value) {
+fn arguments(args: Values<'_>) -> (Value, Value) {
     (
-        args.first().copied().unwrap_or(Value::UNDEFINED),
-        args.get(1).copied().unwrap_or(Value::UNDEFINED),
+        args.first().unwrap_or(Value::UNDEFINED),
+        args.get(1).unwrap_or(Value::UNDEFINED),
     )
 }
 
@@ -82,7 +82,7 @@ pub(super) fn fields(heap: &Arena, obj: Value) -> Exec<(Value, Value, Value)> {
     let Kind::RegExp(id) = obj.kind else {
         return Err(exception("TypeError", "expected RegExp receiver"));
     };
-    let &[source, flags, last] = heap.array(id)? else {
+    let Some([source, flags, last]) = heap.array(id)?.values().exact() else {
         return Err(invalid());
     };
     Ok((source, flags, last))
@@ -146,7 +146,7 @@ impl Vm {
         let Cell::Array(v) = self.heap.get_mut(id)? else {
             return Err(invalid());
         };
-        *v.get_mut(2).ok_or_else(invalid)? = value;
+        v.set(&mut self.bytes, 2, value)?;
         Ok(true)
     }
 
@@ -418,7 +418,7 @@ impl Vm {
                 groups = self.null_object()?.tagged(label);
             }
             let key = Value::new(Kind::Text(self.alloc(Cell::Text(name))?)).tagged(label);
-            let value = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+            let value = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
             self.set(groups, key, value)?;
         }
         self.bytes.release(cost);

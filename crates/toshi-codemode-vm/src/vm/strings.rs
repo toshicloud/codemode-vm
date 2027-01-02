@@ -142,6 +142,7 @@ impl Vm {
             "lastIndexOf" => Bi::StringLastIndexOf,
             "padStart" => Bi::StringPadStart,
             "padEnd" => Bi::StringPadEnd,
+            "concat" => Bi::StringConcat,
             "repeat" => Bi::StringRepeat,
             "charAt" => Bi::StringCharAt,
             "charCodeAt" => Bi::StringCharCodeAt,
@@ -157,7 +158,7 @@ impl Vm {
     fn string_raw(&mut self, args: Args) -> Exec<Value> {
         let args_ref = args.values(self)?;
         let sub_count = args_ref.len().saturating_sub(1);
-        let template = args_ref.first().copied().unwrap_or(Value::UNDEFINED);
+        let template = args_ref.first().unwrap_or(Value::UNDEFINED);
         if template.nullish() {
             return Err(exception(
                 "TypeError",
@@ -195,7 +196,7 @@ impl Vm {
                 break;
             }
             if next_index < sub_count {
-                let sub = *args.values(self)?.get(next_index + 1).ok_or_else(invalid)?;
+                let sub = args.values(self)?.get(next_index + 1).ok_or_else(invalid)?;
                 let sub_text = self.stringify(sub)?;
                 label = label.join(sub.label).join(sub_text.label);
                 let ss = self.heap.text(sub_text)?;
@@ -204,6 +205,96 @@ impl Vm {
             }
         }
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+    }
+
+    fn string_concat(&mut self, receiver: Value, args: Args) -> Exec<Value> {
+        if receiver.nullish() {
+            return Err(exception("TypeError", "missing string receiver"));
+        }
+        let text = self.stringify(receiver)?;
+        let argc = args.values(self)?.len();
+        if argc == 0 {
+            return Ok(text);
+        }
+        let mut label = text.label;
+        let base_len = self.heap.text(text)?.len();
+        if argc == 1 {
+            let arg = args.values(self)?.first().ok_or_else(invalid)?;
+            let other = self.stringify(arg)?;
+            label = label.join(other.label);
+            let other_len = self.heap.text(other)?.len();
+            if other_len == 0 {
+                return Ok(text.tagged(label));
+            }
+            if base_len == 0 {
+                return Ok(other.tagged(label));
+            }
+            let total = base_len.checked_add(other_len).ok_or_else(|| VmError::OutOfMemory {
+                requested: usize::MAX,
+                used: self.bytes.used(),
+                limit: self.bytes.limit(),
+            })?;
+            self.fuel.consume(total as u64)?;
+            let mut out = String::new();
+            self.bytes.try_reserve_string(&mut out, total)?;
+            out.push_str(self.heap.text(text)?);
+            out.push_str(self.heap.text(other)?);
+            return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label));
+        }
+        const INLINE: usize = 8;
+        let mut inline = [Value::UNDEFINED; INLINE];
+        let mut spilled: Vec<Value> = Vec::new();
+        let mut total = base_len;
+        let mut collect = |vm: &mut Vm,
+                           inline: &mut [Value; INLINE],
+                           spilled: &mut Vec<Value>|
+         -> Exec {
+            if argc > INLINE {
+                vm.bytes.grow_vec(spilled, argc)?;
+            }
+            for i in 0..argc {
+                vm.fuel.consume(1)?;
+                let arg = args.values(vm)?.get(i).ok_or_else(invalid)?;
+                let part = vm.stringify(arg)?;
+                label = label.join(part.label);
+                let part_len = vm.heap.text(part)?.len();
+                total = total.checked_add(part_len).ok_or_else(|| VmError::OutOfMemory {
+                    requested: usize::MAX,
+                    used: vm.bytes.used(),
+                    limit: vm.bytes.limit(),
+                })?;
+                if let Some(slot) = (argc <= INLINE).then(|| inline.get_mut(i)).flatten() {
+                    *slot = part;
+                } else {
+                    spilled.push(part);
+                }
+            }
+            Ok(())
+        };
+        let collect_res = collect(self, &mut inline, &mut spilled);
+        if let Err(err) = collect_res {
+            self.bytes
+                .release(spilled.capacity() * size_of::<Value>());
+            return Err(err);
+        }
+        let build_res = (|| -> Exec<Value> {
+            self.fuel.consume(total as u64)?;
+            let mut out = String::new();
+            self.bytes.try_reserve_string(&mut out, total)?;
+            out.push_str(self.heap.text(text)?);
+            let parts = if argc <= INLINE {
+                &inline[..argc]
+            } else {
+                &spilled[..]
+            };
+            for &part in parts {
+                out.push_str(self.heap.text(part)?);
+            }
+            Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+        })();
+        self.bytes
+            .release(spilled.capacity() * size_of::<Value>());
+        build_res
     }
 
     pub(super) fn strings_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
@@ -215,7 +306,7 @@ impl Vm {
             let mut high: Option<u32> = None;
             for i in 0..count {
                 self.fuel.consume(1)?;
-                let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                let item = args.values(self)?.get(i).ok_or_else(invalid)?;
                 label = label.join(self.heap.label(item)?);
                 let n = self.number(item)?;
                 let mut code = if method == Bi::StringFromCharCode {
@@ -246,6 +337,9 @@ impl Vm {
         if method == Bi::StringRaw {
             return self.string_raw(args);
         }
+        if method == Bi::StringConcat {
+            return self.string_concat(receiver, args);
+        }
         if matches!(method, Bi::StringToString | Bi::StringValueOf) {
             if !receiver.string() {
                 return Err(exception("TypeError", "expected string"));
@@ -257,8 +351,8 @@ impl Vm {
         }
         let text = self.stringify(receiver)?;
         let args = args.values(self)?;
-        let first = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let first = args.first().unwrap_or(Value::UNDEFINED);
+        let second = args.get(1).unwrap_or(Value::UNDEFINED);
         let mut label = text.label.join(first.label);
         let mut out = String::new();
         match method {
@@ -399,8 +493,14 @@ impl Vm {
                     let size = s.len().checked_mul(count).ok_or_else(range_error)?;
                     self.fuel.consume(size as u64)?;
                     self.bytes.grow_string(&mut out, size)?;
-                    for _ in 0..count {
+                    if size > 0 {
                         out.push_str(s);
+                        let mut filled = s.len();
+                        while filled < size {
+                            let take = filled.min(size - filled);
+                            out.extend_from_within(..take);
+                            filled += take;
+                        }
                     }
                 }
             }

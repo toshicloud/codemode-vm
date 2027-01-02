@@ -13,7 +13,7 @@ impl Vm {
         if !callable(callback) {
             self.fuel.consume(args.values(self)?.len() as u64)?;
             let mut label = callback.label;
-            for &arg in args.values(self)? {
+            for arg in args.values(self)?.iter() {
                 label = label.join(self.heap.label(arg)?);
             }
             self.stack.truncate(base);
@@ -133,8 +133,8 @@ impl Vm {
                 if reply.rejected {
                     return self.async_from_fail(out, reply);
                 }
-                label = label.join(self.heap.label(reply.value)?);
-                let item = reply.value.tagged(label);
+                label = label.join(self.heap.label(reply.value())?);
+                let item = reply.value().tagged(label);
                 if callback.kind == Kind::Undefined {
                     let output = self.state_of(out)?.group.as_ref().ok_or_else(invalid)?.values;
                     self.append(output, item)?;
@@ -153,8 +153,8 @@ impl Vm {
                 if reply.rejected {
                     return self.async_from_fail(out, reply);
                 }
-                label = label.join(self.heap.label(reply.value)?);
-                let item = reply.value.tagged(label);
+                label = label.join(self.heap.label(reply.value())?);
+                let item = reply.value().tagged(label);
                 let output = self.state_of(out)?.group.as_ref().ok_or_else(invalid)?.values;
                 self.append(output, item)?;
                 let state = self.async_from_state_mut(out)?;
@@ -192,7 +192,7 @@ impl Vm {
                 return Ok(());
             }
             self.fuel.consume(1)?;
-            let raw = *self.heap.array(input_id)?.get(index).ok_or_else(invalid)?;
+            let raw = self.heap.array(input_id)?.get(index).ok_or_else(invalid)?;
             let item = if raw.kind == Kind::Hole {
                 Value::UNDEFINED
             } else {

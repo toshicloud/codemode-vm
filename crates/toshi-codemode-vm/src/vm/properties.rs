@@ -144,14 +144,14 @@ impl Vm {
         };
         let label = self.heap.label(v)?;
         let items = self.heap.array_mut(id)?;
-        self.bytes.push(items, v)?;
+        items.push(&mut self.bytes, v)?;
         self.heap.join_label(id, label)
     }
     pub(super) fn extend(&mut self, arr: Value, src: Id, start: usize) -> Exec {
         let end = self.heap.array(src)?.len();
         self.fuel.consume(end.saturating_sub(start) as u64)?;
         for i in start..end {
-            let v = *self.heap.array(src)?.get(i).ok_or_else(invalid)?;
+            let v = self.heap.array(src)?.get(i).ok_or_else(invalid)?;
             self.append(
                 arr,
                 if v.kind == Kind::Hole {
@@ -206,17 +206,23 @@ impl Vm {
         out.id().ok_or_else(invalid)
     }
     pub(super) fn property(&mut self, id: Id, key: Value) -> Exec<Option<(usize, Value)>> {
-        let Cell::Object(fields, _, _) = self.heap.get(id)? else {
+        let Cell::Object(fields, _) = self.heap.get(id)? else {
             return Err(invalid());
         };
         let Some(i) = self.find_key(id, super::index::Keys::Fields, fields.len(), key)? else {
             return Ok(None);
         };
-        let Cell::Object(fields, _, _) = self.heap.get(id)? else {
+        let Cell::Object(fields, _) = self.heap.get(id)? else {
             return Err(invalid());
         };
-        let &(k, v) = fields.get(i).ok_or_else(invalid)?;
-        Ok(Some((i, v.tagged(k.label).tagged(key.label))))
+        let (raw, label) = fields.read(i).ok_or_else(invalid)?;
+        Ok(Some((
+            i,
+            Value {
+                kind: raw.kind(),
+                label: label.join(key.label),
+            },
+        )))
     }
     /// Own value and enumerability. Keep indexed storage limited to ordinary
     /// fields: callers that mutate fields need a real position in that vector.
@@ -230,13 +236,17 @@ impl Vm {
         site: Option<u32>,
     ) -> Exec<Option<(Value, bool)>> {
         if let Some((slot, value)) = self.property(id, key)? {
-            if let Some(site) = site {
-                self.cache_field(site, id, slot)?;
+            if let Some(site) = site
+                && let Cell::Object(fields, shape) = self.heap.get(id)?
+                && fields.tag().is_none()
+            {
+                self.prop_ics[site as usize].record(*shape, slot, None);
             }
             return Ok(Some((value, true)));
         }
         if self.heap.text(key)? == "stack"
-            && let Cell::Object(_, Some(tag), _) = self.heap.get(id)?
+            && let Cell::Object(fields, _) = self.heap.get(id)?
+            && let Some(tag) = fields.tag()
         {
             return Ok(tag.stack.map(|value| (value.tagged(key.label), false)));
         }
@@ -286,16 +296,28 @@ impl Vm {
         let id = rest.id().ok_or_else(invalid)?;
         let key = self.stringify(key)?;
         if let Some((i, _)) = self.property(id, key)? {
-            let Cell::Object(fields, _, shape) = self.heap.get_mut(id)? else {
-                return Err(invalid());
+            let len = match self.heap.get(id)? {
+                Cell::Object(fields, _) => fields.len(),
+                _ => return Err(invalid()),
             };
-            self.fuel.consume(fields.len() as u64)?;
-            if i >= fields.len() {
+            if i >= len {
                 return Err(invalid());
             }
+            let last = i + 1 == len;
+            if last {
+                // Removing the tail leaves every other field offset intact,
+                // so the existing hash index only needs the removed bucket.
+                self.remove_index_tail(id, super::index::Keys::Fields, len, i)?;
+            }
+            let Cell::Object(fields, shape) = self.heap.get_mut(id)? else {
+                return Err(invalid());
+            };
+            self.fuel.consume(len as u64)?;
             fields.remove(i);
             *shape = 0;
-            self.invalidate_keys(id)?;
+            if !last {
+                self.invalidate_keys(id)?;
+            }
         }
         Ok(())
     }
@@ -375,7 +397,8 @@ impl Vm {
                 } else if own && !self.heap.null_prototype(id)? {
                     Value::new(Kind::Native(Native::Builtin(Bi::ObjectHasOwnProperty)))
                 } else if is_to_string && !self.heap.null_prototype(id)? {
-                    let method = if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) {
+                    let method = if matches!(self.heap.get(id)?, Cell::Object(f, _) if f.tag().is_some())
+                    {
                         Bi::ErrorToString
                     } else {
                         Bi::ObjectToString
@@ -391,7 +414,6 @@ impl Vm {
                     "length" => Value::number(items.len() as f64).tagged(self.heap.label(obj)?),
                     _ => index(name)
                         .and_then(|i| items.get(i))
-                        .copied()
                         .filter(|v| v.kind != Kind::Hole)
                         .unwrap_or(Value::UNDEFINED),
                 }
@@ -465,12 +487,17 @@ impl Vm {
                 let items = self.heap.array_mut(id)?;
                 if length > items.len() {
                     let count = length - items.len();
-                    self.bytes.grow_vec(items, count)?;
+                    let label = if pos.is_some() {
+                        value.label.join(key.label)
+                    } else {
+                        Label::TRUSTED_LOCAL
+                    };
+                    items.reserve_to(&mut self.bytes, length, label)?;
                     self.fuel.consume(count as u64)?;
-                    items.resize(length, Value::new(Kind::Hole));
+                    items.resize(&mut self.bytes, length, Value::new(Kind::Hole))?;
                 }
                 if let Some(i) = pos {
-                    *items.get_mut(i).ok_or_else(invalid)? = value.tagged(key.label);
+                    items.set(&mut self.bytes, i, value.tagged(key.label))?;
                 } else {
                     items.truncate(length);
                 }
@@ -504,7 +531,8 @@ impl Vm {
         match obj.kind {
             Kind::Object(id) => {
                 if self.heap.text(key)? == "stack"
-                    && let Cell::Object(_, Some(tag), _) = self.heap.get_mut(id)?
+                    && let Cell::Object(fields, _) = self.heap.get_mut(id)?
+                    && let Some(tag) = fields.tag_mut()
                     && tag.stack.take().is_some()
                 {
                     return Ok(true);
@@ -527,8 +555,8 @@ impl Vm {
                         return Err(exception("TypeError", "cannot delete property"));
                     }
                     let items = self.heap.array_mut(id)?;
-                    if let Some(slot) = items.get_mut(i) {
-                        *slot = Value::new(Kind::Hole);
+                    if i < items.len() {
+                        items.set(&mut self.bytes, i, Value::new(Kind::Hole))?;
                     }
                 }
                 Ok(true)
@@ -552,10 +580,10 @@ impl Vm {
         if let Kind::Object(id) = from.kind {
             let mut i = 0;
             loop {
-                let Cell::Object(fields, _, _) = self.heap.get(id)? else {
+                let Cell::Object(fields, _) = self.heap.get(id)? else {
                     return Err(invalid());
                 };
-                let Some(&(k, v)) = fields.get(i) else { break };
+                let Some((k, v)) = fields.get(i) else { break };
                 self.fuel.consume(1)?;
                 self.set(
                     to,
@@ -568,7 +596,7 @@ impl Vm {
             let id = self.iterable(from)?;
             for i in 0..self.heap.array(id)?.len() {
                 self.fuel.consume(1)?;
-                let v = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                let v = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                 if v.kind != Kind::Hole {
                     self.set(
                         to,
@@ -609,17 +637,13 @@ impl Vm {
     ) -> Exec<Value> {
         use crate::arena::ErrorTag;
         let stack = self.error_stack_with_site(chunk, kind, message, call_site)?;
-        self.bytes.try_alloc(size_of::<ErrorTag>())?;
-        let tag = Box::new(ErrorTag {
+        let tag = ErrorTag {
             class: kind,
             call_id,
             stack: Some(stack),
-        });
-        let error = Value::new(Kind::Object(self.alloc(Cell::Object(
-            Vec::new(),
-            Some(tag),
-            0,
-        ))?));
+        };
+        let fields = ObjectFields::new(&mut self.bytes, Some(tag))?;
+        let error = Value::new(Kind::Object(self.alloc(Cell::Object(fields, 0))?));
         let name = match Atom::lookup(kind) {
             Some(atom) => Value::atom(atom),
             None => self.text(kind)?,
@@ -631,7 +655,9 @@ impl Vm {
     pub(super) fn error_is_error(&mut self, args: Args) -> Exec<Value> {
         let value = args.first(self)?;
         let is = match value.kind {
-            Kind::Object(id) => matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)),
+            Kind::Object(id) => {
+                matches!(self.heap.get(id)?, Cell::Object(f, _) if f.tag().is_some())
+            }
             _ => false,
         };
         Ok(Value::new(Kind::Bool(is)).tagged(value.label))
@@ -662,7 +688,7 @@ impl Vm {
         args: Args,
     ) -> Exec<Value> {
         let values = args.values(self)?;
-        let first = values.first().copied().unwrap_or(Value::UNDEFINED);
+        let first = values.first().unwrap_or(Value::UNDEFINED);
         let empty = values.is_empty();
         match n {
             Native::Define | Native::CodeMode | Native::Prototype(_) => {
@@ -672,12 +698,24 @@ impl Vm {
             Native::Eval => Err(exception("TypeError", "invalid eval context")),
             Native::Builtin(_) => Err(invalid()),
             Native::PromiseMethod(method) => self.promise_call(chunk, method, receiver, args),
-            Native::PromiseResolve(id, token) => {
-                self.resolve_once(id, token, Reply::ok(first))?;
-                Ok(Value::UNDEFINED)
-            }
-            Native::PromiseReject(id, token) => {
-                self.resolve_once(id, token, Reply::err(first))?;
+            Native::Resolver(id) => {
+                let Cell::Resolver {
+                    promise,
+                    token,
+                    reject,
+                } = *self.heap.get(id)?
+                else {
+                    return Err(invalid());
+                };
+                self.resolve_once(
+                    promise,
+                    token,
+                    if reject {
+                        Reply::err(first)
+                    } else {
+                        Reply::ok(first)
+                    },
+                )?;
                 Ok(Value::UNDEFINED)
             }
             Native::Tool(path) => self.dispatch_tool(chunk, path, first),
@@ -712,8 +750,8 @@ impl Vm {
                     .tagged(self.heap.label(receiver)?))
             }
             Native::Error(ErrorKind::Aggregate) => {
-                let message = values.get(1).copied().unwrap_or(Value::UNDEFINED);
-                let options = values.get(2).copied().unwrap_or(Value::UNDEFINED);
+                let message = values.get(1).unwrap_or(Value::UNDEFINED);
+                let options = values.get(2).unwrap_or(Value::UNDEFINED);
                 let items = self.iterable(first)?;
                 let errors = self.array()?.tagged(first.label);
                 self.extend(errors, items, 0)?;
@@ -728,11 +766,7 @@ impl Vm {
                 Ok(err.tagged(self.heap.label(errors)?))
             }
             Native::Error(kind) => {
-                let options = args
-                    .values(self)?
-                    .get(1)
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
+                let options = args.values(self)?.get(1).unwrap_or(Value::UNDEFINED);
                 let message = if first.kind == Kind::Undefined {
                     Value::atom(Atom::Empty).tagged(first.label)
                 } else {

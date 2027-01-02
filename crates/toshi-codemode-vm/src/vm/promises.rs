@@ -88,7 +88,7 @@ impl Promise {
     pub(crate) fn edges(&self, i: usize) -> Option<[Option<Id>; 2]> {
         if i == 0 {
             return Some([
-                self.result.and_then(|r| r.value.id()),
+                self.result.and_then(|r| r.value().id()),
                 self.group.as_ref().and_then(|g| g.values.id()),
             ]);
         }
@@ -285,7 +285,7 @@ impl Vm {
                     self.mark_visit(reaction.source, work)?;
                 }
                 if let Some(reply) = self.heap.tasks.completed
-                    && let Kind::Promise(id) = reply.value.kind
+                    && let Kind::Promise(id) = reply.value().kind
                     && self.state_of(id)?.has_host
                 {
                     self.mark_visit(id, work)?;
@@ -352,7 +352,7 @@ impl Vm {
         }
         let label = state.pair_label;
         self.state_mut(id)?.resolving = true;
-        let value = reply.value.tagged(label);
+        let value = reply.value().tagged(label);
         let reply = if reply.rejected {
             Reply::err(value)
         } else {
@@ -366,10 +366,10 @@ impl Vm {
             return Ok(());
         }
         if !reply.rejected {
-            match reply.value.kind {
+            match reply.value().kind {
                 Kind::Promise(source) => {
                     if source == id {
-                        let label = self.state_of(id)?.pair_label.join(reply.value.label);
+                        let label = self.state_of(id)?.pair_label.join(reply.value().label);
                         let err =
                             self.make_error(None, "TypeError", Value::atom(Atom::SelfResolution))?;
                         reply = Reply::err(err.tagged(label));
@@ -378,18 +378,19 @@ impl Vm {
                         return self.subscribe(source, Action::Forward(id, None));
                     }
                 }
-                kind if object_like(kind) => match self.get(reply.value, Value::atom(Atom::Then)) {
+                kind if object_like(kind) => match self.get(reply.value(), Value::atom(Atom::Then))
+                {
                     Ok(then) => {
                         if callable(then) {
                             let label = self
                                 .state_of(id)?
                                 .pair_label
-                                .join(self.heap.label(reply.value)?)
+                                .join(self.heap.label(reply.value())?)
                                 .join(self.heap.label(then)?);
                             let token = self.begin_thenable(id, label)?;
                             let action = Action::Thenable {
                                 out: id,
-                                value: reply.value,
+                                value: reply.value(),
                                 then,
                                 token,
                             };
@@ -548,6 +549,17 @@ impl Vm {
         self.resolve(id, Reply::ok(v))?;
         Ok(id)
     }
+    pub(super) fn resolvers(&mut self, promise: Id, token: u32) -> Exec<[Value; 2]> {
+        let mut make = |reject| {
+            let id = self.alloc(Cell::Resolver {
+                promise,
+                token,
+                reject,
+            })?;
+            Ok::<_, VmError>(Value::new(Kind::Native(Native::Resolver(id))))
+        };
+        Ok([make(false)?, make(true)?])
+    }
     pub(super) fn run_thenable(
         &mut self,
         chunk: &Chunk,
@@ -565,8 +577,9 @@ impl Vm {
         self.heap.tasks.idle = false;
         self.push(value)?;
         self.push(then)?;
-        self.push(Value::new(Kind::Native(Native::PromiseResolve(out, token))).tagged(label))?;
-        self.push(Value::new(Kind::Native(Native::PromiseReject(out, token))).tagged(label))?;
+        for resolver in self.resolvers(out, token)? {
+            self.push(resolver.tagged(label))?;
+        }
         if let Err(e) = self.invoke(chunk, false, Some(2)) {
             if let VmError::Exception {
                 kind,
@@ -593,8 +606,8 @@ impl Vm {
         args: Args,
     ) -> Exec<Value> {
         let args = args.values(self)?;
-        let first = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let first = args.first().unwrap_or(Value::UNDEFINED);
+        let second = args.get(1).unwrap_or(Value::UNDEFINED);
         if method == PromiseMethod::Resolve {
             return Ok(Value::new(Kind::Promise(self.as_promise(first)?)));
         }
@@ -607,16 +620,9 @@ impl Vm {
                     Value::atom(Atom::PromiseKey),
                     Value::new(Kind::Promise(out)),
                 )?;
-                self.set(
-                    obj,
-                    Value::atom(Atom::Resolve),
-                    Value::new(Kind::Native(Native::PromiseResolve(out, 0))),
-                )?;
-                self.set(
-                    obj,
-                    Value::atom(Atom::Reject),
-                    Value::new(Kind::Native(Native::PromiseReject(out, 0))),
-                )?;
+                let [resolve, reject] = self.resolvers(out, 0)?;
+                self.set(obj, Value::atom(Atom::Resolve), resolve)?;
+                self.set(obj, Value::atom(Atom::Reject), reject)?;
                 return Ok(obj);
             }
             PromiseMethod::Reject => self.resolve(out, Reply::err(first))?,
@@ -678,7 +684,7 @@ impl Vm {
         }
         for index in 0..len {
             self.fuel.consume(1)?;
-            let item = *self.heap.array(input)?.get(index).ok_or_else(invalid)?;
+            let item = self.heap.array(input)?.get(index).ok_or_else(invalid)?;
             let id = self.as_promise(if item.kind == Kind::Hole {
                 Value::UNDEFINED
             } else {
@@ -717,15 +723,15 @@ impl Vm {
                 (Atom::Fulfilled, Atom::Value)
             };
             self.set(record, Value::atom(Atom::Status), Value::atom(status))?;
-            self.set(record, Value::atom(key), reply.value)?;
+            self.set(record, Value::atom(key), reply.value())?;
             record
         } else {
-            reply.value
+            reply.value()
         };
         let Cell::Array(items) = self.heap.get_mut(values.id().ok_or_else(invalid)?)? else {
             return Err(invalid());
         };
-        *items.get_mut(index).ok_or_else(invalid)? = value;
+        items.set(&mut self.bytes, index, value)?;
         if remaining == 0 {
             let result = if method == PromiseMethod::Any {
                 self.aggregate_error(values)?

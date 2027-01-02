@@ -10,8 +10,10 @@ pub(super) struct Frame {
     pub callback: Option<(Id, Option<Reply>)>,
     pub env: Option<Id>,
     pub args: Args,
-    pub receiver: Value,
-    pub callee: Value,
+    pub(super) receiver: RawValue,
+    pub callee: RawValue,
+    pub(super) receiver_label: Label,
+    pub(super) callee_label: Label,
     pub(super) base: usize,
 }
 #[cfg(test)]
@@ -171,8 +173,10 @@ impl Default for Frame {
             callback: None,
             env: None,
             args: Args::Empty,
-            receiver: Value::UNDEFINED,
-            callee: Value::UNDEFINED,
+            receiver: RawValue::encode(Kind::Undefined),
+            callee: RawValue::encode(Kind::Undefined),
+            receiver_label: Label::TRUSTED_LOCAL,
+            callee_label: Label::TRUSTED_LOCAL,
             base: 0,
         }
     }
@@ -197,6 +201,18 @@ pub(super) struct Handler {
     pub pending: Flow,
 }
 impl Frame {
+    pub(super) fn receiver(&self) -> Value {
+        Value {
+            kind: self.receiver.kind(),
+            label: self.receiver_label,
+        }
+    }
+    pub(super) fn callee(&self) -> Value {
+        Value {
+            kind: self.callee.kind(),
+            label: self.callee_label,
+        }
+    }
     pub(super) fn start(&self) -> usize {
         match self.args {
             Args::Stack(n) => self.base - n as usize - 2,
@@ -206,7 +222,7 @@ impl Frame {
 
     pub(super) fn argument(&self, vm: &Vm, i: u32) -> Exec<Value> {
         let values = self.args.values_at(vm, self.base)?;
-        Ok(values.get(i as usize).copied().unwrap_or(Value::UNDEFINED))
+        Ok(values.get(i as usize).unwrap_or(Value::UNDEFINED))
     }
 
     pub(super) fn trace(&self, heap: &mut Arena) -> Exec {
@@ -223,7 +239,7 @@ impl Frame {
         heap.mark(self.executor.map(|(id, _)| id))?;
         if let Some((id, prior)) = self.callback {
             heap.mark(Some(id))?;
-            heap.mark(prior.and_then(|r| r.value.id()))?;
+            heap.mark(prior.and_then(|r| r.value().id()))?;
         }
         Ok(())
     }
@@ -244,7 +260,7 @@ impl Vm {
     #[inline]
     pub(super) fn ensure_bytes(&mut self, chunk: &Chunk, op: Op) -> Exec {
         let push = if self.stack.len() == self.stack.capacity() {
-            size_of::<Value>()
+            size_of::<RawValue>()
         } else {
             0
         };
@@ -252,8 +268,9 @@ impl Vm {
             Op::Constant(i)
             | Op::GetProp(crate::bytecode::PropSite { key: i, .. })
             | Op::GetMethodProp(crate::bytecode::PropSite { key: i, .. })
+            | Op::DefineProp(crate::bytecode::PropSite { key: i, .. })
             | Op::SetProp(crate::bytecode::PropSite { key: i, .. }) => {
-                let push = if matches!(op, Op::SetProp(_) | Op::GetProp(_)) {
+                let push = if matches!(op, Op::SetProp(_) | Op::DefineProp(_) | Op::GetProp(_)) {
                     0
                 } else {
                     push
@@ -284,7 +301,7 @@ impl Vm {
                     chunk.locals
                 };
                 (self.stack.len() + usize::from(count)).saturating_sub(self.stack.capacity())
-                    * size_of::<Value>()
+                    * size_of::<RawValue>()
             }
             Op::Undefined
             | Op::Null
@@ -293,6 +310,11 @@ impl Vm {
             | Op::Read(..)
             | Op::Argument(_)
             | Op::GetLocal(_)
+            | Op::AddLocalI8(..)
+            | Op::GetLocal2(..)
+            | Op::LessLocalJump(..)
+            | Op::LessLocalConstJump(..)
+            | Op::GetPropLocal(..)
             | Op::SaveOldProp
             | Op::Dup => push,
             _ => return Ok(()),
@@ -341,7 +363,7 @@ impl Vm {
         let trace = tasks.trace(&mut self.heap, &mut self.fuel);
         self.heap.tasks = tasks;
         trace?;
-        for v in &self.stack {
+        for v in self.stack.raw() {
             self.heap.mark(v.id())?;
         }
         self.fuel.consume(self.method_keys.len() as u64)?;
@@ -414,8 +436,8 @@ impl Vm {
             .len()
             .checked_sub(argc.unwrap_or(0) as usize + 2)
             .ok_or_else(invalid)?;
-        let mut receiver = self.stack[base];
-        let mut callee = self.stack[base + 1];
+        let mut receiver = self.stack.get(base).ok_or_else(invalid)?;
+        let mut callee = self.stack.get(base + 1).ok_or_else(invalid)?;
         let mut method_key = if self.method_keys.is_empty() {
             None
         } else {
@@ -453,8 +475,9 @@ impl Vm {
                     receiver = Value::UNDEFINED;
                     self.push(receiver)?;
                     self.push(callee)?;
-                    self.push(Value::new(Kind::Native(Native::PromiseResolve(out, 0))))?;
-                    self.push(Value::new(Kind::Native(Native::PromiseReject(out, 0))))?;
+                    for resolver in self.resolvers(out, 0)? {
+                        self.push(resolver)?;
+                    }
                     args = Args::Stack(2);
                     construct = false;
                 }
@@ -485,11 +508,7 @@ impl Vm {
                     }
                     let argv = self.array()?;
                     if name == Bi::FunctionApply {
-                        let list = args
-                            .values(self)?
-                            .get(1)
-                            .copied()
-                            .unwrap_or(Value::UNDEFINED);
+                        let list = args.values(self)?.get(1).unwrap_or(Value::UNDEFINED);
                         if !list.nullish() {
                             if list.id().is_none() || list.string() {
                                 return Err(exception(
@@ -546,14 +565,17 @@ impl Vm {
                     None
                 };
                 self.save_frame()?;
+                let receiver = if f.arrow { lexical } else { receiver };
                 self.frame = Frame {
                     pc: f.entry,
                     output,
                     env,
                     args,
-                    callee,
+                    callee: RawValue::encode(callee.kind),
+                    callee_label: callee.label,
                     base: self.stack.len(),
-                    receiver: if f.arrow { lexical } else { receiver },
+                    receiver: RawValue::encode(receiver.kind),
+                    receiver_label: receiver.label,
                     ..Frame::default()
                 };
                 Ok(())

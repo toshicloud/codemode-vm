@@ -33,7 +33,7 @@ pub(super) fn filter(vm: &mut Vm, replacer: Value) -> Exec<Value> {
     let mut label = replacer.label;
     for i in 0..vm.heap.array(id)?.len() {
         vm.fuel.consume(1)?;
-        let item = *vm.heap.array(id)?.get(i).ok_or_else(invalid)?;
+        let item = vm.heap.array(id)?.get(i).ok_or_else(invalid)?;
         label = label.join(item.label);
         if !item.string() && !matches!(item.kind, Kind::Number(_)) {
             continue;
@@ -41,7 +41,7 @@ pub(super) fn filter(vm: &mut Vm, replacer: Value) -> Exec<Value> {
         let key = vm.stringify(item)?;
         let name = vm.heap.text(key)?;
         let mut duplicate = false;
-        for &prev in vm.heap.array(list)? {
+        for prev in vm.heap.array(list)?.iter() {
             let other = vm.heap.text(prev)?;
             vm.fuel.consume(1 + name.len().min(other.len()) as u64)?;
             if name == other {
@@ -71,7 +71,7 @@ pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
     if filter.kind != Kind::Undefined {
         return Ok(filter);
     }
-    let Cell::Object(fields, _, _) = vm.heap.get(id)? else {
+    let Cell::Object(fields, _) = vm.heap.get(id)? else {
         return Err(invalid());
     };
     let mut keys = Vec::new();
@@ -79,7 +79,7 @@ pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
     vm.fuel
         .consume((n as u64).saturating_mul(1 + n.checked_ilog2().unwrap_or(0) as u64))?;
     vm.bytes.grow_vec(&mut keys, n)?;
-    for (i, &(key, _)) in fields.iter().enumerate() {
+    for (i, (key, _)) in fields.iter().enumerate() {
         let name = vm.heap.text(key)?;
         vm.fuel.consume(name.len() as u64)?;
         let index = if name.starts_with('+') || (name.len() > 1 && name.starts_with('0')) {
@@ -90,12 +90,14 @@ pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
         keys.push((index, i, key));
     }
     keys.sort_unstable_by_key(|&(index, i, _)| (index, i));
-    let mut ordered = Vec::new();
-    vm.bytes.grow_vec(&mut ordered, n)?;
-    ordered.extend(keys.iter().map(|&(_, _, key)| key));
+    let id = vm.alloc(Cell::Array(ValueVec::default()))?;
+    let ordered = vm.heap.array_mut(id)?;
+    for &(_, _, key) in &keys {
+        ordered.push(&mut vm.bytes, key)?;
+    }
     vm.bytes
         .release(keys.capacity() * size_of::<(u32, usize, Value)>());
-    Ok(Value::new(Kind::Array(vm.alloc(Cell::Array(ordered))?)))
+    Ok(Value::new(Kind::Array(id)))
 }
 
 pub(super) struct Writer {

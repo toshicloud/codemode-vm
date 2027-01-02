@@ -162,8 +162,8 @@ impl Vm {
             return self.host_string(receiver);
         }
         let args = args.values(self)?;
-        let a = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let b = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let a = args.first().unwrap_or(Value::UNDEFINED);
+        let b = args.get(1).unwrap_or(Value::UNDEFINED);
         let label = receiver.label.join(a.label).join(b.label);
         let bad_receiver = || exception("TypeError", "incompatible host receiver");
         if let Some(hits) = handle.downcast_ref::<SearchHits>() {

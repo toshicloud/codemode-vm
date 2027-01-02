@@ -2,7 +2,7 @@
 mod side_table;
 use side_table::SideTable;
 
-use crate::value::{Id, Kind, Value};
+use crate::value::{Id, Kind, ObjectFields, Value, ValueVec};
 use crate::{ByteBudget, FuelBudget, VmError};
 
 use std::borrow::Cow;
@@ -37,7 +37,7 @@ pub(crate) struct BoundData {
 
 #[derive(Debug)]
 pub(crate) struct MatchData {
-    pub items: Vec<Value>,
+    pub items: ValueVec,
     pub index: Value,
     pub input: Value,
     pub groups: Value,
@@ -68,10 +68,10 @@ pub(crate) enum Cell {
     Host(std::sync::Arc<dyn crate::HostObject>),
     Promise(Box<crate::vm::promises::Promise>),
     Iterator(Box<crate::vm::iterators::IteratorData>),
-    Array(Vec<Value>),
+    Array(ValueVec),
     Match(Box<MatchData>),
     // Shape zero is reserved for tagged errors and dictionary layouts.
-    Object(Vec<(Value, Value)>, Option<Box<ErrorTag>>, u32),
+    Object(ObjectFields, u32),
     Bound(Box<BoundData>),
     Closure {
         template: u32,
@@ -79,8 +79,13 @@ pub(crate) enum Cell {
         receiver: Value,
     },
     Env {
-        parent: Option<Id>,
-        vars: Vec<Value>,
+        parent: Id,
+        vars: ValueVec,
+    },
+    Resolver {
+        promise: Id,
+        token: u32,
+        reject: bool,
     },
     Free,
 }
@@ -97,6 +102,9 @@ fn compact_layout() {
         size_of::<Slot>(),
         size_of::<crate::bytecode::Op>()
     );
+    assert_eq!(size_of::<crate::value::RawValue>(), 8);
+    assert_eq!(size_of::<ValueVec>(), 32);
+    assert!(size_of::<crate::bytecode::Op>() <= 12);
     assert!(size_of::<Cell>() <= 40);
     assert!(size_of::<Slot>() <= 48);
 }
@@ -127,9 +135,13 @@ fn side_table_backward_shift_and_arena_tail_shrink() {
 
     let mut arena = Arena::default();
     let mut fuel = FuelBudget::new(100_000);
-    let root = arena.alloc(&mut bytes, Cell::Array(Vec::new())).unwrap();
+    let root = arena
+        .alloc(&mut bytes, Cell::Array(ValueVec::default()))
+        .unwrap();
     for _ in 0..120 {
-        let _dead = arena.alloc(&mut bytes, Cell::Array(Vec::new())).unwrap();
+        let _dead = arena
+            .alloc(&mut bytes, Cell::Array(ValueVec::default()))
+            .unwrap();
     }
     let peak_cap = arena.slots.capacity();
     let peak_used = bytes.used();
@@ -144,12 +156,9 @@ impl Cell {
     fn bytes(&self) -> usize {
         match self {
             Self::Bound(_) => size_of::<BoundData>(),
-            Self::Match(m) => size_of::<MatchData>() + m.items.capacity() * size_of::<Value>(),
-            Self::Array(v) => v.capacity() * size_of::<Value>(),
-            Self::Object(v, tag, _) => {
-                v.capacity() * size_of::<(Value, Value)>() + tag.as_deref().map_or(0, size_of_val)
-            }
-            Self::Env { vars, .. } => vars.capacity() * size_of::<Value>(),
+            Self::Match(m) => size_of::<MatchData>() + m.items.bytes(),
+            Self::Array(v) | Self::Env { vars: v, .. } => v.bytes(),
+            Self::Object(fields, _) => fields.bytes(),
             Self::Text(s) => s.capacity(),
             Self::Bytes { data, .. } => data.capacity(),
             Self::Promise(p) => size_of::<crate::vm::promises::Promise>() + p.bytes(),
@@ -162,20 +171,21 @@ impl Cell {
         match self {
             Self::ByteView { root, .. } if index == 0 => Some([Some(*root), None]),
             Self::Promise(p) => p.edges(index),
+            Self::Resolver { promise, .. } if index == 0 => Some([Some(*promise), None]),
             Self::Iterator(it) => it.edges(index),
             Self::Match(m) if index == 0 => Some([m.index.id(), m.input.id()]),
             Self::Match(m) if index == 1 => Some([m.groups.id(), None]),
-            Self::Match(m) => Some([m.items.get(index - 2)?.id(), None]),
-            Self::Array(v) => Some([v.get(index)?.id(), None]),
-            Self::Object(fields, Some(tag), _) if index == fields.len() => {
-                Some([tag.stack?.id(), None])
+            Self::Match(m) => Some([m.items.get_raw(index - 2)?.id(), None]),
+            Self::Array(v) => Some([v.get_raw(index)?.id(), None]),
+            Self::Object(fields, _) if index == fields.len() => {
+                Some([fields.tag()?.stack?.id(), None])
             }
-            Self::Object(v, _, _) => {
-                let (k, v) = v.get(index)?;
+            Self::Object(v, _) => {
+                let (k, v) = v.get_raw(index)?;
                 Some([k.id(), v.id()])
             }
-            Self::Env { parent, .. } if index == 0 => Some([*parent, None]),
-            Self::Env { vars, .. } => Some([vars.get(index - 1)?.id(), None]),
+            Self::Env { parent, .. } if index == 0 => Some([decode_next(*parent), None]),
+            Self::Env { vars, .. } => Some([vars.get_raw(index - 1)?.id(), None]),
             Self::Bound(b) if index == 0 => Some([b.target.id(), b.receiver.id()]),
             Self::Bound(b) if index == 1 => Some([Some(b.args), None]),
             Self::Closure { env, receiver, .. } if index == 0 => Some([*env, receiver.id()]),
@@ -184,7 +194,7 @@ impl Cell {
     }
 }
 
-const NO_SLOT: Id = Id::MAX;
+pub(crate) const NO_SLOT: Id = Id::MAX;
 
 const FLAG_MARKED: u8 = 1 << 0;
 const FLAG_NULL_PROTO: u8 = 1 << 1;
@@ -316,6 +326,16 @@ impl Arena {
     }
 
     pub fn alloc(&mut self, bytes: &mut ByteBudget, cell: Cell) -> Result<Id> {
+        // A failed slot allocation drops its precharged backing buffers.
+        let charge = match &cell {
+            Cell::Array(_) | Cell::Object(..) | Cell::Env { .. } => cell.bytes(),
+            _ => 0,
+        };
+        self.insert(bytes, cell)
+            .inspect_err(|_| bytes.release(charge))
+    }
+
+    fn insert(&mut self, bytes: &mut ByteBudget, cell: Cell) -> Result<Id> {
         self.sync_text_meta_budget(bytes)?;
         let slot = Slot {
             cell,
@@ -340,6 +360,12 @@ impl Arena {
             })?;
         bytes.push(&mut self.slots, slot)?;
         Ok(id)
+    }
+
+    pub fn has_index(&self, id: Id) -> bool {
+        self.slots
+            .get(id as usize)
+            .is_some_and(|s| s.has(FLAG_HAS_INDEX))
     }
 
     pub fn take_index(&mut self, id: Id) -> Result<Option<Box<crate::vm::index::KeyIndex>>> {
@@ -431,14 +457,14 @@ impl Arena {
         };
         Ok(value.label.join(stored))
     }
-    pub fn array_mut(&mut self, id: Id) -> Result<&mut Vec<Value>> {
+    pub fn array_mut(&mut self, id: Id) -> Result<&mut ValueVec> {
         match self.get_mut(id)? {
             Cell::Match(m) => Ok(&mut m.items),
             Cell::Array(items) => Ok(items),
             _ => Err(invalid()),
         }
     }
-    pub fn array(&self, id: Id) -> Result<&[Value]> {
+    pub fn array(&self, id: Id) -> Result<&ValueVec> {
         match self.get(id)? {
             Cell::Match(m) => Ok(&m.items),
             Cell::Array(items) => Ok(items),
@@ -561,9 +587,9 @@ impl Arena {
         let rest = self.text(value)?.get(byte..).ok_or_else(invalid)?;
         Ok(rest.chars().next().map(|c| (c, split)))
     }
-    pub fn env(&self, id: Id) -> Result<(Option<Id>, &[Value])> {
+    pub fn env(&self, id: Id) -> Result<(Option<Id>, &ValueVec)> {
         match self.get(id)? {
-            Cell::Env { parent, vars } => Ok((*parent, vars)),
+            Cell::Env { parent, vars } => Ok((decode_next(*parent), vars)),
             _ => Err(invalid()),
         }
     }
@@ -573,7 +599,7 @@ impl Arena {
         env: Option<Id>,
         hops: u16,
         slot: u16,
-    ) -> Result<&mut Value> {
+    ) -> Result<(&mut ValueVec, usize)> {
         let mut id = env.ok_or_else(invalid)?;
         fuel.consume(u64::from(hops))?;
         for _ in 0..hops {
@@ -582,7 +608,7 @@ impl Arena {
         let Cell::Env { vars, .. } = self.get_mut(id)? else {
             return Err(invalid());
         };
-        vars.get_mut(usize::from(slot)).ok_or_else(invalid)
+        Ok((vars, usize::from(slot)))
     }
 
     pub fn slot_cost(&self) -> usize {
@@ -658,7 +684,11 @@ impl Arena {
                     let slot_id = id as Id;
                     bytes.release(slot.cell.bytes());
                     if slot.has(FLAG_HAS_INDEX) {
-                        if self.last_index.as_ref().is_some_and(|(iid, _)| *iid == slot_id) {
+                        if self
+                            .last_index
+                            .as_ref()
+                            .is_some_and(|(iid, _)| *iid == slot_id)
+                        {
                             if let Some((_, index)) = self.last_index.take() {
                                 bytes.release(index.bytes());
                             }

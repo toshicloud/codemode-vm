@@ -23,11 +23,20 @@ impl Chunk {
                 Op::Constant(i) | Op::Global(i, _) | Op::Constructor(Some(i)) => {
                     *i = i.checked_add(constants).ok_or(VmError::Snapshot)?
                 }
-                Op::GetProp(site) | Op::GetMethodProp(site) | Op::SetProp(site) => {
+                Op::LessLocalConstJump(_, i, t) => {
+                    *i = i.checked_add(constants).ok_or(VmError::Snapshot)?;
+                    *t = t.checked_add(code).ok_or(VmError::Snapshot)?;
+                }
+                Op::GetPropLocal(_, site)
+                | Op::GetProp(site)
+                | Op::GetMethodProp(site)
+                | Op::DefineProp(site)
+                | Op::SetProp(site) => {
                     site.key = site.key.checked_add(constants).ok_or(VmError::Snapshot)?;
                     site.ic = site.ic.checked_add(sites).ok_or(VmError::Snapshot)?;
                 }
-                Op::Branch(_, t)
+                Op::LessLocalJump(_, _, t)
+                | Op::Branch(_, t)
                 | Op::Guard(_, t)
                 | Op::Jump(t)
                 | Op::Catch(t)

@@ -7,20 +7,28 @@ use crate::CallId;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Reply {
-    pub value: Value,
+    raw: RawValue,
+    label: Label,
     pub rejected: bool,
 }
 impl Reply {
     pub fn ok(value: Value) -> Self {
         Self {
-            value,
+            raw: RawValue::encode(value.kind),
+            label: value.label,
             rejected: false,
         }
     }
     pub fn err(value: Value) -> Self {
         Self {
-            value,
             rejected: true,
+            ..Self::ok(value)
+        }
+    }
+    pub fn value(self) -> Value {
+        Value {
+            kind: self.raw.kind(),
+            label: self.label,
         }
     }
 }
@@ -65,7 +73,7 @@ impl Action {
     pub(super) fn edge_pair(self, part: usize) -> [Option<Id>; 2] {
         match (self, part) {
             (Self::Member { out, .. } | Self::FromAsync { out }, 0) => [Some(out), None],
-            (Self::Forward(id, prior), 0) => [Some(id), prior.and_then(|p| p.value.id())],
+            (Self::Forward(id, prior), 0) => [Some(id), prior.and_then(|p| p.raw.id())],
             (Self::Then { out, ok, .. }, 0) => [Some(out), ok.id()],
             (Self::Then { err, .. }, 1) => [err.id(), None],
             (Self::Thenable { out, value, .. }, 0) => [Some(out), value.id()],
@@ -84,7 +92,7 @@ pub(super) struct Reaction {
 #[derive(Debug)]
 struct Suspended {
     frame: Frame,
-    operands: Vec<Value>,
+    operands: ValueVec,
     handlers: Vec<Handler>,
 }
 
@@ -149,7 +157,7 @@ impl Tasks {
                 Action::Member { out, .. } | Action::FromAsync { out } => heap.mark(Some(out))?,
                 Action::Forward(id, prior) => {
                     heap.mark(Some(id))?;
-                    heap.mark(prior.and_then(|p| p.value.id()))?;
+                    heap.mark(prior.and_then(|p| p.raw.id()))?;
                 }
                 Action::Then { out, ok, err, .. } => {
                     heap.mark(Some(out))?;
@@ -167,14 +175,14 @@ impl Tasks {
             }
         }
         if let Some(reply) = self.completed {
-            heap.mark(reply.value.id())?;
+            heap.mark(reply.raw.id())?;
         }
         for slot in &self.suspended {
             fuel.consume(1)?;
             if let SuspendedSlot::Live(s) = slot {
                 s.frame.trace(heap)?;
                 fuel.consume((s.operands.len() + s.handlers.len()) as u64)?;
-                for &v in &s.operands {
+                for v in s.operands.raw() {
                     heap.mark(v.id())?;
                 }
                 for h in &s.handlers {
@@ -205,16 +213,16 @@ impl Vm {
         let source = self.as_promise(v)?;
         let mut frame = std::mem::take(&mut self.frame);
         let output = frame.output;
-        let mut operands = Vec::new();
+        let mut operands = ValueVec::default();
+        if self.heap.tasks.suspended_free.is_none() {
+            self.bytes.grow_vec(&mut self.heap.tasks.suspended, 1)?;
+        }
         let mut handlers = Vec::new();
         let base = frame.start();
         // Keep the argument prefix, locals and operands together on resume.
         frame.base -= base;
-        let segment = self.stack.get(base..).ok_or_else(invalid)?;
+        let segment = self.stack.view(base..self.stack.len())?;
         self.fuel.consume(segment.len() as u64)?;
-        self.bytes.grow_vec(&mut operands, segment.len())?;
-        operands.extend_from_slice(segment);
-        self.stack.truncate(base);
         while self
             .handlers
             .last()
@@ -226,6 +234,8 @@ impl Vm {
             h.base = h.base.checked_sub(base).ok_or_else(invalid)?;
             self.bytes.push(&mut handlers, h)?;
         }
+        operands.append_view(&mut self.bytes, segment)?;
+        self.stack.truncate(base);
         let suspended = Suspended {
             frame,
             operands,
@@ -241,8 +251,7 @@ impl Vm {
             *slot = SuspendedSlot::Live(suspended);
             i
         } else {
-            self.bytes
-                .push(&mut tasks.suspended, SuspendedSlot::Live(suspended))?;
+            tasks.suspended.push(SuspendedSlot::Live(suspended));
             tasks.suspended.len() - 1
         };
         self.subscribe(source, Action::Resume(index))?;
@@ -262,7 +271,7 @@ impl Vm {
         if !reply.rejected
             && let Some(original) = prior
         {
-            let id = self.as_promise(reply.value)?;
+            let id = self.as_promise(reply.value())?;
             self.link(out, id)?;
             self.subscribe(id, Action::Forward(out, Some(original)))?;
         } else {
@@ -282,10 +291,10 @@ impl Vm {
         self.stack.truncate(self.frame.start());
         self.heap.tasks.idle = true;
         if !reply.rejected {
-            if let Kind::Promise(source) = reply.value.kind {
+            if let Kind::Promise(source) = reply.value().kind {
                 return self.subscribe(source, Action::Root);
             }
-            if let Some(source) = self.thenable_promise(reply.value)? {
+            if let Some(source) = self.thenable_promise(reply.value())? {
                 return self.subscribe(source, Action::Root);
             }
         }
@@ -304,12 +313,12 @@ impl Vm {
                         if !state.observed
                             && let Some(reason) = state.result
                         {
-                            return self.failure(chunk, reason.value).map(Some);
+                            return self.failure(chunk, reason.value()).map(Some);
                         }
                     }
-                    return self.complete(chunk, result.value).map(Some);
+                    return self.complete(chunk, result.value()).map(Some);
                 }
-                return self.failure(chunk, result.value).map(Some);
+                return self.failure(chunk, result.value()).map(Some);
             }
             return self.suspend_host(chunk).map(Some);
         };
@@ -331,20 +340,20 @@ impl Vm {
                 tasks.idle = false;
                 self.fuel
                     .consume((suspended.operands.len() + suspended.handlers.len()) as u64)?;
-                self.bytes
-                    .grow_vec(&mut self.stack, suspended.operands.len())?;
-                self.stack.extend_from_slice(&suspended.operands);
-                self.bytes
-                    .release(suspended.operands.capacity() * size_of::<Value>());
+                let restored = self
+                    .stack
+                    .append_view(&mut self.bytes, suspended.operands.values());
+                self.bytes.release(suspended.operands.bytes());
+                restored?;
                 self.bytes
                     .grow_vec(&mut self.handlers, suspended.handlers.len())?;
                 self.bytes
                     .release(suspended.handlers.capacity() * size_of::<Handler>());
                 self.handlers.extend(suspended.handlers.into_iter().rev());
                 if reply.rejected {
-                    return self.unwind(chunk, Flow::Throw(reply.value));
+                    return self.unwind(chunk, Flow::Throw(reply.value()));
                 }
-                self.push(reply.value)?;
+                self.push(reply.value())?;
             }
             Action::Then {
                 out,
@@ -362,7 +371,7 @@ impl Vm {
                     self.push(Value::UNDEFINED)?;
                     self.push(f)?;
                     if !finally {
-                        self.push(reply.value)?;
+                        self.push(reply.value())?;
                     }
                     if let Err(e) = self.invoke(chunk, false, Some(u32::from(!finally))) {
                         if let VmError::Exception {

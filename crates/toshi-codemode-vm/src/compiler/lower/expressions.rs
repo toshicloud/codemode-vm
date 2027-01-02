@@ -131,16 +131,16 @@ impl Compiler<'_> {
                 for item in &o.properties {
                     match item {
                         ObjectPropertyKind::ObjectProperty(p) => {
-                            self.key(&p.key)?;
+                            let define = self.definition(&p.key)?;
                             self.initializer(&p.value, Self::key_name(&p.key))?;
-                            self.emit(Op::Define)?;
+                            self.emit(define)?;
                         }
                         ObjectPropertyKind::MethodProperty(p)
                             if p.kind == ObjectMethodKind::Method =>
                         {
-                            self.key(&p.key)?;
+                            let define = self.definition(&p.key)?;
                             self.function(&p.value, false, Self::key_name(&p.key))?;
-                            self.emit(Op::Define)?;
+                            self.emit(define)?;
                         }
                         ObjectPropertyKind::MethodProperty(_) => {
                             return Err(self.error("accessor properties are not supported"));
@@ -363,6 +363,18 @@ impl Compiler<'_> {
             }
         }
         Ok(argc)
+    }
+    fn definition(&mut self, key: &PropertyKey<'_>) -> Result<Op> {
+        if matches!(
+            key,
+            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+        ) && let Some(name) = Self::key_name(key)
+        {
+            let key = self.text(name)?;
+            return Ok(Op::DefineProp(self.prop_site(key)?));
+        }
+        self.key(key)?;
+        Ok(Op::Define)
     }
     pub(super) fn member_key(&mut self, m: &MemberExpression<'_>) -> Result {
         match m {

@@ -128,8 +128,7 @@ impl Vm {
         let label = v.label.join(name.label).join(msg.label);
         let name_s = self.heap.text(name)?;
         let msg_s = self.heap.text(msg)?;
-        self.fuel
-            .consume((name_s.len() + msg_s.len() + 1) as u64)?;
+        self.fuel.consume((name_s.len() + msg_s.len() + 1) as u64)?;
         if name_s.is_empty() {
             return Ok(msg.tagged(label));
         }
@@ -137,8 +136,10 @@ impl Vm {
             return Ok(name.tagged(label));
         }
         let mut out = String::new();
-        self.bytes
-            .grow_string(&mut out, name_s.len().saturating_add(2).saturating_add(msg_s.len()))?;
+        self.bytes.grow_string(
+            &mut out,
+            name_s.len().saturating_add(2).saturating_add(msg_s.len()),
+        )?;
         out.push_str(name_s);
         out.push_str(": ");
         out.push_str(msg_s);
@@ -166,8 +167,19 @@ impl Vm {
             Kind::Map(_) => Atom::TagMap,
             Kind::Set(_) => Atom::TagSet,
             Kind::Object(id) => {
-                if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) {
+                if matches!(self.heap.get(id)?, Cell::Object(f, _) if f.tag().is_some()) {
                     return self.error_string_at(v, depth);
+                }
+                if let Some((to_str, _)) = self.own_property(id, Value::atom(Atom::ToString))?
+                    && !promises::callable(to_str)
+                    && !self
+                        .own_property(id, Value::atom(Atom::ValueOf))?
+                        .is_some_and(|(vf, _)| promises::callable(vf))
+                {
+                    return Err(exception(
+                        "TypeError",
+                        "cannot convert object to primitive value",
+                    ));
                 }
                 Atom::TagObject
             }
@@ -195,7 +207,7 @@ impl Vm {
         self.bytes.push(&mut work, (root, 0usize))?;
         while let Some((id, i)) = work.pop() {
             self.fuel.consume(1)?;
-            let Some(&item) = self.heap.array(id)?.get(i) else {
+            let Some(item) = self.heap.array(id)?.get(i) else {
                 continue;
             };
             if i != 0 {
@@ -225,6 +237,23 @@ impl Vm {
             .release(work.capacity() * size_of::<(Id, usize)>());
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
     }
+    #[inline]
+    pub(super) fn numeric_unary(op: U, v: Value) -> Option<Value> {
+        let Kind::Number(Num(n)) = v.kind else {
+            return None;
+        };
+        let kind = match op {
+            U::UnaryPlus => return Some(v),
+            U::UnaryNegation => Kind::Number(Num(-n)),
+            U::BitwiseNot => Kind::Number(Num((!to_int32(n)) as f64)),
+            U::LogicalNot => Kind::Bool(n == 0. || n.is_nan()),
+            U::Void => Kind::Undefined,
+            U::Typeof => Kind::Static(Atom::TypeNumber),
+            U::Delete => return None,
+        };
+        Some(Value::new(kind).tagged(v.label))
+    }
+
     pub(super) fn unary(&mut self, op: U, v: Value) -> Exec<Value> {
         let k = match op {
             U::UnaryPlus => Kind::Number(Num(self.number(v)?)),
@@ -304,24 +333,54 @@ impl Vm {
                 let Kind::Object(id) = a.kind else {
                     return Ok(false);
                 };
-                Ok(matches!(self.heap.get(id)?, Cell::Object(_, Some(tag), _)
-                        if name == ErrorKind::Base || tag.class == name.as_str()))
+                Ok(matches!(self.heap.get(id)?, Cell::Object(f, _)
+                        if f.tag().is_some_and(|tag|name == ErrorKind::Base || tag.class == name.as_str())))
             }
             Kind::Function(_) | Kind::Native(_) => Ok(false),
             _ => Err(exception("TypeError", "invalid instanceof operand")),
         }
     }
     #[inline]
+    pub(super) fn numeric_binary(op: B, a: Value, b: Value) -> Option<Value> {
+        let (Kind::Number(Num(x)), Kind::Number(Num(y))) = (a.kind, b.kind) else {
+            return None;
+        };
+        Some(Value::new(Self::numeric_kind(op, x, y)?).tagged(a.label.join(b.label)))
+    }
+
+    #[inline]
+    pub(super) fn numeric_kind(op: B, x: f64, y: f64) -> Option<Kind> {
+        let shift = || (to_int32(y) as u32) & 31;
+        Some(match op {
+            B::LessThan => Kind::Bool(x < y),
+            B::GreaterThan => Kind::Bool(x > y),
+            B::LessEqualThan => Kind::Bool(x <= y),
+            B::GreaterEqualThan => Kind::Bool(x >= y),
+            B::Equality | B::StrictEquality => Kind::Bool(x == y),
+            B::Inequality | B::StrictInequality => Kind::Bool(x != y),
+            _ => Kind::Number(Num(match op {
+                B::Addition => x + y,
+                B::Subtraction => x - y,
+                B::Multiplication => x * y,
+                B::Division => x / y,
+                B::Remainder => x % y,
+                B::Exponential if y.is_nan() || (x.abs() == 1. && y.is_infinite()) => f64::NAN,
+                B::Exponential => x.powf(y),
+                B::BitwiseOR => (to_int32(x) | to_int32(y)) as f64,
+                B::BitwiseXOR => (to_int32(x) ^ to_int32(y)) as f64,
+                B::BitwiseAnd => (to_int32(x) & to_int32(y)) as f64,
+                B::ShiftLeft => (to_int32(x) << shift()) as f64,
+                B::ShiftRight => (to_int32(x) >> shift()) as f64,
+                B::ShiftRightZeroFill => ((to_int32(x) as u32) >> shift()) as f64,
+                _ => return None,
+            })),
+        })
+    }
+
+    #[inline]
     pub(super) fn binary(&mut self, op: B, a: Value, b: Value) -> Exec<Value> {
-        if let (Kind::Number(Num(x)), Kind::Number(Num(y))) = (a.kind, b.kind) {
-            let v = match op {
-                B::Addition => Value::number(x + y),
-                B::Subtraction => Value::number(x - y),
-                B::LessThan => Value::new(Kind::Bool(x < y)),
-                B::GreaterThan => Value::new(Kind::Bool(x > y)),
-                _ => return self.binary_general(op, a, b),
-            };
-            return Ok(v.tagged(a.label.join(b.label)));
+        if let Some(value) = Self::numeric_binary(op, a, b) {
+            return Ok(value);
         }
         self.binary_general(op, a, b)
     }
@@ -344,11 +403,27 @@ impl Vm {
                 }
                 if op == B::Addition && (a.string() || b.string()) {
                     let (s, t) = (self.stringify(a)?, self.stringify(b)?);
+                    let combined = s.label.join(t.label);
+                    let (s_len, t_len) = (self.heap.text(s)?.len(), self.heap.text(t)?.len());
+                    if t_len == 0 {
+                        return Ok(s.tagged(combined));
+                    }
+                    if s_len == 0 {
+                        return Ok(t.tagged(combined));
+                    }
+                    let total = s_len.checked_add(t_len).ok_or_else(|| VmError::OutOfMemory {
+                        requested: usize::MAX,
+                        used: self.bytes.used(),
+                        limit: self.bytes.limit(),
+                    })?;
+                    self.fuel.consume(total as u64)?;
                     let mut out = String::new();
-                    self.append_text(&mut out, s)?;
-                    self.append_text(&mut out, t)?;
-                    return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?))
-                        .tagged(s.label.join(t.label)));
+                    self.bytes.try_reserve_string(&mut out, total)?;
+                    out.push_str(self.heap.text(s)?);
+                    out.push_str(self.heap.text(t)?);
+                    return Ok(
+                        Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(combined)
+                    );
                 }
                 if matches!(
                     op,
@@ -369,25 +444,7 @@ impl Vm {
                     }))
                 } else {
                     let (x, y) = (self.number(a)?, self.number(b)?);
-                    let shift = (to_int32(y) as u32) & 31;
-                    Kind::Number(Num(match op {
-                        B::Addition => x + y,
-                        B::Subtraction => x - y,
-                        B::Multiplication => x * y,
-                        B::Division => x / y,
-                        B::Remainder => x % y,
-                        B::Exponential if y.is_nan() || (x.abs() == 1. && y.is_infinite()) => {
-                            f64::NAN
-                        }
-                        B::Exponential => x.powf(y),
-                        B::BitwiseOR => (to_int32(x) | to_int32(y)) as f64,
-                        B::BitwiseXOR => (to_int32(x) ^ to_int32(y)) as f64,
-                        B::BitwiseAnd => (to_int32(x) & to_int32(y)) as f64,
-                        B::ShiftLeft => (to_int32(x) << shift) as f64,
-                        B::ShiftRight => (to_int32(x) >> shift) as f64,
-                        B::ShiftRightZeroFill => ((to_int32(x) as u32) >> shift) as f64,
-                        _ => return Err(invalid()),
-                    }))
+                    Self::numeric_kind(op, x, y).ok_or_else(invalid)?
                 }
             }
         };
@@ -398,6 +455,38 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_operators_preserve_labels_and_js_edges() {
+        for (op, x, y, expected) in [
+            (B::LessEqualThan, f64::NAN, 1., Kind::Bool(false)),
+            (B::GreaterEqualThan, 0., f64::NAN, Kind::Bool(false)),
+            (B::StrictEquality, f64::NAN, f64::NAN, Kind::Bool(false)),
+            (B::Inequality, f64::NAN, f64::NAN, Kind::Bool(true)),
+            (B::StrictInequality, -0., 0., Kind::Bool(false)),
+            (
+                B::ShiftRightZeroFill,
+                -1.,
+                32.,
+                Kind::Number(Num(4_294_967_295.)),
+            ),
+            (B::ShiftRight, 4_294_967_295., 1., Kind::Number(Num(-1.))),
+            (B::ShiftLeft, 1., -1., Kind::Number(Num(-2_147_483_648.))),
+        ] {
+            let value = Vm::numeric_binary(
+                op,
+                Value::number(x).tagged(Label::SECRET),
+                Value::number(y).tagged(Label::UNTRUSTED_EXTERNAL),
+            )
+            .unwrap();
+            assert_eq!(value.kind, expected);
+            assert!(value.label.is_secret() && value.label.is_untrusted());
+        }
+        let Some(Kind::Number(Num(n))) = Vm::numeric_kind(B::Exponential, -1., f64::INFINITY)
+        else {
+            panic!("expected numeric power");
+        };
+        assert!(n.is_nan());
+    }
     #[test]
     fn derived_values_join_labels_but_sibling_fields_are_isolated() -> Exec {
         let mut vm = Vm::new(VmConfig::default());

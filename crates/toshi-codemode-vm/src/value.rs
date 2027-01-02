@@ -1,6 +1,10 @@
 //! Copyable execution values. Heap references never escape the VM that owns them.
 use crate::{ConsoleLevel, Label};
 mod atoms;
+mod nanbox;
+mod storage;
+pub(crate) use nanbox::RawValue;
+pub(crate) use storage::{ObjectFields, ValueVec, Values};
 mod builtins;
 pub(crate) use atoms::{Atom, ErrorKind};
 pub(crate) use builtins::{BuiltinId as Bi, Family};
@@ -18,8 +22,7 @@ pub(crate) enum Native {
     Prototype(ProtoId),
     Promise,
     PromiseMethod(PromiseMethod),
-    PromiseResolve(Id, u32),
-    PromiseReject(Id, u32),
+    Resolver(Id),
     Tools,
     Mcp,
     Server(Id),
@@ -60,9 +63,35 @@ pub(crate) enum PromiseMethod {
     FromAsync,
 }
 
-// Keep the full IEEE-754 value, but require only the alignment of an arena ID.
-// This lets Kind fit in three words and leaves a fourth for provenance.
-// Destructure by value: never take a reference to the packed field.
+impl ProtoId {
+    pub(crate) const ALL: &[Self] = &[
+        Self::Object,
+        Self::Array,
+        Self::String,
+        Self::Number,
+        Self::Map,
+        Self::Uint8Array,
+    ];
+}
+impl PromiseMethod {
+    pub(crate) const ALL: &[Self] = &[
+        Self::Then,
+        Self::Catch,
+        Self::Finally,
+        Self::Resolve,
+        Self::Reject,
+        Self::All,
+        Self::AllSettled,
+        Self::Race,
+        Self::Any,
+        Self::WithResolvers,
+        Self::Try,
+        Self::FromAsync,
+    ];
+}
+impl ConsoleLevel {
+    pub(crate) const ALL: &[Self] = &[Self::Log, Self::Info, Self::Warn, Self::Error];
+}
 #[repr(Rust, packed(4))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Num(pub f64);
@@ -136,12 +165,7 @@ impl Value {
             | Kind::Object(i)
             | Kind::Function(i)
             | Kind::Promise(i)
-            | Kind::Native(
-                Native::Tool(i)
-                | Native::Server(i)
-                | Native::PromiseResolve(i, _)
-                | Native::PromiseReject(i, _),
-            ) => Some(i),
+            | Kind::Native(Native::Tool(i) | Native::Server(i) | Native::Resolver(i)) => Some(i),
             _ => None,
         }
     }
@@ -154,24 +178,103 @@ impl Value {
 }
 
 #[test]
-fn tagging_preserves_full_width_payloads() {
-    let label = Label::SECRET.join(Label::UNTRUSTED_EXTERNAL);
-    for bits in [(-0.0_f64).to_bits(), 0x7ff8_1234_5678_9abc, u64::MAX] {
-        let value = Value::number(f64::from_bits(bits)).tagged(label);
-        let Kind::Number(Num(n)) = value.kind else {
-            panic!()
-        };
-        assert_eq!(n.to_bits(), bits);
-        assert_eq!(value.label, label);
+fn raw_numbers() {
+    for n in [
+        0.,
+        -0.,
+        f64::MIN,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+    ] {
+        let raw = RawValue::encode(Kind::Number(Num(n)));
+        assert!(raw.is_number());
+        assert_eq!(raw.as_number().to_bits(), n.to_bits());
+        assert_eq!(raw.id(), None);
+    }
+    for bits in [
+        0x7ff0_0000_0000_0001,
+        0xfff0_0000_0000_0001,
+        0x7ff8_1234_5678_9abc,
+        0xfff8_0000_0000_0000,
+        u64::MAX,
+    ] {
+        let raw = RawValue::number(f64::from_bits(bits));
+        assert!(raw.is_number() && raw.as_number().is_nan());
+        assert_eq!(raw.as_number().to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(raw.id(), None);
+    }
+}
+
+#[test]
+fn raw_tags() {
+    fn check(kind: Kind) {
+        let raw = RawValue::encode(kind);
+        assert!(!raw.is_number());
+        assert_eq!(raw.kind(), kind);
+        assert_eq!(raw.id(), Value::new(kind).id());
     }
     let id = u32::MAX - 1;
-    for native in [
-        Native::PromiseResolve(id, u32::MAX),
-        Native::PromiseReject(id, u32::MAX),
+    for kind in [
+        Kind::Uninitialized,
+        Kind::Hole,
+        Kind::Undefined,
+        Kind::Null,
+        Kind::Bool(false),
+        Kind::Native(Native::Console),
+        Kind::Native(Native::CodeMode),
+        Kind::Native(Native::Define),
+        Kind::Native(Native::Promise),
+        Kind::Native(Native::Tools),
+        Kind::Native(Native::Mcp),
+        Kind::Native(Native::Push),
+        Kind::Native(Native::Number),
+        Kind::Native(Native::String),
+        Kind::Native(Native::Boolean),
+        Kind::Native(Native::Array),
+        #[cfg(feature = "indirect-eval")]
+        Kind::Native(Native::Eval),
+        Kind::Text(id),
+        Kind::Array(id),
+        Kind::Object(id),
+        Kind::Function(id),
+        Kind::Promise(id),
+        Kind::Host(id),
+        Kind::Map(id),
+        Kind::Set(id),
+        Kind::RegExp(id),
+        Kind::Date(id),
+        Kind::Url(id),
+        Kind::UrlSearchParams(id),
+        Kind::Uint8Array(id),
+        Kind::Iterator(id),
+        Kind::Native(Native::Server(id)),
+        Kind::Native(Native::Tool(id)),
+        Kind::Native(Native::Resolver(id)),
+        Kind::Bool(true),
     ] {
-        let value = Value::new(Kind::Native(native)).tagged(label);
-        assert_eq!(value.kind, Kind::Native(native));
-        assert_eq!(value.id(), Some(id));
-        assert_eq!(value.label, label);
+        check(kind);
+    }
+    for &v in Atom::ALL {
+        check(Kind::Static(v));
+    }
+    for &v in Bi::ALL {
+        check(Kind::Native(Native::Builtin(v)));
+    }
+    for &v in ProtoId::ALL {
+        check(Kind::Native(Native::Prototype(v)));
+    }
+    for &v in PromiseMethod::ALL {
+        check(Kind::Native(Native::PromiseMethod(v)));
+    }
+    for &v in ConsoleLevel::ALL {
+        check(Kind::Native(Native::Log(v)));
+    }
+    for &v in ErrorKind::ALL {
+        check(Kind::Native(Native::Error(v)));
     }
 }

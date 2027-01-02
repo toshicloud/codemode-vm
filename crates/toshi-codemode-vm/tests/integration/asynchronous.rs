@@ -533,3 +533,234 @@ fn promise_with_resolvers_settles_once() {
     );
     assert_eq!(value(&mut vm), json!([true, 42, "boom"]));
 }
+
+#[test]
+fn resume_shared_str_ops_provenance_and_zero_copy() {
+    use std::sync::Arc;
+    let payload: Arc<str> = Arc::from("alpha,beta:42,gamma");
+    let mut vm = load(
+        r#"
+        const s = await tools.read();
+        return [s.length, s.slice(6, 10), s.split(","), s.match(/beta:(\d+)/)[1]];
+        "#,
+    );
+    let batch = wait(&mut vm);
+    vm.resume_shared_str(batch.to_dispatch[0].id, payload, Label::SECRET)
+        .unwrap();
+    let StepResult::Completed(out) = drive(&mut vm) else {
+        panic!("expected completion");
+    };
+    assert_eq!(
+        out.value,
+        json!([19, "beta", ["alpha", "beta:42", "gamma"], "42"])
+    );
+    assert!(vm.has_read_secret());
+    assert!(out.label.is_secret());
+
+    // Without snapshot recording, an Arc<str> larger than max_heap_bytes succeeds zero-copy.
+    let big: Arc<str> = "x".repeat(128 * 1024).into();
+    let mut vm = Vm::new(VmConfig {
+        max_heap_bytes: 64 * 1024,
+        record_snapshots: false,
+        ..Default::default()
+    });
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    vm.load(compile_script("const s = await tools.read(); return [s.length, s.slice(0, 3)];", &Default::default()).unwrap());
+    let batch = wait(&mut vm);
+    vm.resume_shared_str(batch.to_dispatch[0].id, big, Label::TRUSTED_LOCAL)
+        .unwrap();
+    let StepResult::Completed(out) = drive(&mut vm) else {
+        panic!("expected completion for zero-copy shared str");
+    };
+    assert_eq!(out.value, json!([131_072, "xxx"]));
+    assert!(!vm.has_read_secret());
+}
+
+#[cfg(feature = "snapshots")]
+#[test]
+fn resume_shared_str_round_trips_through_snapshot() {
+    use std::sync::Arc;
+    let src = r#"
+        const a = await tools.read("first");
+        const b = await tools.read("second");
+        return [a.length, a.slice(0, 5), b];
+    "#;
+    let mut vm = load(src);
+    let w1 = wait(&mut vm);
+    vm.resume_shared_str(
+        w1.to_dispatch[0].id,
+        Arc::from("hello\n\"world\""),
+        Label::SECRET,
+    )
+    .unwrap();
+    let w2 = wait(&mut vm);
+    let snap = vm.snapshot().unwrap();
+    let mut restored = Vm::restore(&snap, VmConfig::default()).unwrap();
+    vm.resume_shared_str(w2.to_dispatch[0].id, Arc::from("ok"), Label::TRUSTED_LOCAL)
+        .unwrap();
+    restored
+        .resume_shared_str(w2.to_dispatch[0].id, Arc::from("ok"), Label::TRUSTED_LOCAL)
+        .unwrap();
+    let (StepResult::Completed(orig), StepResult::Completed(replay)) =
+        (drive(&mut vm), drive(&mut restored))
+    else {
+        panic!("expected completion");
+    };
+    assert_eq!(orig.value, json!([13, "hello", "ok"]));
+    assert_eq!(replay.value, orig.value);
+    assert!(restored.has_read_secret());
+    assert!(replay.label.is_secret());
+}
+
+#[test]
+fn resume_json_str_nested_errors_depth_and_provenance() {
+    let raw = r#"{"n":42,"neg":-3.5,"ok":true,"off":false,"nil":null,"s":"hi \"🦀\"","arr":[1,[2,{"deep":"yes"}]]}"#;
+    let mut vm = load("return await tools.read();");
+    let w = wait(&mut vm);
+    vm.resume_json_str(w.to_dispatch[0].id, raw, Label::SECRET)
+        .unwrap();
+    let StepResult::Completed(out) = drive(&mut vm) else {
+        panic!("expected completion");
+    };
+    assert_eq!(out.value, serde_json::from_str::<Value>(raw).unwrap());
+    assert!(vm.has_read_secret());
+    assert!(out.label.is_secret());
+
+    // Invalid JSON and trailing tokens return SyntaxError without settling the call.
+    let mut vm = load("return await tools.read();");
+    let w = wait(&mut vm);
+    for bad in ["{broken", "123 trailing"] {
+        let err = vm
+            .resume_json_str(w.to_dispatch[0].id, bad, Label::TRUSTED_LOCAL)
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::Runtime(ref rt) if rt.kind == "SyntaxError"),
+            "expected SyntaxError for {bad:?}, got {err:?}"
+        );
+    }
+    vm.resume_json_str(w.to_dispatch[0].id, "7", Label::TRUSTED_LOCAL)
+        .unwrap();
+    assert_eq!(value(&mut vm), json!(7));
+
+    // Depth limit enforced for both small custom limits and default 128 limit.
+    for (limit, depth) in [(8, 10), (128, 140)] {
+        let mut vm = Vm::new(VmConfig {
+            max_call_depth: limit,
+            ..Default::default()
+        });
+        vm.register_tool("read", EffectClass::PureRead).unwrap();
+        vm.load(compile_script("return await tools.read();", &Default::default()).unwrap());
+        let w = wait(&mut vm);
+        let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let err = vm
+            .resume_json_str(w.to_dispatch[0].id, &nested, Label::TRUSTED_LOCAL)
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::CallDepthExceeded { limit: l } if l == limit),
+            "expected CallDepthExceeded({limit}), got {err:?}"
+        );
+    }
+}
+
+#[cfg(feature = "snapshots")]
+#[test]
+fn resume_json_str_round_trips_through_snapshot() {
+    let src = r#"
+        const a = await tools.read("a");
+        const b = await tools.read("b");
+        return { a, b };
+    "#;
+    let mut vm = load(src);
+    let w1 = wait(&mut vm);
+    vm.resume_json_str(
+        w1.to_dispatch[0].id,
+        r#"{"items":[1,2,3],"flag":true}"#,
+        Label::SECRET,
+    )
+    .unwrap();
+    let w2 = wait(&mut vm);
+    let snap = vm.snapshot().unwrap();
+    let mut restored = Vm::restore(&snap, VmConfig::default()).unwrap();
+    vm.resume_json_str(w2.to_dispatch[0].id, r#"null"#, Label::TRUSTED_LOCAL)
+        .unwrap();
+    restored
+        .resume_json_str(w2.to_dispatch[0].id, r#"null"#, Label::TRUSTED_LOCAL)
+        .unwrap();
+    let (StepResult::Completed(orig), StepResult::Completed(replay)) =
+        (drive(&mut vm), drive(&mut restored))
+    else {
+        panic!("expected completion");
+    };
+    assert_eq!(
+        orig.value,
+        json!({ "a": { "items": [1, 2, 3], "flag": true }, "b": null })
+    );
+    assert_eq!(replay.value, orig.value);
+    assert!(restored.has_read_secret());
+    assert!(replay.label.is_secret());
+}
+
+#[test]
+fn lazy_call_site_formats_exact_js_frame_on_reject() {
+    let mut vm = load(
+        r#"async function inner() {
+    return await tools.read();
+}
+async function outer() {
+    return await inner();
+}
+try {
+    await outer();
+} catch (err) {
+    return err.stack;
+}"#,
+    );
+    let w = wait(&mut vm);
+    vm.reject_with_detail_labeled(
+        w.to_dispatch[0].id,
+        "denied",
+        "boom",
+        Some("quota"),
+        Some("fetch"),
+        Label::TRUSTED_LOCAL,
+    )
+    .unwrap();
+    let stack = value(&mut vm);
+    let s = stack.as_str().unwrap();
+    assert!(s.starts_with("ToolError: boom\n    at inner (2:"), "{s}");
+    assert!(s.contains("\n    at outer (5:"), "{s}");
+    assert!(s.contains("\n    at <script> (8:"), "{s}");
+}
+
+#[test]
+fn effects_map_handles_many_tools_and_updates() {
+    let mut vm = Vm::new(VmConfig::default());
+    for i in 0..50 {
+        vm.register_tool(&format!("t{i}"), EffectClass::PureRead)
+            .unwrap();
+    }
+    vm.register_tool("t49", EffectClass::Mutating).unwrap();
+    vm.load(
+        compile_script(
+            r#"
+            const a = await tools.t0();
+            const b = await tools.t49();
+            let err = "";
+            try { await tools.missing(); } catch (e) { err = e.name; }
+            return [a, b, err];
+            "#,
+            &Default::default(),
+        )
+        .unwrap(),
+    );
+    let w = wait(&mut vm);
+    assert_eq!(w.to_dispatch.len(), 1);
+    assert_eq!(w.to_dispatch[0].effect, EffectClass::PureRead);
+    vm.resume(w.to_dispatch[0].id, json!("zero"), Label::TRUSTED_LOCAL)
+        .unwrap();
+    let w = wait(&mut vm);
+    assert_eq!(w.to_dispatch[0].effect, EffectClass::Mutating);
+    vm.resume(w.to_dispatch[0].id, json!("forty-nine"), Label::TRUSTED_LOCAL)
+        .unwrap();
+    assert_eq!(value(&mut vm), json!(["zero", "forty-nine", "ToolError"]));
+}

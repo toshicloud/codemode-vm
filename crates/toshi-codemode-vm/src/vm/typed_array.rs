@@ -228,9 +228,9 @@ impl Vm {
     ) -> Exec<Value> {
         let receiver = receiver.tagged(self.heap.label(receiver)?);
         let list = args.values(self)?;
-        let a = list.first().copied().unwrap_or(Value::UNDEFINED);
-        let b = list.get(1).copied().unwrap_or(Value::UNDEFINED);
-        let c = list.get(2).copied().unwrap_or(Value::UNDEFINED);
+        let a = list.first().unwrap_or(Value::UNDEFINED);
+        let b = list.get(1).unwrap_or(Value::UNDEFINED);
+        let c = list.get(2).unwrap_or(Value::UNDEFINED);
         let a = a.tagged(self.heap.label(a)?);
         let b = b.tagged(self.heap.label(b)?);
         match method {
@@ -258,7 +258,7 @@ impl Vm {
                     let mut label = a.label;
                     for (i, slot) in data.iter_mut().enumerate() {
                         self.fuel.consume(1)?;
-                        let item = *self.heap.array(src)?.get(i).ok_or_else(invalid)?;
+                        let item = self.heap.array(src)?.get(i).ok_or_else(invalid)?;
                         if item.kind == Kind::Hole {
                             continue;
                         }
@@ -380,7 +380,7 @@ impl Vm {
                 let filled = (|| -> Exec {
                     for (i, slot) in tmp.iter_mut().enumerate() {
                         self.fuel.consume(1)?;
-                        let item = *self.heap.array(src)?.get(i).ok_or_else(invalid)?;
+                        let item = self.heap.array(src)?.get(i).ok_or_else(invalid)?;
                         label = label.join(self.heap.label(item)?);
                         *slot = if item.kind == Kind::Hole {
                             0

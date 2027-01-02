@@ -44,6 +44,24 @@ pub(crate) struct PropSite {
     pub ic: u32,
 }
 
+/// Original instruction count and peak stack growth for a numeric local update.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Update {
+    Compound,
+    Prefix,
+    Postfix,
+}
+
+impl Update {
+    pub fn steps(self, discard: bool) -> u32 {
+        (match self {
+            Self::Compound => 4,
+            Self::Prefix => 5,
+            Self::Postfix => 7,
+        }) + u32::from(discard)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Op {
     Constant(u32),
@@ -65,6 +83,13 @@ pub(crate) enum Op {
     ClearLocals(u16, u16),
     InitVar(u16),
     GetLocal(u16),
+    // Each replaces only the first GetLocal; the original tail remains
+    // executable when the VM has to single-step through a boundary.
+    AddLocalI8(u16, i8, Update, bool),
+    GetLocal2(u16, u16),
+    LessLocalJump(u16, u16, u32),
+    LessLocalConstJump(u16, u32, u32),
+    GetPropLocal(u16, PropSite),
     SetLocal(u16, Store),
     Capture,
     Exit,
@@ -88,6 +113,8 @@ pub(crate) enum Op {
     Object,
     Merge,
     Define,
+    /// Like SetProp, but leave the object rather than the assigned value.
+    DefineProp(PropSite),
     Get,
     /// Retain base and key below the value for a compound assignment.
     GetKeep,

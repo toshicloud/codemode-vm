@@ -89,8 +89,8 @@ impl Driver {
 fn callable(v: Value) -> bool {
     matches!(v.kind, Kind::Function(_) | Kind::Native(_))
 }
-fn argument(args: &[Value], index: usize) -> Value {
-    args.get(index).copied().unwrap_or(Value::UNDEFINED)
+fn argument(args: Values<'_>, index: usize) -> Value {
+    args.get(index).unwrap_or(Value::UNDEFINED)
 }
 
 impl Vm {
@@ -177,7 +177,7 @@ impl Vm {
             Bi::MapGroupBy => {
                 d.source = Value::new(Kind::Array(self.iterable(a)?)).tagged(a.label);
                 d.this = Value::UNDEFINED;
-                let id = self.alloc(Cell::Array(Vec::new()))?;
+                let id = self.alloc(Cell::Array(ValueVec::default()))?;
                 d.output = Value::new(Kind::Map(id)).tagged(a.label);
                 d.label = a.label.join(d.callback.label);
             }
@@ -223,7 +223,7 @@ impl Vm {
                 for rank in 0..3 {
                     for i in 0..self.heap.array(id)?.len() {
                         self.fuel.consume(1)?;
-                        let value = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                        let value = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                         let bucket = match value.kind {
                             Kind::Undefined => 1,
                             Kind::Hole => 2,
@@ -298,9 +298,8 @@ impl Vm {
     }
     fn request_callback(&mut self, d: &mut Driver, args: &[Value]) -> Exec<Flow> {
         d.waiting = true;
-        self.bytes.grow_vec(&mut self.stack, args.len() + 2)?;
-        self.stack.extend_from_slice(&[d.this, d.callback]);
-        self.stack.extend_from_slice(args);
+        self.stack.extend(&mut self.bytes, &[d.this, d.callback])?;
+        self.stack.extend(&mut self.bytes, args)?;
         Ok(Flow::Normal)
     }
     pub(super) fn tick(&mut self, chunk: &Chunk) -> Exec<Flow> {
@@ -467,7 +466,6 @@ impl Vm {
             .heap
             .array(d.source.id().ok_or_else(invalid)?)?
             .get(index)
-            .copied()
             .unwrap_or(Value::new(Kind::Hole));
         let v = v.tagged(d.source.label);
         if d.name.family() == Family::Array {
@@ -500,7 +498,7 @@ impl Vm {
             }
             Bi::UrlSearchParamsForEach => {
                 let pairs = self.heap.array(d.source.id().ok_or_else(invalid)?)?;
-                let key = *pairs.get(d.index).ok_or_else(invalid)?;
+                let key = pairs.get(d.index).ok_or_else(invalid)?;
                 d.index += 1;
                 self.request_callback(d, &[v, key, d.plan])
             }
@@ -509,9 +507,8 @@ impl Vm {
                 let items = self.heap.array(v.id().ok_or_else(invalid)?)?;
                 self.fuel.consume(items.len() as u64)?;
                 d.waiting = true;
-                self.bytes.grow_vec(&mut self.stack, items.len() + 2)?;
-                self.stack.extend_from_slice(&[d.this, d.callback]);
-                self.stack.extend_from_slice(items);
+                self.stack.extend(&mut self.bytes, &[d.this, d.callback])?;
+                self.stack.append_view(&mut self.bytes, items.values())?;
                 Ok(Flow::Normal)
             }
             Bi::ArrayFrom | Bi::ObjectGroupBy | Bi::MapGroupBy => {
@@ -531,9 +528,10 @@ impl Vm {
             };
             for i in 0..self.heap.array(id)?.len() {
                 self.fuel.consume(1)?;
-                let value = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
-                if let Some(slot) = self.heap.array_mut(dest)?.get_mut(i) {
-                    *slot = value.tagged(d.label);
+                let value = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                let items = self.heap.array_mut(dest)?;
+                if i < items.len() {
+                    items.set(&mut self.bytes, i, value.tagged(d.label))?;
                 } else {
                     self.append(d.plan, value.tagged(d.label))?;
                 }
@@ -552,19 +550,24 @@ impl Vm {
             false
         } else {
             let items = self.heap.array(id)?;
-            let lhs = *items.get(m.left).ok_or_else(invalid)?;
-            let rhs = *items.get(m.right).ok_or_else(invalid)?;
+            // No decode/re-encode for the two merge operands on a trusted run.
+            if let Some(pair) = items.trusted_pair(m.left, m.right) {
+                d.waiting = true;
+                self.stack.extend(&mut self.bytes, &[d.this, d.callback])?;
+                self.stack.extend_trusted(&mut self.bytes, &pair)?;
+                return Ok(Flow::Normal);
+            }
+            let lhs = items.get(m.left).ok_or_else(invalid)?;
+            let rhs = items.get(m.right).ok_or_else(invalid)?;
             return self.request_callback(d, &[lhs, rhs]);
         };
         let cursor = if right { &mut m.right } else { &mut m.left };
-        let value = *self.heap.array(id)?.get(*cursor).ok_or_else(invalid)?;
+        let value = self.heap.array(id)?.get(*cursor).ok_or_else(invalid)?;
         *cursor += 1;
         let dest = d.output.id().ok_or_else(invalid)?;
-        *self
-            .heap
+        self.heap
             .array_mut(dest)?
-            .get_mut(d.index)
-            .ok_or_else(invalid)? = value;
+            .set(&mut self.bytes, d.index, value)?;
         d.index += 1;
         if d.index == end {
             if end == d.end {

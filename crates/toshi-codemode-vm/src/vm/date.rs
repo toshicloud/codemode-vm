@@ -392,8 +392,8 @@ impl Vm {
     }
 
     pub(super) fn make_date(&mut self, tv: f64, label: Label) -> Exec<Value> {
-        let mut items = Vec::new();
-        self.bytes.push(&mut items, Value::number(time_clip(tv)))?;
+        let mut items = ValueVec::default();
+        items.push(&mut self.bytes, Value::number(time_clip(tv)))?;
         let id = self.alloc(Cell::Array(items))?;
         Ok(Value::new(Kind::Date(id)).tagged(label))
     }
@@ -402,7 +402,7 @@ impl Vm {
         let Kind::Date(id) = obj.kind else {
             return Err(exception("TypeError", "expected Date"));
         };
-        match self.heap.array(id)?.first().copied() {
+        match self.heap.array(id)?.first() {
             Some(Value {
                 kind: Kind::Number(Num(n)),
                 ..
@@ -468,7 +468,7 @@ impl Vm {
                     return self.make_date(now, Label::TRUSTED_LOCAL);
                 }
                 if argc == 1 {
-                    let arg = *args.values(self)?.first().ok_or_else(invalid)?;
+                    let arg = args.values(self)?.first().ok_or_else(invalid)?;
                     let label = arg.label;
                     let tv = match arg.kind {
                         Kind::Date(_) => self.date_time(arg)?,
@@ -486,7 +486,7 @@ impl Vm {
                 let count = argc.min(7);
                 for (i, slot) in nums.iter_mut().take(count).enumerate() {
                     self.fuel.consume(1)?;
-                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                    let v = args.values(self)?.get(i).ok_or_else(invalid)?;
                     label = label.join(v.label);
                     *slot = self.number(v)?;
                 }
@@ -511,7 +511,7 @@ impl Vm {
                 let count = argc.min(7);
                 for (i, slot) in nums.iter_mut().take(count).enumerate() {
                     self.fuel.consume(1)?;
-                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                    let v = args.values(self)?.get(i).ok_or_else(invalid)?;
                     label = label.join(v.label);
                     *slot = self.number(v)?;
                 }

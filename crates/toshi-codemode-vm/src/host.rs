@@ -23,6 +23,9 @@ use crate::regex_engine::CompiledRegex;
 pub struct Label(u8);
 
 impl Label {
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits & 3)
+    }
     /// Local trusted data (workspace files, local LSP diagnostics, trusted tool metadata).
     pub const TRUSTED_LOCAL: Self = Self(0);
     /// Data originating from external/untrusted sources (web pages, remote APIs, untrusted inputs).
