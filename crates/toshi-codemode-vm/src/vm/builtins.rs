@@ -1,6 +1,19 @@
 //! Frozen intrinsic namespaces. No global or prototype table is writable by JS.
 use super::*;
 
+pub(super) fn prototype_methods(name: &str) -> &'static [(&'static str, &'static str)] {
+    match name {
+        "Object" => &[
+            ("hasOwnProperty", "Object.hasOwnProperty"),
+            ("toString", "Object.toString"),
+        ],
+        "Array" => &[("toString", "Array.toString")],
+        "String" => &[("localeCompare", "String.localeCompare")],
+        "Number" => &[("toLocaleString", "Number.toLocaleString")],
+        _ => &[],
+    }
+}
+
 impl Vm {
     pub(super) fn builtin_get(&mut self, obj: Value, key: Value) -> Exec<Option<Value>> {
         let name = self.heap.text(key)?;
@@ -12,7 +25,21 @@ impl Vm {
         };
         dest.copy_from_slice(name.as_bytes());
         let key = std::str::from_utf8(dest).map_err(|_| invalid())?;
+        if key == "prototype" {
+            let name = match obj.kind {
+                Kind::Native(Native::Builtin("Object")) => "Object",
+                Kind::Native(Native::Array) => "Array",
+                Kind::Native(Native::String) => "String",
+                Kind::Native(Native::Number) => "Number",
+                _ => return Ok(None),
+            };
+            return Ok(Some(Value::new(Kind::Native(Native::Prototype(name)))));
+        }
         match obj.kind {
+            Kind::Native(Native::Prototype(name)) => Ok(prototype_methods(name)
+                .iter()
+                .find(|(property, _)| *property == key)
+                .map(|&(_, method)| Value::new(Kind::Native(Native::Builtin(method))))),
             Kind::Array(id) => {
                 if let Cell::Match(m) = self.heap.get(id)? {
                     let (meta1, meta2, groups) = (&m.index, &m.input, &m.groups);

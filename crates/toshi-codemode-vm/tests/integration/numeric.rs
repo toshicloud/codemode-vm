@@ -16,6 +16,54 @@ fn run(src: &str) -> Value {
 }
 
 #[test]
+fn locale_number_format_groups_rounds_and_handles_special_values() {
+    assert_eq!(
+        run(
+            r#"return [(-1234567.8906).toLocaleString("en-US"), (42).toLocaleString(),
+                       Number.prototype.toLocaleString.call(1234.5), (-0).toLocaleString(),
+                       Infinity.toLocaleString(), NaN.toLocaleString(), (999.9995).toLocaleString(),
+                       (1e-8).toLocaleString(), (1e21).toLocaleString()]"#
+        ),
+        json!([
+            "-1,234,567.891",
+            "42",
+            "1,234.5",
+            "-0",
+            "∞",
+            "NaN",
+            "1,000",
+            "0",
+            "1,000,000,000,000,000,000,000"
+        ])
+    );
+}
+
+#[test]
+fn own_property_names_include_non_enumerables_in_key_order() {
+    assert_eq!(
+        run(r#"
+        const names = Object.getOwnPropertyNames;
+        let caught;
+        try { names(null) } catch (e) { caught = e.name }
+        return [names({z:1, 3:2, 1:3}), names([, 1]), names("😀"), names(2),
+                names(new Error("bad")).includes("stack"), names(/x/), caught,
+                names(Object.prototype).includes("toString"), names(/a/.exec("a"))];
+        "#),
+        json!([
+            ["1", "3", "z"],
+            ["1", "length"],
+            ["0", "1", "length"],
+            [],
+            true,
+            ["lastIndex"],
+            "TypeError",
+            true,
+            ["0", "length", "index", "input", "groups"]
+        ])
+    );
+}
+
+#[test]
 fn number_parsing_uses_longest_valid_prefix() {
     assert_eq!(
         run(r#"return [

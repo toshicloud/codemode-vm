@@ -14,7 +14,7 @@ impl Chunk {
         for op in &mut other.code {
             match op {
                 Op::Closure(i) => *i = i.checked_add(functions).ok_or(VmError::Snapshot)?,
-                Op::Constant(i) | Op::Global(i, _) => {
+                Op::Constant(i) | Op::Global(i, _) | Op::Constructor(Some(i)) => {
                     *i = i.checked_add(constants).ok_or(VmError::Snapshot)?
                 }
                 Op::Branch(_, t)

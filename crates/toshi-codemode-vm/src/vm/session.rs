@@ -417,7 +417,11 @@ impl Vm {
         self.bytes.release(body.capacity());
         match result {
             Ok(p) => Ok(p.chunk),
-            Err(VmError::Compile(_)) => Err(exception("SyntaxError", "invalid helper expression")),
+            Err(VmError::Compile(ce)) => Err(exception_owned(
+                "SyntaxError",
+                format!("invalid helper expression: {ce}"),
+                Label::TRUSTED_LOCAL,
+            )),
             Err(e) => Err(e),
         }
     }

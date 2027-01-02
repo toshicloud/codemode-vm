@@ -268,7 +268,17 @@ fn indirect_eval_enforces_compile_options_known_tools() {
     vm.register_tool("read", EffectClass::PureRead).unwrap();
     load(&mut vm, "return eval('() => tools.nope()')();");
     let err = drive(&mut vm);
-    assert!(format!("{err:?}").contains("SyntaxError"), "{err:?}");
+    let StepResult::Failed(report) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(report.error.kind, "SyntaxError");
+    assert!(
+        report
+            .error
+            .message
+            .contains("unknown tool `tools.nope` (line 1, col "),
+        "{report:?}"
+    );
     load(&mut vm, "return eval('() => typeof tools.read')();");
     assert_eq!(result(&mut vm).value, json!("function"));
 }

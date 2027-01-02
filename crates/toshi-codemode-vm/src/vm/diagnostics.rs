@@ -97,16 +97,20 @@ impl Vm {
             VmError::FuelExhausted { .. } => Some("FuelExhausted"),
             VmError::OutOfMemory { .. } => Some("OutOfMemory"),
             VmError::CallDepthExceeded { .. } => Some("CallDepthExceeded"),
+            VmError::Unimplemented(_) => Some("TypeError"),
             _ => None,
         };
         let mut message = String::new();
         self.bytes.grow_string(&mut message, 160)?;
-        let resource_error = if kind.is_none() {
-            message.push_str("execution stopped");
+        let resource_error = if let VmError::Unimplemented(what) = cause {
+            write!(message, "not implemented: {what}").map_err(|_| invalid())?;
             None
-        } else {
+        } else if kind.is_some() {
             write!(message, "{cause}").map_err(|_| invalid())?;
             Some(cause)
+        } else {
+            message.push_str("execution stopped");
+            None
         };
         let mut error =
             RuntimeError::new(self.bytes.copy(kind.unwrap_or("ExecutionError"))?, message);

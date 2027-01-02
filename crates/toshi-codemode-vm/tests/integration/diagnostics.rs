@@ -17,6 +17,43 @@ fn drive(vm: &mut Vm) -> StepResult {
 }
 
 #[test]
+fn unsupported_constructor_names_the_missing_feature() {
+    let mut vm = Vm::new(VmConfig::default());
+    load(&mut vm, "return new Uint16Array(4)");
+    let StepResult::Failed(report) = drive(&mut vm) else {
+        panic!("expected constructor failure");
+    };
+    assert_eq!(report.error.kind, "TypeError");
+    assert!(
+        report.error.message.contains("new Uint16Array"),
+        "{report:?}"
+    );
+    assert!(report.resource_error.is_none());
+    assert!(!report.error.stack.is_empty());
+}
+
+#[test]
+fn unimplemented_step_survives_host_shutdown() {
+    let mut vm = Vm::new(VmConfig::default());
+    vm.register_tool("read", EffectClass::PureRead).unwrap();
+    load(
+        &mut vm,
+        "await tools.read(); return new globalThis.Missing()",
+    );
+    let StepResult::Suspended(wait) = drive(&mut vm) else {
+        panic!()
+    };
+    vm.resume(wait.to_dispatch[0].id, json!(1), Label::TRUSTED_LOCAL)
+        .unwrap();
+    let StepResult::Failed(report) = drive(&mut vm) else {
+        panic!()
+    };
+    assert_eq!(report.error.kind, "TypeError");
+    assert!(report.error.message.contains("constructor"));
+    assert!(report.resource_error.is_none());
+}
+
+#[test]
 fn reference_error_names_missing_identifier() {
     for name in ["fetch".to_string(), "λ".repeat(90)] {
         let mut vm = Vm::new(VmConfig::default());

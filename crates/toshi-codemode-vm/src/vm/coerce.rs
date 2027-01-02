@@ -174,6 +174,7 @@ impl Vm {
             Kind::Native(
                 Native::Console
                 | Native::CodeMode
+                | Native::Prototype(_)
                 | Native::Builtin("Reflect"),
             ) => "[object Object]",
             Kind::Function(_) | Kind::Native(_) => "function () { [native code] }",
@@ -238,6 +239,7 @@ impl Vm {
                 Kind::Text(_) | Kind::Static(_) => "string",
                 Kind::Native(
                     Native::Builtin("Math" | "JSON" | "Reflect")
+                    | Native::Prototype(_)
                     | Native::Console
                     | Native::CodeMode
                     | Native::Tools

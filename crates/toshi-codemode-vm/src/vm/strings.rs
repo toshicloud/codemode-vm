@@ -126,6 +126,7 @@ impl Vm {
         }
         let method = match key {
             "toString" => "String.toString",
+            "localeCompare" => "String.localeCompare",
             "valueOf" => "String.valueOf",
             "slice" => "String.slice",
             "substring" => "String.substring",
@@ -268,6 +269,18 @@ impl Vm {
         let mut label = text.label.join(first.label);
         let mut out = String::new();
         match method {
+            "String.localeCompare" => {
+                let other = self.stringify(first)?;
+                let (a, b) = (self.heap.text(text)?, self.heap.text(other)?);
+                self.fuel.consume_bytes(a.len().saturating_add(b.len()))?;
+                // No Intl or process locale: compare folded text, lowercase first on ties.
+                let order = a
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .cmp(b.chars().flat_map(char::to_lowercase))
+                    .then_with(|| b.cmp(a));
+                return Ok(Value::number(order as i8 as f64).tagged(label.join(other.label)));
+            }
             "String.slice" | "String.substring" => {
                 label = label.join(second.label);
                 let len = self.heap.units(&mut self.fuel, text)?;

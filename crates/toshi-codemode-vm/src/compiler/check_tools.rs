@@ -90,7 +90,8 @@ fn closest<'a>(
     let mut row = Vec::new();
     bytes.grow_vec(&mut row, width)?;
     let mut best = None;
-    let mut distance = usize::MAX;
+    // Allow one typo in short names and up to three in longer tool paths.
+    let mut distance = (width / 3).clamp(1, 3) + 1;
     let mut work = 2_000_000usize;
     for candidate in known {
         let Some(left) = work.checked_sub(width.saturating_mul(candidate.len())) else {

@@ -8,6 +8,7 @@ impl Vm {
     pub(super) fn numeric_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let method = match obj.kind {
             Kind::Number(_) if key == "toString" => "Number.toString",
+            Kind::Number(_) if key == "toLocaleString" => "Number.toLocaleString",
             Kind::Number(_) if key == "valueOf" => "Number.valueOf",
             Kind::Number(_) if key == "toFixed" => "Number.toFixed",
             Kind::Native(Native::Number) => match key {
@@ -76,6 +77,7 @@ impl Vm {
                 "hasOwn" => "Object.hasOwn",
                 "create" => "Object.create",
                 "getOwnPropertyDescriptor" => "Object.getOwnPropertyDescriptor",
+                "getOwnPropertyNames" => "Object.getOwnPropertyNames",
                 "groupBy" => "Object.groupBy",
                 "is" => "Object.is",
                 _ => return Ok(None),
@@ -108,6 +110,8 @@ impl Vm {
             }
             "Math" => Err(exception("TypeError", "Math is not callable")),
             "Object.hasOwnProperty" => self.object_call("Object.hasOwn", args, receiver, a),
+            "Object.toString" => self.object_tag(receiver),
+            "Number.toLocaleString" => self.locale_number(receiver),
             "Number.toString" => self.number_string(receiver, a),
             "Number.valueOf" => {
                 if !matches!(receiver.kind, Kind::Number(_)) {
@@ -358,6 +362,72 @@ impl Vm {
         Ok(self
             .text(std::str::from_utf8(&buf[start..end]).map_err(|_| invalid())?)?
             .tagged(label))
+    }
+
+    // Deterministic en-US decimal format, independent of the host locale. Round
+    // the shortest JS decimal (not its binary approximation) to three places.
+    fn locale_number(&mut self, receiver: Value) -> Exec<Value> {
+        let Kind::Number(n) = receiver.kind else {
+            return Err(exception("TypeError", "expected number"));
+        };
+        if !n.is_finite() {
+            let text = if n.is_nan() {
+                "NaN"
+            } else if n < 0. {
+                "-∞"
+            } else {
+                "∞"
+            };
+            return Ok(Value::new(Kind::Static(text)).tagged(receiver.label));
+        }
+        let mut buf = zmij_ecma::Buffer::new();
+        let text = buf.format(n.abs());
+        let (mantissa, exponent) = match text.split_once('e') {
+            Some((m, e)) => (m, e.parse::<i32>().map_err(|_| invalid())?),
+            None => (text, 0),
+        };
+        let point = mantissa.find('.').unwrap_or(mantissa.len()) as i32 + exponent;
+        // One carry digit, up to 309 integer digits and four fractional digits.
+        let mut digits = [0u8; 314];
+        let end = 1 + point.max(1) as usize;
+        if point >= -3 {
+            let start = (end as i32 - point) as usize;
+            for (slot, digit) in digits[start..end + 4]
+                .iter_mut()
+                .zip(mantissa.bytes().filter(u8::is_ascii_digit))
+            {
+                *slot = digit - b'0';
+            }
+        }
+        if digits[end + 3] >= 5 {
+            for digit in digits[..end + 3].iter_mut().rev() {
+                *digit = (*digit + 1) % 10;
+                if *digit != 0 {
+                    break;
+                }
+            }
+        }
+        let mut out = String::new();
+        self.fuel.consume(end as u64 + 4)?;
+        self.bytes.grow_string(&mut out, end + end / 3 + 5)?;
+        if n.is_sign_negative() {
+            out.push('-');
+        }
+        let start = usize::from(digits[0] == 0);
+        for (i, &digit) in digits[start..end].iter().enumerate() {
+            if i != 0 && (end - start - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(char::from(b'0' + digit));
+        }
+        let fraction = &digits[end..end + 3];
+        if let Some(last) = fraction.iter().rposition(|&d| d != 0) {
+            out.push('.');
+            for &digit in &fraction[..=last] {
+                out.push(char::from(b'0' + digit));
+            }
+        }
+        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(receiver.label))
     }
 
     fn format_fixed(&mut self, receiver: Value, digits: Value) -> Exec<Value> {

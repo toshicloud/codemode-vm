@@ -154,6 +154,19 @@ fn secret_ingress_is_session_local() {
 }
 
 #[test]
+fn distant_tool_names_do_not_get_suggestions() {
+    let opts = CompileOptions {
+        known_tools: Some(vec!["skill".into(), "shell".into(), "read".into()]),
+        ..Default::default()
+    };
+    let Err(VmError::Compile(err)) = compile_script("return tools.file('x')", &opts) else {
+        panic!("expected an unknown tool error");
+    };
+    assert!(err.message.contains("tools.file"));
+    assert_eq!(err.hint, None);
+}
+
+#[test]
 fn known_tools_preflight_checks_only_global_static_members() {
     let opts = CompileOptions {
         known_tools: Some(vec![

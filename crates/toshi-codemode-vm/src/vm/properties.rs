@@ -308,6 +308,7 @@ impl Vm {
                         | Native::Server(_)
                         | Native::Console
                         | Native::CodeMode
+                        | Native::Prototype(_)
                         | Native::Builtin("Math" | "JSON" | "Reflect")
                 )
             )
@@ -346,10 +347,13 @@ impl Vm {
                     v
                 } else if own && !self.heap.null_prototype(id)? {
                     Value::new(Kind::Native(Native::Builtin("Object.hasOwnProperty")))
-                } else if is_to_string
-                    && matches!(self.heap.get(id)?, Cell::Object(_, Some(_)))
-                {
-                    Value::new(Kind::Native(Native::Builtin("Error.toString")))
+                } else if is_to_string && !self.heap.null_prototype(id)? {
+                    let method = if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) {
+                        "Error.toString"
+                    } else {
+                        "Object.toString"
+                    };
+                    Value::new(Kind::Native(Native::Builtin(method)))
                 } else {
                     Value::UNDEFINED
                 }
@@ -608,7 +612,9 @@ impl Vm {
         let first = values.first().copied().unwrap_or(Value::UNDEFINED);
         let empty = values.is_empty();
         match n {
-            Native::Define | Native::CodeMode => Err(exception("TypeError", "not callable")),
+            Native::Define | Native::CodeMode | Native::Prototype(_) => {
+                Err(exception("TypeError", "not callable"))
+            }
             #[cfg(feature = "indirect-eval")]
             Native::Eval => Err(exception("TypeError", "invalid eval context")),
             Native::Builtin(name) => self.builtin_call(name, receiver, args),

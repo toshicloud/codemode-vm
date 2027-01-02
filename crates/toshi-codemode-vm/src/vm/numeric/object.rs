@@ -9,6 +9,46 @@ fn index(name: &str) -> Option<u32> {
 }
 
 impl Vm {
+    pub(super) fn object_tag(&self, receiver: Value) -> Exec<Value> {
+        let tag = match receiver.kind {
+            Kind::Undefined | Kind::Hole => "[object Undefined]",
+            Kind::Null => "[object Null]",
+            Kind::Bool(_) => "[object Boolean]",
+            Kind::Number(_) | Kind::Native(Native::Prototype("Number")) => "[object Number]",
+            Kind::Static(_) | Kind::Text(_) | Kind::Native(Native::Prototype("String")) => {
+                "[object String]"
+            }
+            Kind::Array(_) | Kind::Native(Native::Prototype("Array")) => "[object Array]",
+            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_))) => {
+                "[object Error]"
+            }
+            Kind::RegExp(_) => "[object RegExp]",
+            Kind::Date(_) => "[object Date]",
+            Kind::Map(_) => "[object Map]",
+            Kind::Set(_) => "[object Set]",
+            Kind::Promise(_) => "[object Promise]",
+            Kind::Url(_) => "[object URL]",
+            Kind::UrlSearchParams(_) => "[object URLSearchParams]",
+            Kind::Uint8Array(_) => "[object Uint8Array]",
+            Kind::Native(Native::Builtin("Math")) => "[object Math]",
+            Kind::Native(Native::Builtin("JSON")) => "[object JSON]",
+            Kind::Native(Native::Builtin("Reflect")) => "[object Reflect]",
+            Kind::Object(_)
+            | Kind::Host(_)
+            | Kind::Native(
+                Native::Console
+                | Native::CodeMode
+                | Native::Tools
+                | Native::Mcp
+                | Native::Server(_)
+                | Native::Prototype(_),
+            ) => "[object Object]",
+            Kind::Function(_) | Kind::Native(_) => "[object Function]",
+            Kind::Uninitialized => return Err(invalid()),
+        };
+        Ok(Value::new(Kind::Static(tag)).tagged(receiver.label))
+    }
+
     pub(in crate::vm) fn null_object(&mut self) -> Exec<Value> {
         let obj = self.object()?;
         self.heap.clear_prototype(obj.id().ok_or_else(invalid)?)?;
@@ -152,32 +192,57 @@ impl Vm {
                 self.set(desc, Value::new(Kind::Static("configurable")), yes)?;
                 Ok(desc.tagged(label).tagged(value.label))
             }
-            "Reflect.ownKeys" => {
-                if !matches!(
-                    a.kind,
-                    Kind::Object(_)
-                        | Kind::Array(_)
-                        | Kind::Function(_)
-                        | Kind::Promise(_)
-                        | Kind::Host(_)
-                        | Kind::Map(_)
-                        | Kind::Set(_)
-                        | Kind::RegExp(_)
-                        | Kind::Date(_)
-                        | Kind::Url(_)
-                        | Kind::UrlSearchParams(_)
-                        | Kind::Uint8Array(_)
-                        | Kind::Native(_)
-                ) {
-                    return Err(exception("TypeError", "Reflect.ownKeys called on non-object"));
+            "Object.getOwnPropertyNames" | "Reflect.ownKeys" => {
+                if method == "Reflect.ownKeys"
+                    && !matches!(
+                        a.kind,
+                        Kind::Object(_)
+                            | Kind::Array(_)
+                            | Kind::Function(_)
+                            | Kind::Promise(_)
+                            | Kind::Host(_)
+                            | Kind::Map(_)
+                            | Kind::Set(_)
+                            | Kind::RegExp(_)
+                            | Kind::Date(_)
+                            | Kind::Url(_)
+                            | Kind::UrlSearchParams(_)
+                            | Kind::Uint8Array(_)
+                            | Kind::Native(_)
+                    )
+                {
+                    return Err(exception(
+                        "TypeError",
+                        "Reflect.ownKeys called on non-object",
+                    ));
                 }
                 let out = self.array()?.tagged(a.label);
                 self.for_own(a, |vm, key, _| vm.append(out, key))?;
-                if let Kind::Object(id) = a.kind
-                    && let Cell::Object(_, Some(tag)) = self.heap.get(id)?
-                    && let Some(stack) = tag.stack
-                {
-                    self.append(out, Value::new(Kind::Static("stack")).tagged(stack.label))?;
+                let extra: &[&'static str] = match a.kind {
+                    Kind::Array(id) => match self.heap.get(id)? {
+                        Cell::Match(m) if m.input.kind == Kind::Hole => &["length", "raw"],
+                        Cell::Match(_) => &["length", "index", "input", "groups"],
+                        _ => &["length"],
+                    },
+                    Kind::Static(_) | Kind::Text(_) => &["length"],
+                    Kind::RegExp(_) => &["lastIndex"],
+                    Kind::Object(id)
+                        if let Cell::Object(_, Some(tag)) = self.heap.get(id)?
+                            && let Some(stack) = tag.stack =>
+                    {
+                        self.append(out, Value::new(Kind::Static("stack")).tagged(stack.label))?;
+                        &[]
+                    }
+                    Kind::Native(Native::Prototype(name)) => {
+                        for &(key, _) in builtins::prototype_methods(name) {
+                            self.append(out, Value::new(Kind::Static(key)).tagged(a.label))?;
+                        }
+                        &[]
+                    }
+                    _ => &[],
+                };
+                for &name in extra {
+                    self.append(out, Value::new(Kind::Static(name)).tagged(a.label))?;
                 }
                 Ok(out)
             }

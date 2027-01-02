@@ -3,30 +3,47 @@
 use std::borrow::Cow;
 
 use super::RegexFlags;
+use crate::arena::exception;
 use crate::budget::{ByteBudget, FuelBudget};
 use crate::error::VmError;
-use crate::host::Label;
-use fancy_regex::{Expr, Regex, RegexBuilder};
+use fancy_regex::{CompileError, Error, Expr, Regex, RegexBuilder, RuntimeError};
 
 const BACKTRACK_LIMIT: usize = 100_000;
 const INPUT_LIMIT: usize = 256 * 1024;
-const LIMIT: VmError = VmError::Exception {
-    kind: "RangeError",
-    message: Cow::Borrowed("regex execution limit exceeded"),
-    label: Label::TRUSTED_LOCAL,
-};
 
 pub(super) fn charge(input: &str, fuel: &mut FuelBudget) -> Result<(), VmError> {
     // Lookbehind may inspect the prefix. The library limits backtracks, not
     // forward scans, so also bound the whole input, even at nonzero offsets.
     if input.len() > INPUT_LIMIT {
-        return Err(LIMIT);
+        return Err(exception("RangeError", "lookaround input exceeds 256 KiB"));
     }
     fuel.consume(BACKTRACK_LIMIT as u64 + input.len() as u64)
 }
 
-pub(super) fn runtime(_: fancy_regex::Error) -> VmError {
-    LIMIT
+pub(super) fn runtime(err: Error) -> VmError {
+    let reason = match err {
+        Error::RuntimeError(RuntimeError::BacktrackLimitExceeded) => {
+            "lookaround backtrack limit exceeded"
+        }
+        Error::RuntimeError(RuntimeError::StackOverflow) => "lookaround stack limit exceeded",
+        _ => "lookaround execution failed",
+    };
+    exception("RangeError", reason)
+}
+
+fn size_limit() -> VmError {
+    exception("RangeError", "lookaround program size limit exceeded")
+}
+
+fn compile_error(err: Error) -> VmError {
+    if let Error::CompileError(cause) = &err {
+        match cause.as_ref() {
+            CompileError::PatternTooComplex => return size_limit(),
+            CompileError::InnerError(e) if e.size_limit().is_some() => return size_limit(),
+            _ => {}
+        }
+    }
+    VmError::Regex(format!("lookaround compile failed: {err}"))
 }
 
 fn validate(
@@ -38,13 +55,13 @@ fn validate(
 ) -> Result<bool, VmError> {
     fuel.consume(1)?;
     if depth >= 32 {
-        return Err(LIMIT);
+        return Err(exception("RangeError", "lookaround nesting limit exceeded"));
     }
     // Each leaf may start a separate delegated regex program.
     if expr.children_iter().next().is_none() {
         *delegates += 1;
         if *delegates > 128 {
-            return Err(LIMIT);
+            return Err(size_limit());
         }
     }
     let mut found = match expr {
@@ -63,7 +80,10 @@ fn validate(
             let bound = if *hi == usize::MAX { (*lo).max(2) } else { *hi };
             repeats /= bound.max(1);
             if repeats == 0 {
-                return Err(LIMIT);
+                return Err(exception(
+                    "RangeError",
+                    "lookaround repetition limit exceeded",
+                ));
             }
             false
         }
@@ -124,8 +144,7 @@ pub(super) fn compile(
     bytes: &mut ByteBudget,
     fuel: &mut FuelBudget,
 ) -> Result<Regex, VmError> {
-    let syntax = |err: fancy_regex::Error| VmError::Regex(err.to_string());
-    let tree = Expr::parse_tree(pattern).map_err(syntax)?;
+    let tree = Expr::parse_tree(pattern).map_err(compile_error)?;
     let mut delegates = 0;
     if !validate(&tree.expr, 0, 1024, &mut delegates, fuel)? {
         return Err(VmError::Regex("expected a lookaround expression".into()));
@@ -141,7 +160,7 @@ pub(super) fn compile(
         .max_prog_size((limit / 128).min(4096))
         .backtrack_limit(BACKTRACK_LIMIT)
         .build()
-        .map_err(syntax);
+        .map_err(compile_error);
     if let Cow::Owned(buf) = pattern {
         bytes.release(buf.capacity());
     }
