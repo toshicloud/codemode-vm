@@ -329,6 +329,36 @@ fn a_pattern_that_fills_its_cache_loses_its_meter() -> Result<(), VmError> {
 }
 
 #[test]
+fn large_capture_tables_skip_the_optional_meter() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::new(u64::MAX));
+    let input = "a!".repeat(50_000);
+    // Many groups, or fewer groups with many states in a repeated expression.
+    for pattern in [
+        format!(r"{}(\p{{L}}*)\p{{L}}!", "()".repeat(138)),
+        format!("(?:{}a?){{20}}!", "()".repeat(24)),
+    ] {
+        let mut re =
+            RegexEngine::default().compile_budgeted(&pattern, "gu", &mut bytes, &mut fuel)?;
+        for start in (2..40).step_by(2) {
+            let before = fuel.consumed();
+            let hit = re
+                .exec_next(&input, start, &mut bytes, &mut fuel)?
+                .expect("match");
+            assert_eq!(hit.start, start);
+            assert_eq!(
+                fuel.consumed() - before,
+                (input.len() - start + hit.captures.len()) as u64
+            );
+            bytes.release(hit.charged_bytes());
+        }
+        assert!(!re.has_meter());
+        bytes.release(re.charged_bytes());
+    }
+    assert_eq!(bytes.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn groups_and_the_table_for_them_cost_fuel() {
     let build = |pattern| {
         meter::Meter::build(pattern, RegexFlags::default(), DEFAULT_REGEX_SIZE_LIMIT).expect("fits")

@@ -148,14 +148,18 @@ impl BudgetedRegex {
         if start == 0 || rest <= METER_MIN_TEXT {
             return rest;
         }
-        let pattern = match &self.inner {
-            Backend::Linear(re) => re.as_str(),
-            #[cfg(feature = "lookaround-regex")]
-            Backend::Lookaround(_) => return rest,
-        };
         if let Metering::Unearned(spent) = &mut self.metering {
             if *spent < METER_AFTER {
                 *spent += rest;
+                return rest;
+            }
+            let (pattern, slots) = match &self.inner {
+                Backend::Linear(re) => (re.as_str(), re.captures_len().saturating_mul(2)),
+                #[cfg(feature = "lookaround-regex")]
+                Backend::Lookaround(_) => return rest,
+            };
+            if !Meter::fits_tables(slots, slots, self.size_limit) {
+                self.metering = Metering::Unavailable;
                 return rest;
             }
             self.metering = match Meter::build(pattern, self.flags, self.size_limit) {

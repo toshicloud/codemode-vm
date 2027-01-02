@@ -28,6 +28,18 @@ pub(super) struct Meter {
 }
 
 impl Meter {
+    // The engine keeps two sets of capture offsets, one row per NFA state.
+    // Only meter when these tables together need at most a quarter of the
+    // program allowance. Estimate with 64-bit slots on every platform so fuel
+    // stays reproducible. Check before compiling, then include repeated states.
+    pub(super) fn fits_tables(states: usize, slots: usize, size_limit: usize) -> bool {
+        let table = states
+            .saturating_add(1)
+            .saturating_mul(slots)
+            .saturating_mul(size_of::<u64>());
+        table <= size_limit / 8
+    }
+
     /// Build from a pattern the linear engine accepted. `None` when it doesn't fit.
     ///
     /// The heap isn't charged for a meter, which keeps about a sixteenth of the `size_limit` bytes that
@@ -46,6 +58,9 @@ impl Meter {
             .build(pattern)
             .ok()?;
         let states = nfa.states().len();
+        if !Self::fits_tables(states, nfa.group_info().slot_len(), size_limit) {
+            return None;
+        }
         let groups = nfa.group_info().explicit_slot_len() > 0;
         let dfa = DFA::builder()
             .configure(
