@@ -257,7 +257,7 @@ impl Vm {
         args: Args,
     ) -> Exec<Value> {
         let values = args.values(self)?;
-        let a = values.first().copied().unwrap_or(Value::UNDEFINED);
+        let a = values.first().unwrap_or(Value::UNDEFINED);
         let argc = values.len();
         match method {
             Bi::IteratorFrom => self.iter_from_value(a),
@@ -265,7 +265,7 @@ impl Vm {
                 self.fuel.consume(argc as u64)?;
                 let mut sources = Vec::new();
                 for i in 0..argc {
-                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                    let v = args.values(self)?.get(i).ok_or_else(invalid)?;
                     let iter = self.iter_from_value(v)?;
                     self.bytes.push(&mut sources, iter)?;
                 }
@@ -461,12 +461,14 @@ impl Vm {
                 (IterMode::ArrayFrom, a, callback, c, self.array()?, self.heap.label(a)?, mapped, undef)
             }
             Bi::Map if matches!(a.kind, Kind::Iterator(_)) => {
-                let target = Value::new(Kind::Map(self.alloc(Cell::Array(Vec::new()))?)).tagged(a.label);
+                let target = Value::new(Kind::Map(self.alloc(Cell::Array(ValueVec::default()))?))
+                    .tagged(a.label);
                 (IterMode::CollectMap, a, undef, undef, target, self.heap.label(a)?, false, undef)
             }
             Bi::Set if matches!(a.kind, Kind::Iterator(_)) => {
-                let target = Value::new(Kind::Set(self.alloc(Cell::Array(Vec::new()))?)).tagged(a.label);
-                let seen = Value::new(Kind::Map(self.alloc(Cell::Array(Vec::new()))?));
+                let target = Value::new(Kind::Set(self.alloc(Cell::Array(ValueVec::default()))?))
+                    .tagged(a.label);
+                let seen = Value::new(Kind::Map(self.alloc(Cell::Array(ValueVec::default()))?));
                 (IterMode::CollectSet, a, undef, undef, target, self.heap.label(a)?, false, seen)
             }
             _ => return Ok(false),
@@ -555,8 +557,7 @@ impl Vm {
         it.term_stage = stage;
         self.push(this)?;
         self.push(callback)?;
-        self.bytes.grow_vec(&mut self.stack, args.len())?;
-        self.stack.extend_from_slice(args);
+        self.stack.extend(&mut self.bytes, args)?;
         Ok(())
     }
 

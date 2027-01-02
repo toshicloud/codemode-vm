@@ -330,7 +330,7 @@ impl Vm {
         prepared?;
         self.heap.tasks.take_call(id);
         self.drop_call_site(id);
-        self.session.has_read_secret |= reply.value.label.is_secret();
+        self.session.has_read_secret |= reply.value().label.is_secret();
         #[cfg(feature = "snapshots")]
         if let Some(event) = event {
             self.session.events.push(event);

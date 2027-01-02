@@ -16,9 +16,9 @@ impl Vm {
     }
 
     #[inline]
-    fn local(&self, slot: u16) -> Option<Value> {
-        let value = *self.stack.get(self.frame.base + usize::from(slot))?;
-        (value.kind != Kind::Uninitialized).then_some(value)
+    fn local(&self, slot: u16) -> Option<RawValue> {
+        let v = self.stack.get_raw(self.frame.base + usize::from(slot))?;
+        (v != RawValue::UNINITIALIZED).then_some(v)
     }
 
     // None leaves the instruction untouched for ordinary dispatch, including
@@ -31,9 +31,28 @@ impl Vm {
         let op = *chunk.code.get(pc as usize)?;
         let mut next = pc.checked_add(1)?;
         let mut cost = 1;
+        // A labelled operand or result goes through ordinary dispatch before
+        // making any changes. The raw loop never grows either plane.
         let len = self.stack.len();
         let room = self.stack.capacity() - len;
+        let trusted =
+            |v: Value| (v.label == Label::TRUSTED_LOCAL).then(|| RawValue::encode(v.kind));
+        let number = |v: RawValue| v.is_number().then(|| v.as_number());
         match op {
+            Locals(n) if room >= usize::from(n) && step_budget > u64::from(n) => {
+                cost += u64::from(n);
+                self.stack
+                    .trusted_mut()?
+                    .resize(len + usize::from(n), RawValue::UNINITIALIZED);
+            }
+            ClearLocals(first, n) if step_budget > u64::from(n) => {
+                cost += u64::from(n);
+                let start = self.frame.base + usize::from(first);
+                self.stack
+                    .trusted_mut()?
+                    .get_mut(start..start + usize::from(n))?
+                    .fill(RawValue::UNINITIALIZED);
+            }
             AddLocalI8(slot, delta, form, discard) => {
                 let steps = form.steps(discard);
                 cost = u64::from(steps);
@@ -41,31 +60,22 @@ impl Vm {
                 if step_budget < cost || room < 2 + usize::from(postfix) {
                     return None;
                 }
-                let target = self.stack.get_mut(self.frame.base + usize::from(slot))?;
+                let raw = self.stack.trusted_mut()?;
+                let target = raw.get_mut(self.frame.base + usize::from(slot))?;
                 let old = *target;
-                let Kind::Number(Num(x)) = old.kind else {
-                    return None;
-                };
-                let new = Value::number(x + f64::from(delta)).tagged(old.label);
+                let new = RawValue::number(number(old)? + f64::from(delta));
                 *target = new;
                 if !discard {
-                    self.stack.push(if postfix { old } else { new });
+                    raw.push(if postfix { old } else { new });
                 }
                 next = pc + steps;
             }
             LessLocalJump(slot, _, to) | LessLocalConstJump(slot, _, to)
                 if step_budget >= 4 && room >= 2 =>
             {
-                let Kind::Number(Num(x)) = self.local(slot)?.kind else {
-                    return None;
-                };
+                let x = number(self.local(slot)?)?;
                 let y = match op {
-                    LessLocalJump(_, rhs, _) => {
-                        let Kind::Number(Num(y)) = self.local(rhs)?.kind else {
-                            return None;
-                        };
-                        y
-                    }
+                    LessLocalJump(_, rhs, _) => number(self.local(rhs)?)?,
                     LessLocalConstJump(_, i, _) => {
                         let crate::bytecode::Constant::Number(y) = chunk.pool[i as usize] else {
                             return None;
@@ -79,101 +89,108 @@ impl Vm {
             }
             GetLocal2(a, b) if step_budget >= 2 && room >= 2 => {
                 let (a, b) = (self.local(a)?, self.local(b)?);
-                self.stack.push(a);
-                self.stack.push(b);
+                let raw = self.stack.trusted_mut()?;
+                raw.push(a);
+                raw.push(b);
                 next += 1;
                 cost = 2;
             }
-            // An object IC can only be installed after interning the key.
-            // Account for the additional unit normally charged by get/set.
             GetPropLocal(slot, site) if step_budget >= 3 && room > 0 => {
-                let value = self.cached_get(site, self.local(slot)?)?;
-                self.stack.push(value);
+                let v = self.cached_raw(site, self.local(slot)?)?;
+                self.stack.trusted_mut()?.push(v);
                 next += 1;
                 cost = 3;
             }
             GetProp(site) if step_budget >= 2 => {
-                let value = self.cached_get(site, *self.stack.last()?)?;
-                *self.stack.last_mut()? = value;
+                let v = self.cached_raw(site, *self.stack.raw().last()?)?;
+                *self.stack.trusted_mut()?.last_mut()? = v;
                 cost = 2;
             }
             GetMethodProp(site) if step_budget >= 2 && room > 0 => {
-                let value = self.cached_get(site, *self.stack.last()?)?;
-                // Non-callables need the diagnostic key recorded by execute.
-                if !matches!(value.kind, Kind::Function(_) | Kind::Native(_)) {
+                let v = self.cached_raw(site, *self.stack.raw().last()?)?;
+                if !matches!(v.kind(), Kind::Function(_) | Kind::Native(_)) {
                     return None;
                 }
-                self.stack.push(value);
+                self.stack.trusted_mut()?.push(v);
                 cost = 2;
             }
-            SetProp(site) | DefineProp(site) if step_budget >= 2 => {
-                let [.., obj, value] = self.stack[..] else {
-                    return None;
-                };
-                // Appends needing buffer growth go through ordinary dispatch.
-                let hit = self.cached_write(site, obj, false)?;
-                self.write_hit(chunk, site, hit, value).ok()?;
+            SetProp(site) | DefineProp(site) if step_budget >= 2 && len >= 2 => {
+                let raw = self.stack.raw();
+                let value = raw[len - 1];
+                self.write_raw(site, raw[len - 2], value)?;
+                let raw = self.stack.trusted_mut()?;
                 if matches!(op, SetProp(_)) {
-                    self.stack[len - 2] = value;
+                    raw[len - 2] = value;
                 }
-                self.stack.pop();
+                raw.pop();
                 cost = 2;
             }
             SetLocal(slot, store) => {
-                let value = *self.stack.last()?;
-                let target = self.stack.get_mut(self.frame.base + usize::from(slot))?;
+                let raw = self.stack.trusted_mut()?;
+                let v = *raw.last()?;
+                let target = raw.get_mut(self.frame.base + usize::from(slot))?;
                 match store {
                     Store::Init => {
-                        *target = value;
-                        self.stack.pop();
+                        *target = v;
+                        raw.pop();
                     }
-                    Store::Assign if target.kind != Kind::Uninitialized => *target = value,
+                    Store::Assign if *target != RawValue::UNINITIALIZED => *target = v,
                     _ => return None,
                 }
             }
-            Binary(op) => {
-                let [.., a, b] = self.stack[..] else {
-                    return None;
-                };
-                self.stack[len - 2] = Self::numeric_binary(op, a, b)?;
-                self.stack.pop();
+            Binary(op) if len >= 2 => {
+                let raw = self.stack.trusted_mut()?;
+                let x = number(raw[len - 2])?;
+                let y = number(raw[len - 1])?;
+                raw[len - 2] = RawValue::encode(Self::numeric_kind(op, x, y)?);
+                raw.pop();
             }
             Unary(op) => {
-                let v = self.stack.last_mut()?;
-                *v = Self::numeric_unary(op, *v)?;
+                let v = self.stack.trusted_mut()?.last_mut()?;
+                *v = trusted(Self::numeric_unary(op, Value::new(v.kind()))?)?;
             }
             Jump(to) => next = to,
             Branch(test, to) => {
-                let v = *self.stack.last()?;
+                let v = Value::new(self.stack.raw().last()?.kind());
                 if self.branch(test, v).ok()? {
                     next = to;
                 }
-                self.stack.pop();
+                self.stack.trusted_mut()?.pop();
             }
             Pop => {
-                self.stack.pop()?;
+                self.stack.trusted_mut()?.pop()?;
             }
             Swap if len >= 2 => self.stack.swap(len - 1, len - 2),
             _ if room == 0 => return None,
-            GetLocal(slot) => self.stack.push(self.local(slot)?),
-            Argument(i) => self.stack.push(self.frame.argument(self, i).ok()?),
-            This => self.stack.push(self.frame.receiver),
-            Callee => self.stack.push(self.frame.callee),
-            Dup => self.stack.push(*self.stack.last()?),
-            Undefined => self.stack.push(Value::UNDEFINED),
-            Boolean(b) => self.stack.push(Value::new(Kind::Bool(b))),
-            Null => self.stack.push(Value::new(Kind::Null)),
-            Hole => self.stack.push(Value::new(Kind::Hole)),
-            Constant(i) => {
-                let value = match chunk.pool.get(i as usize)? {
-                    crate::bytecode::Constant::Number(n) => Value::number(*n),
-                    crate::bytecode::Constant::Text(_) => {
-                        Value::new(Kind::Text((*self.text_constants.get(i as usize)?)?))
+            _ => {
+                let value = match op {
+                    GetLocal(slot) => self.local(slot)?,
+                    Argument(i) => match self.frame.args {
+                        Args::Stack(n) if i < n => {
+                            self.stack.get_raw(self.frame.base - (n - i) as usize)?
+                        }
+                        Args::Heap(_) => trusted(self.frame.argument(self, i).ok()?)?,
+                        _ => RawValue::encode(Kind::Undefined),
+                    },
+                    This if self.frame.receiver_label == Label::TRUSTED_LOCAL => {
+                        self.frame.receiver
                     }
+                    Callee if self.frame.callee_label == Label::TRUSTED_LOCAL => self.frame.callee,
+                    Dup => *self.stack.raw().last()?,
+                    Undefined => RawValue::encode(Kind::Undefined),
+                    Boolean(b) => RawValue::encode(Kind::Bool(b)),
+                    Null => RawValue::encode(Kind::Null),
+                    Hole => RawValue::encode(Kind::Hole),
+                    Constant(i) => match chunk.pool.get(i as usize)? {
+                        crate::bytecode::Constant::Number(n) => RawValue::number(*n),
+                        crate::bytecode::Constant::Text(_) => {
+                            RawValue::encode(Kind::Text((*self.text_constants.get(i as usize)?)?))
+                        }
+                    },
+                    _ => return None,
                 };
-                self.stack.push(value);
+                self.stack.trusted_mut()?.push(value);
             }
-            _ => return None,
         }
         self.frame.pc = next;
         Some(cost)
@@ -187,7 +204,7 @@ impl Vm {
             let budget = self.fuel.dispatch_budget(slice_left);
             let due = self.heap.due(&self.bytes);
             let special = self.special_mode();
-            if !special && !due && budget != 0 {
+            if !special && !due && budget != 0 && self.stack.trusted_mut().is_some() {
                 let mut step_budget = budget;
                 while step_budget != 0 {
                     let Some(cost) = self.fast_op(&program.chunk, step_budget) else {

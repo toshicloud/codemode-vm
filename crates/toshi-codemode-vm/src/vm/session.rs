@@ -412,10 +412,10 @@ impl Vm {
         let id = state.id().ok_or_else(invalid)?;
         let mut i = 0;
         loop {
-            let Cell::Object(fields, _, _) = self.heap.get(id)? else {
+            let Cell::Object(fields, _) = self.heap.get(id)? else {
                 return Err(invalid());
             };
-            let Some(&(key, v)) = fields.get(i) else {
+            let Some((key, v)) = fields.get(i) else {
                 break;
             };
             i += 1;
@@ -504,7 +504,7 @@ impl Vm {
         Ok(Value::new(Kind::Function(id)))
     }
     pub(super) fn define(&mut self, chunk: &Chunk, args: Args) -> Exec<Value> {
-        let &[key, func] = args.values(self)? else {
+        let Some([key, func]) = args.values(self)?.exact() else {
             return Err(exception(
                 "TypeError",
                 "define requires a name and a function",

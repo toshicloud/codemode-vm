@@ -99,8 +99,8 @@ impl Vm {
 
     pub(super) fn numeric_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
         let values = args.values(self)?;
-        let a = values.first().copied().unwrap_or(Value::UNDEFINED);
-        let b = values.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let a = values.first().unwrap_or(Value::UNDEFINED);
+        let b = values.get(1).unwrap_or(Value::UNDEFINED);
         match method {
             Bi::Object => {
                 if a.nullish() {
@@ -187,7 +187,7 @@ impl Vm {
                 let mut label = Label::TRUSTED_LOCAL;
                 for i in 0..len {
                     self.fuel.consume(1)?;
-                    let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                    let item = args.values(self)?.get(i).ok_or_else(invalid)?;
                     let (n, item_label) = self.number_labeled(item)?;
                     label = label.join(item_label);
                     // total_cmp orders -0 below +0. NaN wins in either direction.
@@ -275,7 +275,7 @@ impl Vm {
         let mut comp = 0.0_f64;
         for i in 0..len {
             self.fuel.consume(1)?;
-            let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
+            let item = args.values(self)?.get(i).ok_or_else(invalid)?;
             let (n, item_label) = self.number_labeled(item)?;
             label = label.join(item_label);
             if n.is_infinite() {

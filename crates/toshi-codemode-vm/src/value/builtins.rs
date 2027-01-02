@@ -13,6 +13,7 @@ macro_rules! builtins {
         }
 
         impl BuiltinId {
+            pub(crate) const ALL: &[Self] = &[$($(Self::$id,)+)+];
             pub(crate) const fn family(self) -> Family {
                 match self {
                     $($(Self::$id)|+ => Family::$family,)+

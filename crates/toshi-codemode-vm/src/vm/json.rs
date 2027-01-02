@@ -61,8 +61,9 @@ impl Cursor {
         ]
     }
 
-    fn read(stack: &[Value]) -> Exec<Self> {
-        let &[
+    fn read(stack: &ValueVec) -> Exec<Self> {
+        let base = stack.len().checked_sub(WIDTH).ok_or_else(invalid)?;
+        let [
             holder,
             keys,
             Value {
@@ -75,7 +76,7 @@ impl Cursor {
             },
             key,
             value,
-        ] = stack.last_chunk::<WIDTH>().ok_or_else(invalid)?
+        ] = std::array::from_fn(|i| stack.get(base + i).expect("validated cursor"))
         else {
             return Err(invalid());
         };
@@ -93,7 +94,10 @@ impl Cursor {
         let Cell::Array(stack) = vm.heap.get_mut(id)? else {
             return Err(invalid());
         };
-        *stack.last_chunk_mut::<WIDTH>().ok_or_else(invalid)? = self.cells();
+        let base = stack.len().checked_sub(WIDTH).ok_or_else(invalid)?;
+        for (i, v) in self.cells().into_iter().enumerate() {
+            stack.set(&mut vm.bytes, base + i, v)?;
+        }
         Ok(())
     }
 
@@ -104,7 +108,7 @@ impl Cursor {
                 vm.stringify(Value::number(self.next as f64))?
             }
             Kind::Array(id) => {
-                let Some(&key) = vm.heap.array(id)?.get(self.next) else {
+                let Some(key) = vm.heap.array(id)?.get(self.next) else {
                     return Ok(false);
                 };
                 key
@@ -128,8 +132,9 @@ impl Cursor {
             let Cell::Array(items) = vm.heap.get_mut(id)? else {
                 return Err(invalid());
             };
-            if let Some(slot) = items.get_mut(self.next.checked_sub(1).ok_or_else(invalid)?) {
-                *slot = Value::new(Kind::Hole);
+            let i = self.next.checked_sub(1).ok_or_else(invalid)?;
+            if i < items.len() {
+                items.set(&mut vm.bytes, i, Value::new(Kind::Hole))?;
             }
             Ok(())
         } else {
@@ -151,10 +156,10 @@ impl Walk {
         let stack = vm.heap.array(self.stack)?;
         vm.fuel.consume(depth as u64 + 1)?;
         if stack
-            .as_chunks::<WIDTH>()
-            .0
+            .raw()
             .iter()
-            .any(|frame| frame.first().is_some_and(|v| v.kind == holder.kind))
+            .step_by(WIDTH)
+            .any(|v| v.kind() == holder.kind)
         {
             return Err(exception(
                 "TypeError",
@@ -294,7 +299,7 @@ impl Vm {
     }
     pub(super) fn json_call(&mut self, method: Bi, _receiver: Value, args: Args) -> Exec<Value> {
         if method == Bi::JsonParse {
-            let input = args.values(self)?.first().copied().unwrap_or(UNDEF);
+            let input = args.values(self)?.first().unwrap_or(UNDEF);
             return parse::parse(self, input);
         }
         let state = self.json_init(method, args, false)?;
@@ -307,9 +312,9 @@ impl Vm {
 
     fn json_init(&mut self, method: Bi, args: Args, callbacks: bool) -> Exec<Value> {
         let args = args.values(self)?;
-        let input = args.first().copied().unwrap_or(UNDEF);
-        let replacer = args.get(1).copied().unwrap_or(UNDEF);
-        let space = args.get(2).copied().unwrap_or(UNDEF);
+        let input = args.first().unwrap_or(UNDEF);
+        let replacer = args.get(1).unwrap_or(UNDEF);
+        let space = args.get(2).unwrap_or(UNDEF);
         let (root, filter, gap) = match method {
             Bi::JsonParse => (parse::parse(self, input)?, UNDEF, EMPTY),
             Bi::JsonStringify => (
@@ -349,7 +354,9 @@ impl Vm {
     // owns its charged buffer between calls, including exceptional exits.
     pub(super) fn json_next(&mut self, state: Value, answer: Option<Value>) -> Exec<Progress> {
         let id = state.id().ok_or_else(invalid)?;
-        let &[stack, filter, gap, result, revive, callback] = self.heap.array(id)? else {
+        let Some([stack, filter, gap, result, revive, callback]) =
+            self.heap.array(id)?.values().exact()
+        else {
             return Err(invalid());
         };
         let output = result.id().ok_or_else(invalid)?;
@@ -375,7 +382,7 @@ impl Vm {
         let Cell::Array(cells) = self.heap.get_mut(id)? else {
             return Err(invalid());
         };
-        *cells.get_mut(3).ok_or_else(invalid)? = walk.writer.result;
+        cells.set(&mut self.bytes, 3, walk.writer.result)?;
         progress
     }
 }

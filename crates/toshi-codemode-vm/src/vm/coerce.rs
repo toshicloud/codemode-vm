@@ -167,7 +167,7 @@ impl Vm {
             Kind::Map(_) => Atom::TagMap,
             Kind::Set(_) => Atom::TagSet,
             Kind::Object(id) => {
-                if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) {
+                if matches!(self.heap.get(id)?, Cell::Object(f, _) if f.tag().is_some()) {
                     return self.error_string_at(v, depth);
                 }
                 if let Some((to_str, _)) = self.own_property(id, Value::atom(Atom::ToString))?
@@ -207,7 +207,7 @@ impl Vm {
         self.bytes.push(&mut work, (root, 0usize))?;
         while let Some((id, i)) = work.pop() {
             self.fuel.consume(1)?;
-            let Some(&item) = self.heap.array(id)?.get(i) else {
+            let Some(item) = self.heap.array(id)?.get(i) else {
                 continue;
             };
             if i != 0 {
@@ -333,8 +333,8 @@ impl Vm {
                 let Kind::Object(id) = a.kind else {
                     return Ok(false);
                 };
-                Ok(matches!(self.heap.get(id)?, Cell::Object(_, Some(tag), _)
-                        if name == ErrorKind::Base || tag.class == name.as_str()))
+                Ok(matches!(self.heap.get(id)?, Cell::Object(f, _)
+                        if f.tag().is_some_and(|tag|name == ErrorKind::Base || tag.class == name.as_str())))
             }
             Kind::Function(_) | Kind::Native(_) => Ok(false),
             _ => Err(exception("TypeError", "invalid instanceof operand")),
@@ -349,7 +349,7 @@ impl Vm {
     }
 
     #[inline]
-    fn numeric_kind(op: B, x: f64, y: f64) -> Option<Kind> {
+    pub(super) fn numeric_kind(op: B, x: f64, y: f64) -> Option<Kind> {
         let shift = || (to_int32(y) as u32) & 31;
         Some(match op {
             B::LessThan => Kind::Bool(x < y),

@@ -41,7 +41,7 @@ impl Vm {
                 let slots = self.heap.array(id)?;
                 let scheme = self
                     .heap
-                    .text(*slots.get(U_PROTO).ok_or_else(invalid)?)?
+                    .text(slots.get(U_PROTO).ok_or_else(invalid)?)?
                     .trim_end_matches(':');
                 if slots
                     .get(U_AUTH)
@@ -68,7 +68,7 @@ impl Vm {
             "protocol" | "host" | "hostname" | "port" => {
                 let mut scratch = ByteBudget::new(self.bytes.remaining());
                 let slots = self.heap.array(id)?;
-                let slot = |i| slots.get(i).copied().ok_or_else(invalid);
+                let slot = |i| slots.get(i).ok_or_else(invalid);
                 let mut label = label;
                 for i in [U_PROTO, U_HOSTNAME, U_PORT] {
                     let part = slot(i)?;
@@ -157,7 +157,7 @@ impl Vm {
         let Cell::Array(fields) = self.heap.get_mut(id)? else {
             return Err(invalid());
         };
-        *fields.get_mut(index).ok_or_else(invalid)? = value;
+        fields.set(&mut self.bytes, index, value)?;
         Ok(())
     }
 
@@ -168,7 +168,7 @@ impl Vm {
 
     fn update_query(&mut self, owner: Value, search: String, label: Label) -> Exec {
         let uid = owner.id().ok_or_else(invalid)?;
-        let params = *self.heap.array(uid)?.get(U_PARAMS).ok_or_else(invalid)?;
+        let params = self.heap.array(uid)?.get(U_PARAMS).ok_or_else(invalid)?;
         let pid = params.id().ok_or_else(invalid)?;
         let replacement = self.make_params(owner)?;
         self.parse_query_pairs(&search, replacement, label)?;
@@ -180,7 +180,7 @@ impl Vm {
         let Cell::Array(old) = self.heap.get_mut(pid)? else {
             return Err(invalid());
         };
-        self.bytes.release(old.capacity() * size_of::<Value>());
+        self.bytes.release(old.bytes());
         *old = items;
         self.heap.join_label(pid, label)?;
         self.write_url(uid, U_PARAMS, params.tagged(label))

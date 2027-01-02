@@ -30,7 +30,7 @@ fn site<'a>(
     let pc = frame.pc.saturating_sub(1);
     let end = chunk.locations.partition_point(|&(start, _)| start <= pc);
     let &(_, loc) = chunk.locations[..end].last().ok_or_else(invalid)?;
-    let name = if let Kind::Function(id) = frame.callee.kind {
+    let name = if let Kind::Function(id) = frame.callee.kind() {
         let Cell::Closure { template, .. } = heap.get(id)? else {
             return Err(invalid());
         };
@@ -77,7 +77,7 @@ impl Vm {
             .chain(self.frames.iter().rev())
             .take(STOP_FRAMES)
         {
-            let template = if let Kind::Function(id) = frame.callee.kind {
+            let template = if let Kind::Function(id) = frame.callee.kind() {
                 let Cell::Closure { template, .. } = self.heap.get(id)? else {
                     return Err(invalid());
                 };

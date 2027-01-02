@@ -36,28 +36,24 @@ pub(super) enum Args {
 }
 
 impl Args {
-    pub(super) fn values_at(self, vm: &Vm, end: usize) -> Exec<&[Value]> {
+    pub(super) fn values_at(self, vm: &Vm, end: usize) -> Exec<Values<'_>> {
         match self {
             Self::Stack(len) => {
                 let start = end.checked_sub(len as usize).ok_or_else(invalid)?;
-                vm.stack.get(start..end).ok_or_else(invalid)
+                vm.stack.view(start..end)
             }
-            Self::Heap(id) => vm.heap.array(id),
-            Self::Empty => Ok(&[]),
+            Self::Heap(id) => Ok(vm.heap.array(id)?.values()),
+            Self::Empty => Ok(Values::default()),
         }
     }
 
     // Synchronous native calls keep their arguments at the stack top.
-    pub(super) fn values(self, vm: &Vm) -> Exec<&[Value]> {
+    pub(super) fn values(self, vm: &Vm) -> Exec<Values<'_>> {
         self.values_at(vm, vm.stack.len())
     }
 
     pub(super) fn first(self, vm: &Vm) -> Exec<Value> {
-        Ok(self
-            .values(vm)?
-            .first()
-            .copied()
-            .unwrap_or(Value::UNDEFINED))
+        Ok(self.values(vm)?.first().unwrap_or(Value::UNDEFINED))
     }
 
     // Function.call and Promise.try both consume the first argument and
@@ -73,17 +69,17 @@ impl Args {
         vm.fuel.consume(count as u64)?;
         match self {
             Self::Stack(n) => {
-                vm.stack[base] = receiver;
-                vm.stack[base + 1] = callee;
+                vm.stack.set(&mut vm.bytes, base, receiver)?;
+                vm.stack.set(&mut vm.bytes, base + 1, callee)?;
                 if n != 0 {
                     vm.stack.remove(base + 2);
                 }
             }
             Self::Heap(id) => {
-                vm.bytes.grow_vec(&mut vm.stack, count + 2)?;
-                vm.stack.extend_from_slice(&[receiver, callee]);
+                vm.stack.extend(&mut vm.bytes, &[receiver, callee])?;
                 if count != 0 {
-                    vm.stack.extend_from_slice(&vm.heap.array(id)?[1..]);
+                    vm.stack
+                        .append_view(&mut vm.bytes, vm.heap.array(id)?.view(1..count + 1)?)?;
                 }
             }
             Self::Empty => return Err(invalid()),
@@ -98,7 +94,7 @@ impl Args {
         let len = self.values_at(vm, end)?.len();
         vm.fuel.consume(len.saturating_sub(skip) as u64)?;
         for i in skip..len {
-            let item = vm.stack[end - len + i];
+            let item = vm.stack.get(end - len + i).ok_or_else(invalid)?;
             vm.append(arr, item)?;
         }
         Ok(())
@@ -411,7 +407,7 @@ impl Vm {
             frame.index += 1;
             match self.heap.get(source)? {
                 Cell::Array(items) => {
-                    let Some(&v) = items.get(index) else {
+                    let Some(v) = items.get(index) else {
                         work.pop();
                         continue;
                     };
@@ -419,19 +415,19 @@ impl Vm {
                     let Cell::Array(items) = self.heap.get_mut(dest)? else {
                         return Err(invalid());
                     };
-                    self.bytes.push(items, value)?;
+                    items.push(&mut self.bytes, value)?;
                 }
-                Cell::Object(fields, _, _) => {
-                    let Some(&(k, v)) = fields.get(index) else {
+                Cell::Object(fields, _) => {
+                    let Some((k, v)) = fields.get(index) else {
                         work.pop();
                         continue;
                     };
                     let key = self.clone_text(k)?;
                     let value = self.clone_value(v, memo, work)?;
-                    let Cell::Object(fields, _, _) = self.heap.get_mut(dest)? else {
+                    let Cell::Object(fields, _) = self.heap.get_mut(dest)? else {
                         return Err(invalid());
                     };
-                    self.bytes.push(fields, (key, value))?;
+                    fields.push(&mut self.bytes, key, value)?;
                 }
                 _ => return Err(invalid()),
             }
@@ -515,13 +511,11 @@ impl Vm {
             }
             Kind::Object(source) | Kind::Array(source) | Kind::Map(source) | Kind::Set(source) => {
                 let cell = match self.heap.get(source)? {
-                    Cell::Object(_, tag, shape) => {
-                        if tag.is_some() {
-                            self.bytes.try_alloc(size_of::<crate::arena::ErrorTag>())?;
-                        }
-                        Cell::Object(Vec::new(), tag.clone(), *shape)
-                    }
-                    Cell::Array(_) => Cell::Array(Vec::new()),
+                    Cell::Object(fields, shape) => Cell::Object(
+                        ObjectFields::new(&mut self.bytes, fields.tag().copied())?,
+                        *shape,
+                    ),
+                    Cell::Array(_) => Cell::Array(ValueVec::default()),
                     _ => return Err(invalid()),
                 };
                 let dest = self.alloc(cell)?;

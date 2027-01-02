@@ -19,7 +19,7 @@ impl Vm {
                 Atom::TagString
             }
             Kind::Array(_) | Kind::Native(Native::Prototype(ProtoId::Array)) => Atom::TagArray,
-            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) => {
+            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(f, _) if f.tag().is_some()) => {
                 Atom::TagError
             }
             Kind::RegExp(_) => Atom::TagRegExp,
@@ -119,7 +119,7 @@ impl Vm {
                 let out = self.object()?.tagged(a.label);
                 for i in 0..self.heap.array(id)?.len() {
                     self.fuel.consume(1)?;
-                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    let item = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     if !matches!(
                         item.kind,
                         Kind::Object(_) | Kind::Array(_) | Kind::Function(_) | Kind::Native(_)
@@ -136,7 +136,7 @@ impl Vm {
             Bi::ObjectAssign => {
                 for i in 1..args.values(self)?.len() {
                     self.fuel.consume(1)?;
-                    let src = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                    let src = args.values(self)?.get(i).ok_or_else(invalid)?;
                     self.for_own(src, |vm, key, value| vm.set(a, key, value))?;
                 }
                 Ok(a)
@@ -158,7 +158,6 @@ impl Vm {
                         } else {
                             index(name)
                                 .and_then(|i| items.get(i as usize))
-                                .copied()
                                 .filter(|v| v.kind != Kind::Hole)
                         }
                     }
@@ -228,7 +227,8 @@ impl Vm {
                     Kind::Static(_) | Kind::Text(_) => &[Atom::Length],
                     Kind::RegExp(_) => &[Atom::LastIndex],
                     Kind::Object(id)
-                        if let Cell::Object(_, Some(tag), _) = self.heap.get(id)?
+                        if let Cell::Object(fields, _) = self.heap.get(id)?
+                            && let Some(tag) = fields.tag()
                             && let Some(stack) = tag.stack =>
                     {
                         self.append(out, Value::atom(Atom::Stack).tagged(stack.label))?;
@@ -277,10 +277,10 @@ impl Vm {
             Kind::Object(id) => {
                 let mut ordered = Vec::new();
                 let result: Exec = (|| {
-                    let Cell::Object(fields, _, _) = self.heap.get(id)? else {
+                    let Cell::Object(fields, _) = self.heap.get(id)? else {
                         return Err(invalid());
                     };
-                    for (pos, &(key, value)) in fields.iter().enumerate() {
+                    for (pos, (key, value)) in fields.iter().enumerate() {
                         let name = self.heap.text(key)?;
                         self.fuel.consume(1 + name.len() as u64)?;
                         self.bytes.push(
@@ -307,7 +307,7 @@ impl Vm {
             Kind::Array(id) => {
                 for i in 0..self.heap.array(id)?.len() {
                     self.fuel.consume(1)?;
-                    let v = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    let v = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     if v.kind != Kind::Hole {
                         let key = self.stringify(Value::number(i as f64))?;
                         let label = src.label.join(v.label);

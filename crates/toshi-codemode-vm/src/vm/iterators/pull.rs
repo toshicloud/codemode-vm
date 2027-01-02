@@ -12,26 +12,26 @@ impl Vm {
     fn stack_top(&self, stack: Value, depth: usize) -> Exec<(Value, PullStage, Value)> {
         let items = self.heap.array(stack.id().ok_or_else(invalid)?)?;
         let base = depth.checked_sub(1).ok_or_else(invalid)? * 3;
-        let iter = *items.get(base).ok_or_else(invalid)?;
+        let iter = items.get(base).ok_or_else(invalid)?;
         let stage = match items.get(base + 1).ok_or_else(invalid)?.kind {
             Kind::Number(Num(n)) => PullStage::from_code(n as u8).ok_or_else(invalid)?,
             _ => return Err(invalid()),
         };
-        let item = *items.get(base + 2).ok_or_else(invalid)?;
+        let item = items.get(base + 2).ok_or_else(invalid)?;
         Ok((iter, stage, item))
     }
 
     fn stack_set_stage(&mut self, stack: Value, depth: usize, stage: PullStage) -> Exec {
         let items = self.heap.array_mut(stack.id().ok_or_else(invalid)?)?;
         let index = (depth - 1) * 3 + 1;
-        *items.get_mut(index).ok_or_else(invalid)? = Value::number(stage.code() as f64);
+        items.set(&mut self.bytes, index, Value::number(stage.code() as f64))?;
         Ok(())
     }
 
     fn stack_set_item(&mut self, stack: Value, depth: usize, item: Value) -> Exec {
         let items = self.heap.array_mut(stack.id().ok_or_else(invalid)?)?;
         let index = (depth - 1) * 3 + 2;
-        *items.get_mut(index).ok_or_else(invalid)? = item;
+        items.set(&mut self.bytes, index, item)?;
         Ok(())
     }
 
@@ -362,7 +362,7 @@ impl Vm {
                         self.stack_pop(stack, depth)?;
                         pending = Some(IterStep::Done);
                     } else {
-                        let raw = *self.heap.array(arr_id)?.get(index).ok_or_else(invalid)?;
+                        let raw = self.heap.array(arr_id)?.get(index).ok_or_else(invalid)?;
                         let item = if raw.kind == Kind::Hole { Value::UNDEFINED } else { raw };
                         let label = self
                             .heap
@@ -427,13 +427,13 @@ impl Vm {
                             break None;
                         }
                         let slot = next * 2;
-                        let key = *self.heap.array(map_id)?.get(slot).ok_or_else(invalid)?;
+                        let key = self.heap.array(map_id)?.get(slot).ok_or_else(invalid)?;
                         if key.kind == Kind::Hole {
                             self.fuel.consume(1)?;
                             next += 1;
                             continue;
                         }
-                        let value = *self.heap.array(map_id)?.get(slot + 1).ok_or_else(invalid)?;
+                        let value = self.heap.array(map_id)?.get(slot + 1).ok_or_else(invalid)?;
                         break Some((key, value));
                     };
                     let Some((key, value)) = found else {
@@ -473,7 +473,7 @@ impl Vm {
                         if next >= len {
                             break None;
                         }
-                        let raw = *self.heap.array(set_id)?.get(next).ok_or_else(invalid)?;
+                        let raw = self.heap.array(set_id)?.get(next).ok_or_else(invalid)?;
                         if raw.kind == Kind::Hole {
                             self.fuel.consume(1)?;
                             next += 1;

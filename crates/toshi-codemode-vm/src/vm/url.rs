@@ -441,22 +441,19 @@ impl Vm {
         let Cell::Array(items) = self.heap.get_mut(id)? else {
             return Err(invalid());
         };
-        self.bytes.grow_vec(items, 2)?;
-        items.push(key);
-        items.push(val);
+        items.extend(&mut self.bytes, &[key, val])?;
         Ok(())
     }
     fn mark_url_dirty(&mut self, pid: Id) -> Exec {
-        let owner = self.heap.array(pid)?.first().copied().unwrap_or(Value::UNDEFINED);
+        let owner = self.heap.array(pid)?.first().unwrap_or(Value::UNDEFINED);
         if let Kind::Url(uid) = owner.kind {
-            let Cell::Array(slots) = self.heap.get_mut(uid)? else { return Err(invalid()); };
-            if let Some(s) = slots.get_mut(U_RAW_SEARCH) { *s = Value::UNDEFINED; }
+            self.heap.array_mut(uid)?.set(&mut self.bytes, U_RAW_SEARCH, Value::UNDEFINED)?;
         }
         Ok(())
     }
     fn make_params(&mut self, owner: Value) -> Exec<Id> {
-        let mut items = Vec::new();
-        self.bytes.push(&mut items, owner)?;
+        let mut items = ValueVec::default();
+        items.push(&mut self.bytes, owner)?;
         self.alloc(Cell::Array(items))
     }
     pub(super) fn serialize_params(&mut self, pid: Id, base_label: Label) -> Exec<Value> {
@@ -465,8 +462,8 @@ impl Vm {
         let (mut out, mut label) = (String::new(), self.heap.label(params)?);
         for i in (1..len).step_by(2) {
             self.fuel.consume(1)?;
-            let k = *self.heap.array(pid)?.get(i).ok_or_else(invalid)?;
-            let v = *self.heap.array(pid)?.get(i + 1).ok_or_else(invalid)?;
+            let k = self.heap.array(pid)?.get(i).ok_or_else(invalid)?;
+            let v = self.heap.array(pid)?.get(i + 1).ok_or_else(invalid)?;
             label = label.join(k.label).join(v.label);
             let ks = encode_bytes(self.heap.text(k)?, true, keep_form, &mut self.bytes, &mut self.fuel)?;
             let vs = encode_bytes(self.heap.text(v)?, true, keep_form, &mut self.bytes, &mut self.fuel)?;
@@ -478,9 +475,9 @@ impl Vm {
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
     }
     fn url_search_value(&mut self, uid: Id, label: Label) -> Exec<Value> {
-        let raw = *self.heap.array(uid)?.get(U_RAW_SEARCH).ok_or_else(invalid)?;
+        let raw = self.heap.array(uid)?.get(U_RAW_SEARCH).ok_or_else(invalid)?;
         if raw.kind != Kind::Undefined { return Ok(raw.tagged(label)); }
-        let params = *self.heap.array(uid)?.get(U_PARAMS).ok_or_else(invalid)?;
+        let params = self.heap.array(uid)?.get(U_PARAMS).ok_or_else(invalid)?;
         let Kind::UrlSearchParams(pid) = params.kind else { return Err(invalid()); };
         let ser = self.serialize_params(pid, label.join(params.label))?;
         let text = self.heap.text(ser)?;
@@ -496,11 +493,11 @@ impl Vm {
         let search = self.url_search_value(id, obj.label)?;
         let s = self.heap.array(id)?;
         let (proto, host, path, hash, authority) = (
-            *s.get(U_PROTO).ok_or_else(invalid)?,
-            *s.get(U_HOST).ok_or_else(invalid)?,
-            *s.get(U_PATH).ok_or_else(invalid)?,
-            *s.get(U_HASH).ok_or_else(invalid)?,
-            *s.get(U_AUTH).ok_or_else(invalid)?,
+            s.get(U_PROTO).ok_or_else(invalid)?,
+            s.get(U_HOST).ok_or_else(invalid)?,
+            s.get(U_PATH).ok_or_else(invalid)?,
+            s.get(U_HASH).ok_or_else(invalid)?,
+            s.get(U_AUTH).ok_or_else(invalid)?,
         );
         let auth = authority.kind == Kind::Bool(true) || self.heap.text(proto)? == "file:";
         let label = obj
@@ -536,8 +533,9 @@ impl Vm {
         let out = self.array()?.tagged(obj.label);
         for i in (1..self.heap.array(id)?.len()).step_by(2) {
             self.fuel.consume(1)?;
-            let k = self.heap.array(id)?.get(i).copied().ok_or_else(invalid)?.tagged(obj.label);
-            let v = self.heap.array(id)?.get(i + 1).copied().ok_or_else(invalid)?.tagged(obj.label);
+            let items = self.heap.array(id)?;
+            let k = items.get(i).ok_or_else(invalid)?.tagged(obj.label);
+            let v = items.get(i + 1).ok_or_else(invalid)?.tagged(obj.label);
             let item = match mode {
                 0 => k,
                 1 => v,
@@ -554,11 +552,7 @@ impl Vm {
             Kind::Native(Native::Builtin(Bi::Url)) if key == "canParse" => b(Bi::UrlCanParse),
             Kind::Url(id) => {
                 let s = self.heap.array(id)?;
-                let slot = |i: usize| {
-                    Ok(Some(
-                        s.get(i).copied().ok_or_else(invalid)?.tagged(obj.label),
-                    ))
-                };
+                let slot = |i: usize| Ok(Some(s.get(i).ok_or_else(invalid)?.tagged(obj.label)));
                 match key {
                     "constructor" => b(Bi::Url), "protocol" => slot(U_PROTO),
                     "hostname" => slot(U_HOSTNAME), "port" => slot(U_PORT),
@@ -588,8 +582,8 @@ impl Vm {
     }
     pub(super) fn url_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
         let values = args.values(self)?;
-        let a = values.first().copied().unwrap_or(Value::UNDEFINED);
-        let b = values.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let a = values.first().unwrap_or(Value::UNDEFINED);
+        let b = values.get(1).unwrap_or(Value::UNDEFINED);
         match method {
             Bi::Url | Bi::UrlCanParse => {
                 let iv = self.stringify(a)?;
@@ -609,23 +603,19 @@ impl Vm {
                     return Ok(Value::new(Kind::Bool(parsed.is_some())).tagged(label));
                 }
                 let Some(u) = parsed else { return Err(exception("TypeError", "Invalid URL")); };
-                let uid = self.alloc(Cell::Array(Vec::new()))?;
+                let uid = self.alloc(Cell::Array(ValueVec::default()))?;
                 let uval = Value::new(Kind::Url(uid)).tagged(label);
                 let pid = self.make_params(uval)?;
                 self.parse_query_pairs(&u.search, pid, label)?;
-                let mut slots = Vec::new();
-                self.bytes.grow_vec(&mut slots, 10)?;
                 for part in [
                     u.protocol, u.hostname, u.port, u.host, u.pathname, u.hash, u.origin, u.search,
                 ] {
-                    slots.push(Value::new(Kind::Text(self.alloc(Cell::Text(part))?)).tagged(label));
+                    let slot = Value::new(Kind::Text(self.alloc(Cell::Text(part))?)).tagged(label);
+                    self.heap.array_mut(uid)?.push(&mut self.bytes, slot)?;
                 }
-                slots.push(Value::new(Kind::UrlSearchParams(pid)).tagged(label));
-                slots.push(Value::new(Kind::Bool(u.has_auth)));
-                let Cell::Array(dest) = self.heap.get_mut(uid)? else {
-                    return Err(invalid());
-                };
-                *dest = slots;
+                let slots = self.heap.array_mut(uid)?;
+                slots.push(&mut self.bytes, Value::new(Kind::UrlSearchParams(pid)).tagged(label))?;
+                slots.push(&mut self.bytes, Value::new(Kind::Bool(u.has_auth)))?;
                 Ok(uval)
             }
             Bi::UrlToString | Bi::UrlToJson => self.url_href_value(receiver),
@@ -642,35 +632,35 @@ impl Vm {
             Kind::UrlSearchParams(src) => {
                 for i in (1..self.heap.array(src)?.len()).step_by(2) {
                     self.fuel.consume(1)?;
-                    let k = *self.heap.array(src)?.get(i).ok_or_else(invalid)?;
-                    let v = *self.heap.array(src)?.get(i + 1).ok_or_else(invalid)?;
+                    let k = self.heap.array(src)?.get(i).ok_or_else(invalid)?;
+                    let v = self.heap.array(src)?.get(i + 1).ok_or_else(invalid)?;
                     self.push_pair(pid, k, v)?;
                 }
             }
             Kind::Array(arr) => {
                 for i in 0..self.heap.array(arr)?.len() {
                     self.fuel.consume(1)?;
-                    let e = *self.heap.array(arr)?.get(i).ok_or_else(invalid)?;
+                    let e = self.heap.array(arr)?.get(i).ok_or_else(invalid)?;
                     let Kind::Array(eid) = e.kind else {
                         return Err(exception("TypeError", "entry must be a [key, value] pair"));
                     };
                     if self.heap.array(eid)?.len() != 2 {
                         return Err(exception("TypeError", "entry must have length 2"));
                     }
-                    let k = self.stringify(*self.heap.array(eid)?.first().ok_or_else(invalid)?)?;
-                    let v = self.stringify(*self.heap.array(eid)?.get(1).ok_or_else(invalid)?)?;
+                    let k = self.stringify(self.heap.array(eid)?.first().ok_or_else(invalid)?)?;
+                    let v = self.stringify(self.heap.array(eid)?.get(1).ok_or_else(invalid)?)?;
                     self.push_pair(pid, k.tagged(e.label), v.tagged(e.label))?;
                 }
             }
             Kind::Object(obj) => {
                 let len = match self.heap.get(obj)? {
-                    Cell::Object(f, _, _) => f.len(),
+                    Cell::Object(f, _) => f.len(),
                     _ => return Err(invalid()),
                 };
                 for i in 0..len {
                     self.fuel.consume(1)?;
                     let (k, rv) = match self.heap.get(obj)? {
-                        Cell::Object(f, _, _) => *f.get(i).ok_or_else(invalid)?,
+                        Cell::Object(f, _) => f.get(i).ok_or_else(invalid)?,
                         _ => return Err(invalid()),
                     };
                     let ks = self.stringify(k)?;
@@ -706,9 +696,9 @@ impl Vm {
                 let out = if method == Bi::UrlSearchParamsGetAll { Some(self.array()?.tagged(rl)) } else { None };
                 for i in (1..self.heap.array(id)?.len()).step_by(2) {
                     self.fuel.consume(1)?;
-                    let k = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    let k = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     if self.heap.text(k)? != self.heap.text(key)? { continue; }
-                    let v = *self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
+                    let v = self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
                     if let Some(arr) = out {
                         self.append(arr, v.tagged(rl))?;
                     } else if method == Bi::UrlSearchParamsGet {
@@ -740,8 +730,8 @@ impl Vm {
                 let (mut found, mut i) = (false, 1);
                 while i < self.heap.array(id)?.len() {
                     self.fuel.consume(1)?;
-                    let ck = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
-                    let cv = *self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
+                    let ck = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    let cv = self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
                     let mk = self.heap.text(ck)? == self.heap.text(k)?;
                     let mv = match fv {
                         Some(f) => self.heap.text(cv)? == self.heap.text(f)?,
@@ -750,7 +740,7 @@ impl Vm {
                     if mk && (is_set || mv) {
                         let Cell::Array(items) = self.heap.get_mut(id)? else { return Err(invalid()); };
                         if is_set && !found {
-                            *items.get_mut(i + 1).ok_or_else(invalid)? = v;
+                            items.set(&mut self.bytes, i + 1, v)?;
                             found = true;
                             i += 2;
                         } else {
@@ -774,8 +764,10 @@ impl Vm {
                     self.bytes.grow_vec(&mut pairs, count)?;
                     for i in (1..len).step_by(2) {
                         self.fuel.consume(1)?;
-                        pairs.push((*self.heap.array(id)?.get(i).ok_or_else(invalid)?,
-                            *self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?));
+                        pairs.push((
+                            self.heap.array(id)?.get(i).ok_or_else(invalid)?,
+                            self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?,
+                        ));
                     }
                     let n = count as u64;
                     self.fuel.consume(n.saturating_mul(u64::from(n.max(1).ilog2())))?;
@@ -785,8 +777,8 @@ impl Vm {
                     });
                     let Cell::Array(items) = self.heap.get_mut(id)? else { return Err(invalid()); };
                     for (idx, (k, v)) in pairs.iter().enumerate() {
-                        *items.get_mut(1 + idx * 2).ok_or_else(invalid)? = *k;
-                        *items.get_mut(2 + idx * 2).ok_or_else(invalid)? = *v;
+                        items.set(&mut self.bytes, 1 + idx * 2, *k)?;
+                        items.set(&mut self.bytes, 2 + idx * 2, *v)?;
                     }
                     self.bytes.release(pairs.capacity() * size_of::<(Value, Value)>());
                 }

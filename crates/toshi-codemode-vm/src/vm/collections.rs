@@ -34,7 +34,7 @@ impl Storage {
         } else {
             let mut live = 0;
             for pos in 0..slots {
-                let key = *vm
+                let key = vm
                     .heap
                     .array(self.id)?
                     .get(pos * self.width)
@@ -52,14 +52,10 @@ impl Storage {
     }
 
     fn slot(self, vm: &Vm, index: usize) -> Exec<Value> {
-        vm.heap
-            .array(self.id)?
-            .get(index)
-            .copied()
-            .ok_or_else(invalid)
+        vm.heap.array(self.id)?.get(index).ok_or_else(invalid)
     }
 
-    fn items_mut(self, vm: &mut Vm) -> Exec<&mut Vec<Value>> {
+    fn items_mut(self, vm: &mut Vm) -> Exec<&mut ValueVec> {
         let Cell::Array(items) = vm.heap.get_mut(self.id)? else {
             return Err(invalid());
         };
@@ -83,7 +79,7 @@ impl Storage {
         } else {
             let mut found = false;
             for pos in 0..slots {
-                let key = *vm
+                let key = vm
                     .heap
                     .array(self.id)?
                     .get(pos * self.width)
@@ -118,14 +114,14 @@ impl Storage {
             };
             let mut write = 0;
             for read in (0..len).step_by(width) {
-                let key = *items.get(read).ok_or_else(invalid)?;
+                let key = items.get(read).ok_or_else(invalid)?;
                 if key.kind == Kind::Hole {
                     continue;
                 }
                 if write != read {
                     for offset in 0..width {
-                        let value = *items.get(read + offset).ok_or_else(invalid)?;
-                        *items.get_mut(write + offset).ok_or_else(invalid)? = value;
+                        let value = items.get(read + offset).ok_or_else(invalid)?;
+                        items.set(&mut vm.bytes, write + offset, value)?;
                     }
                 }
                 write += width;
@@ -146,10 +142,11 @@ impl Storage {
         let label = vm.heap.label(key)?.join(vm.heap.label(value)?);
         vm.heap.join_label(self.id, label)?;
         if let Some(i) = self.find(vm, key)? {
-            let existing = self.items_mut(vm)?.get_mut(i).ok_or_else(invalid)?;
-            *existing = existing.tagged(key.label);
+            let items = vm.heap.array_mut(self.id)?;
+            let existing = items.get(i).ok_or_else(invalid)?;
+            items.set(&mut vm.bytes, i, existing.tagged(key.label))?;
             if self.width == 2 {
-                *self.items_mut(vm)?.get_mut(i + 1).ok_or_else(invalid)? = value;
+                items.set(&mut vm.bytes, i + 1, value)?;
             }
             return Ok(());
         }
@@ -159,11 +156,7 @@ impl Storage {
         let Cell::Array(items) = vm.heap.get_mut(self.id)? else {
             return Err(invalid());
         };
-        vm.bytes.grow_vec(items, self.width)?;
-        items.push(key);
-        if self.width == 2 {
-            items.push(value);
-        }
+        items.extend(&mut vm.bytes, &[key, value][..self.width])?;
         Ok(())
     }
 }
@@ -266,8 +259,8 @@ impl Vm {
         args: Args,
     ) -> Exec<Value> {
         let args = args.values(self)?;
-        let key = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let key = args.first().unwrap_or(Value::UNDEFINED);
+        let value = args.get(1).unwrap_or(Value::UNDEFINED);
         if matches!(method, Bi::Map | Bi::Set) {
             return self.new_collection(method == Bi::Map, key);
         }
@@ -321,10 +314,10 @@ impl Vm {
                                 pos,
                             )?;
                             {
-                                let items = data.items_mut(self)?;
+                                let items = self.heap.array_mut(data.id)?;
                                 let hole = Value::new(Kind::Hole);
                                 for offset in 0..data.width {
-                                    *items.get_mut(i + offset).ok_or_else(invalid)? = hole;
+                                    items.set(&mut self.bytes, i + offset, hole)?;
                                 }
                             }
                             self.heap.join_label(data.id, label)?;
@@ -390,19 +383,14 @@ impl Vm {
     }
 
     fn new_collection(&mut self, map: bool, source: Value) -> Exec<Value> {
-        let id = self.alloc(Cell::Array(Vec::new()))?;
+        let id = self.alloc(Cell::Array(ValueVec::default()))?;
         let obj = Value::new(if map { Kind::Map(id) } else { Kind::Set(id) }).tagged(source.label);
         if !source.nullish() {
             let data = Storage::of(obj)?;
             let input = self.iterable(source)?;
             for i in 0..self.heap.array(input)?.len() {
                 self.fuel.consume(1)?;
-                let item = self
-                    .heap
-                    .array(input)?
-                    .get(i)
-                    .copied()
-                    .ok_or_else(invalid)?;
+                let item = self.heap.array(input)?.get(i).ok_or_else(invalid)?;
                 if map {
                     if item.nullish()
                         || item.string()

@@ -158,7 +158,7 @@ impl Vm {
     fn string_raw(&mut self, args: Args) -> Exec<Value> {
         let args_ref = args.values(self)?;
         let sub_count = args_ref.len().saturating_sub(1);
-        let template = args_ref.first().copied().unwrap_or(Value::UNDEFINED);
+        let template = args_ref.first().unwrap_or(Value::UNDEFINED);
         if template.nullish() {
             return Err(exception(
                 "TypeError",
@@ -196,7 +196,7 @@ impl Vm {
                 break;
             }
             if next_index < sub_count {
-                let sub = *args.values(self)?.get(next_index + 1).ok_or_else(invalid)?;
+                let sub = args.values(self)?.get(next_index + 1).ok_or_else(invalid)?;
                 let sub_text = self.stringify(sub)?;
                 label = label.join(sub.label).join(sub_text.label);
                 let ss = self.heap.text(sub_text)?;
@@ -219,7 +219,7 @@ impl Vm {
         let mut label = text.label;
         let base_len = self.heap.text(text)?.len();
         if argc == 1 {
-            let arg = args.values(self)?[0];
+            let arg = args.values(self)?.first().ok_or_else(invalid)?;
             let other = self.stringify(arg)?;
             label = label.join(other.label);
             let other_len = self.heap.text(other)?.len();
@@ -254,7 +254,7 @@ impl Vm {
             }
             for i in 0..argc {
                 vm.fuel.consume(1)?;
-                let arg = *args.values(vm)?.get(i).ok_or_else(invalid)?;
+                let arg = args.values(vm)?.get(i).ok_or_else(invalid)?;
                 let part = vm.stringify(arg)?;
                 label = label.join(part.label);
                 let part_len = vm.heap.text(part)?.len();
@@ -306,7 +306,7 @@ impl Vm {
             let mut high: Option<u32> = None;
             for i in 0..count {
                 self.fuel.consume(1)?;
-                let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                let item = args.values(self)?.get(i).ok_or_else(invalid)?;
                 label = label.join(self.heap.label(item)?);
                 let n = self.number(item)?;
                 let mut code = if method == Bi::StringFromCharCode {
@@ -351,8 +351,8 @@ impl Vm {
         }
         let text = self.stringify(receiver)?;
         let args = args.values(self)?;
-        let first = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let first = args.first().unwrap_or(Value::UNDEFINED);
+        let second = args.get(1).unwrap_or(Value::UNDEFINED);
         let mut label = text.label.join(first.label);
         let mut out = String::new();
         match method {

@@ -71,7 +71,7 @@ impl Vm {
         remaining: usize,
     ) -> Exec<Value> {
         match v.kind {
-            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) => {
+            Kind::Object(id) if matches!(self.heap.get(id)?, Cell::Object(f, _) if f.tag().is_some()) => {
                 self.console_error_string(v, depth, seen, node_budget)
             }
             Kind::Array(root) => {
@@ -88,7 +88,7 @@ impl Vm {
                             break;
                         }
                         self.fuel.consume(1)?;
-                        let Some(&item) = self.heap.array(id)?.get(i) else {
+                        let Some(item) = self.heap.array(id)?.get(i) else {
                             continue;
                         };
                         if i != 0 {
@@ -115,7 +115,7 @@ impl Vm {
                                 Kind::Object(oid)
                                     if matches!(
                                         self.heap.get(oid)?,
-                                        Cell::Object(_, Some(_), _)
+                                        Cell::Object(f, _) if f.tag().is_some()
                                     ) =>
                                 {
                                     self.console_error_string(
@@ -158,7 +158,7 @@ impl Vm {
         }
         for i in 0..args.values(self)?.len() {
             self.fuel.consume(1)?;
-            let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
+            let v = args.values(self)?.get(i).ok_or_else(invalid)?;
             let mut seen = Vec::new();
             let mut node_budget = MAX_CONSOLE_ERROR_NODES;
             let room = remaining.saturating_sub(message.len());
@@ -326,13 +326,13 @@ impl Vm {
                         self.bytes.push(out, value)?;
                         parent.index += 1;
                     }
-                    next = items.get(parent.index).copied();
+                    next = items.get(parent.index);
                 }
-                (Cell::Object(fields, _, _), JsonValue::Object(out)) => {
+                (Cell::Object(fields, _), JsonValue::Object(out)) => {
                     if let Some(value) = result.take() {
                         let (key, _) = fields.get(parent.index).ok_or_else(invalid)?;
                         label = label.join(key.label);
-                        let s = self.heap.text(*key)?;
+                        let s = self.heap.text(key)?;
                         self.fuel.consume(s.len() as u64)?;
                         // The boundary map is owned by serde_json, not the JS arena.
                         // Charge tree node overhead before handing it the key and value.
@@ -340,7 +340,7 @@ impl Vm {
                         out.insert(self.bytes.copy(s)?, value);
                         parent.index += 1;
                     }
-                    while let Some(&(_, v)) = fields.get(parent.index) {
+                    while let Some((_, v)) = fields.get(parent.index) {
                         self.fuel.consume(1)?;
                         if !matches!(
                             v.kind,
@@ -437,7 +437,8 @@ impl Vm {
         self.fuel.consume((name.len() + text.len()) as u64)?;
         let mut error = RuntimeError::new(self.bytes.copy(name)?, self.bytes.copy(text)?);
         if let Kind::Object(id) = v.kind
-            && let Cell::Object(_, Some(tag), _) = self.heap.get(id)?
+            && let Cell::Object(fields, _) = self.heap.get(id)?
+            && let Some(tag) = fields.tag()
         {
             error.call_id = tag.call_id;
         }

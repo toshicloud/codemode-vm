@@ -63,7 +63,7 @@ impl Vm {
     pub(super) fn arrays_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
         let values = args.values(self)?;
         let argc = values.len();
-        let arg = |i: usize| values.get(i).copied().unwrap_or(Value::UNDEFINED);
+        let arg = |i: usize| values.get(i).unwrap_or(Value::UNDEFINED);
         let (a, b, c) = (arg(0), arg(1), arg(2));
         match method {
             Bi::ArrayOf => return args.into_array(self),
@@ -84,7 +84,7 @@ impl Vm {
                 let out = self.array()?.tagged(receiver.label);
                 for i in 0..len {
                     self.fuel.consume(1)?;
-                    let value = read_item(*self.heap.array(id)?.get(i).ok_or_else(invalid)?);
+                    let value = read_item(self.heap.array(id)?.get(i).ok_or_else(invalid)?);
                     let key = Value::number(i as f64).tagged(self.heap.label(value)?);
                     let entry = match method {
                         Bi::ArrayKeys => key,
@@ -105,13 +105,8 @@ impl Vm {
             Bi::ArrayAt => {
                 let index = relative(self.number(a)?, len);
                 let items = self.heap.array(id)?;
-                read_item(
-                    index
-                        .and_then(|i| items.get(i))
-                        .copied()
-                        .unwrap_or(Value::UNDEFINED),
-                )
-                .tagged(a.label)
+                read_item(index.and_then(|i| items.get(i)).unwrap_or(Value::UNDEFINED))
+                    .tagged(a.label)
             }
             Bi::ArrayIncludes | Bi::ArrayIndexOf | Bi::ArrayLastIndexOf => {
                 self.array_search(id, method, a, if argc > 1 { Some(b) } else { None })?
@@ -140,7 +135,7 @@ impl Vm {
                 self.array_copy(out, id, 0..len)?;
                 self.fuel.consume(argc as u64)?;
                 for i in 0..argc {
-                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                    let v = args.values(self)?.get(i).ok_or_else(invalid)?;
                     if let Kind::Array(src) = v.kind {
                         self.array_copy(out, src, 0..self.heap.array(src)?.len())?;
                     } else {
@@ -173,7 +168,7 @@ impl Vm {
                 let out = self.array()?;
                 self.fuel.consume(len as u64)?;
                 for i in (0..len).rev() {
-                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    let item = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     self.append(out, read_item(item))?;
                 }
                 out
@@ -195,15 +190,15 @@ impl Vm {
                 let out = self.array()?;
                 self.fuel.consume((len + argc) as u64)?;
                 for i in 0..start {
-                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    let item = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     self.append(out, read_item(item))?;
                 }
                 for i in 2..argc {
-                    let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
+                    let item = args.values(self)?.get(i).ok_or_else(invalid)?;
                     self.append(out, item)?;
                 }
                 for i in (start + count)..len {
-                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    let item = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     self.append(out, read_item(item))?;
                 }
                 out.tagged(a.label.join(b.label))
@@ -222,7 +217,7 @@ impl Vm {
                     let item = if i == target {
                         b
                     } else {
-                        read_item(*self.heap.array(id)?.get(i).ok_or_else(invalid)?)
+                        read_item(self.heap.array(id)?.get(i).ok_or_else(invalid)?)
                     };
                     self.append(out, item)?;
                 }
@@ -243,10 +238,9 @@ impl Vm {
                 let start = self.array_bound(b, len, 0)?;
                 let end = self.array_bound(c, len, len)?.max(start);
                 self.fuel.consume((end - start) as u64)?;
-                self.array_items_mut(id)?
-                    .get_mut(start..end)
-                    .ok_or_else(invalid)?
-                    .fill(a);
+                self.heap
+                    .array_mut(id)?
+                    .fill(&mut self.bytes, start..end, a)?;
                 self.heap
                     .join_label(id, a.label.join(b.label).join(c.label))?;
                 receiver
@@ -269,7 +263,7 @@ impl Vm {
                 let out = self.array()?;
                 self.fuel.consume(len as u64)?;
                 for i in 0..len {
-                    let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+                    let item = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     self.append(out, read_item(item))?;
                 }
                 self.array_sort(out.id().ok_or_else(invalid)?)?;
@@ -283,7 +277,7 @@ impl Vm {
         Ok(result.tagged(receiver.label))
     }
 
-    fn array_items_mut(&mut self, id: Id) -> Exec<&mut Vec<Value>> {
+    fn array_items_mut(&mut self, id: Id) -> Exec<&mut ValueVec> {
         self.heap.array_mut(id)
     }
 
@@ -297,7 +291,7 @@ impl Vm {
     fn array_copy(&mut self, out: Value, src: Id, range: std::ops::Range<usize>) -> Exec {
         self.fuel.consume(range.len() as u64)?;
         for i in range {
-            let item = *self.heap.array(src)?.get(i).ok_or_else(invalid)?;
+            let item = self.heap.array(src)?.get(i).ok_or_else(invalid)?;
             self.append(out, item)?;
         }
         Ok(())
@@ -321,11 +315,7 @@ impl Vm {
         self.fuel.consume((len - start) as u64)?;
         self.array_items_mut(id)?.drain(start..start + count);
         args.append_to(self, arr, self.stack.len(), skip)?;
-        let tail = self
-            .array_items_mut(id)?
-            .get_mut(start..)
-            .ok_or_else(invalid)?;
-        tail.rotate_right(insert);
+        self.array_items_mut(id)?.rotate_tail(start, insert);
         Ok(())
     }
 
@@ -399,7 +389,7 @@ impl Vm {
                 cursor += 1;
                 cursor - 1
             };
-            let v = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+            let v = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
             if !includes && v.kind == Kind::Hole {
                 continue;
             }
@@ -428,7 +418,7 @@ impl Vm {
         self.bytes.push(&mut stack, (root, 0usize))?;
         while let Some((id, i)) = stack.pop() {
             self.fuel.consume(1)?;
-            let Some(&v) = self.heap.array(id)?.get(i) else {
+            let Some(v) = self.heap.array(id)?.get(i) else {
                 continue;
             };
             self.bytes.push(&mut stack, (id, i + 1))?;
@@ -476,7 +466,7 @@ impl Vm {
         self.bytes.push(stack, (root, 0usize))?;
         while let Some((id, i)) = stack.pop() {
             self.fuel.consume(1)?;
-            let Some(&v) = self.heap.array(id)?.get(i) else {
+            let Some(v) = self.heap.array(id)?.get(i) else {
                 continue;
             };
             if i != 0 {
@@ -531,7 +521,7 @@ impl Vm {
         self.bytes.push(&mut stack, (root, 0usize))?;
         while let Some((id, i)) = stack.pop() {
             self.fuel.consume(1)?;
-            let Some(&v) = self.heap.array(id)?.get(i) else {
+            let Some(v) = self.heap.array(id)?.get(i) else {
                 continue;
             };
             if i != 0 {
@@ -616,7 +606,7 @@ impl Vm {
         self.bytes.grow_vec(&mut entries, len)?;
         self.bytes.grow_vec(&mut merged, len)?;
         for i in 0..len {
-            let item = *self.heap.array(id)?.get(i).ok_or_else(invalid)?;
+            let item = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
             let key = match item.kind {
                 Kind::Hole | Kind::Undefined => item,
                 _ => self.stringify(item)?,
@@ -653,8 +643,9 @@ impl Vm {
             width *= 2;
         }
         self.fuel.consume(len as u64)?;
-        for (slot, (v, _)) in self.array_items_mut(id)?.iter_mut().zip(&entries) {
-            *slot = *v;
+        let items = self.heap.array_mut(id)?;
+        for (i, (v, _)) in entries.iter().enumerate() {
+            items.set(&mut self.bytes, i, *v)?;
         }
         self.bytes
             .release((entries.capacity() + merged.capacity()) * size_of::<(Value, Value)>());

@@ -157,11 +157,11 @@ impl Vm {
         let entry = self.property(id, key)?;
         let name = self.heap.text(key)?;
         let is_stack = name == "stack";
-        let Cell::Object(fields, tag, shape) = self.heap.get(id)? else {
+        let Cell::Object(fields, shape) = self.heap.get(id)? else {
             return Err(invalid());
         };
         let parent = *shape;
-        let next = if tag.is_some()
+        let next = if fields.tag().is_some()
             || !string
             || parent == 0
             || (entry.is_none() && fields.len() >= MAX_FIELDS)
@@ -173,19 +173,18 @@ impl Vm {
         } else {
             parent
         };
-        let Cell::Object(fields, tag, shape) = self.heap.get_mut(id)? else {
+        let Cell::Object(fields, shape) = self.heap.get_mut(id)? else {
             return Err(invalid());
         };
         let slot = if let Some((i, _)) = entry {
-            let (stored_key, stored_value) = fields.get_mut(i).ok_or_else(invalid)?;
-            *stored_key = stored_key.tagged(key.label);
-            *stored_value = value;
+            fields.write(&mut self.bytes, i, key.label, value)?;
             i
-        } else if is_stack && let Some(stack) = tag.as_mut().and_then(|tag| tag.stack.as_mut()) {
+        } else if is_stack && let Some(stack) = fields.tag_mut().and_then(|tag| tag.stack.as_mut())
+        {
             *stack = value.tagged(key.label);
             return Ok(());
         } else {
-            self.bytes.push(fields, (key, value))?;
+            fields.push(&mut self.bytes, key, value)?;
             fields.len() - 1
         };
         *shape = next;
@@ -207,7 +206,12 @@ impl Vm {
         let Kind::Object(id) = obj.kind else {
             return None;
         };
-        let Cell::Object(fields, None, shape) = self.heap.get(id).ok()? else {
+        self.write_slot(site, id, can_grow)
+    }
+
+    #[inline]
+    fn write_slot(&self, site: PropSite, id: Id, can_grow: bool) -> Option<WriteHit> {
+        let Cell::Object(fields, shape) = self.heap.get(id).ok()? else {
             return None;
         };
         let ic = &self.prop_ics[site.ic as usize];
@@ -218,7 +222,7 @@ impl Vm {
         if *shape != 0
             && *shape == append.from
             && fields.len() == append.slot as usize
-            && (can_grow || fields.len() < fields.capacity())
+            && (can_grow || fields.can_append())
             && !self.heap.has_index(id)
         {
             return Some(WriteHit::Append(id, append.to));
@@ -227,16 +231,53 @@ impl Vm {
     }
 
     #[inline]
+    pub(super) fn write_raw(
+        &mut self,
+        site: PropSite,
+        obj: RawValue,
+        value: RawValue,
+    ) -> Option<()> {
+        // The batch is trusted: no aggregate change or label allocation.
+        let id = obj.object()?;
+        let hit = self.write_slot(site, id, false)?;
+        let Cell::Object(fields, shape) = self.heap.get_mut(id).ok()? else {
+            return None;
+        };
+        match hit {
+            WriteHit::Existing(_, slot) => fields.overwrite_raw(slot, value)?,
+            WriteHit::Append(_, to) => {
+                let key = (*self.text_constants.get(site.key as usize)?)?;
+                fields.append_raw(RawValue::encode(Kind::Text(key)), value);
+                *shape = to;
+            }
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn cached_field(&self, site: PropSite, id: Id) -> Option<(RawValue, Label)> {
+        let Cell::Object(fields, shape) = self.heap.get(id).ok()? else {
+            return None;
+        };
+        fields.read(self.prop_ics[site.ic as usize].slot(*shape)?)
+    }
+
+    #[inline]
+    pub(super) fn cached_raw(&self, site: PropSite, obj: RawValue) -> Option<RawValue> {
+        let (raw, label) = self.cached_field(site, obj.object()?)?;
+        (label == Label::TRUSTED_LOCAL).then_some(raw)
+    }
+
+    #[inline]
     pub(super) fn cached_get(&self, site: PropSite, obj: Value) -> Option<Value> {
         let Kind::Object(id) = obj.kind else {
             return None;
         };
-        let Cell::Object(fields, None, shape) = self.heap.get(id).ok()? else {
-            return None;
-        };
-        let slot = self.prop_ics[site.ic as usize].slot(*shape)?;
-        let &(key, value) = fields.get(slot)?;
-        Some(value.tagged(key.label).tagged(obj.label))
+        let (raw, label) = self.cached_field(site, id)?;
+        Some(Value {
+            kind: raw.kind(),
+            label: label.join(obj.label),
+        })
     }
 
     #[inline]
@@ -294,18 +335,18 @@ impl Vm {
     ) -> Exec {
         match hit {
             WriteHit::Existing(id, slot) => {
-                let Cell::Object(fields, _, _) = self.heap.get_mut(id)? else {
+                let Cell::Object(fields, _) = self.heap.get_mut(id)? else {
                     return Err(invalid());
                 };
-                fields.get_mut(slot).ok_or_else(invalid)?.1 = value;
+                fields.write(&mut self.bytes, slot, Label::TRUSTED_LOCAL, value)?;
                 self.heap.join_label(id, value.label)
             }
             WriteHit::Append(id, to) => {
                 let key = self.prop_key(chunk, site)?;
-                let Cell::Object(fields, None, shape) = self.heap.get_mut(id)? else {
+                let Cell::Object(fields, shape) = self.heap.get_mut(id)? else {
                     return Err(invalid());
                 };
-                self.bytes.push(fields, (key, value))?;
+                fields.push(&mut self.bytes, key, value)?;
                 *shape = to;
                 self.heap.join_label(id, key.label.join(value.label))
             }
@@ -334,7 +375,7 @@ mod tests {
     use super::*;
 
     fn shape(vm: &Vm, obj: Value) -> u32 {
-        let Cell::Object(_, _, shape) = vm.heap.get(obj.id().unwrap()).unwrap() else {
+        let Cell::Object(_, shape) = vm.heap.get(obj.id().unwrap()).unwrap() else {
             panic!("expected object")
         };
         *shape

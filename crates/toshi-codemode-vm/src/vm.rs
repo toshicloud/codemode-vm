@@ -22,6 +22,8 @@ mod builtins;
 mod callbacks;
 mod collections;
 mod date;
+#[cfg(test)]
+mod dense_tests;
 mod dispatch;
 mod encoding;
 mod import;
@@ -182,7 +184,7 @@ pub struct Vm {
     text_constants: Vec<Option<Id>>,
     shapes: shapes::ShapeTable,
     prop_ics: Vec<shapes::PropIc>,
-    stack: Vec<Value>,
+    stack: ValueVec,
     method_keys: Vec<(usize, usize, Value)>,
     frames: Vec<Frame>,
     handlers: Vec<Handler>,
@@ -214,7 +216,7 @@ impl Vm {
             text_constants: Vec::new(),
             shapes: Default::default(),
             prop_ics: Vec::new(),
-            stack: Vec::new(),
+            stack: ValueVec::default(),
             method_keys: Vec::new(),
             frames: Vec::new(),
             handlers: Vec::new(),
@@ -280,7 +282,7 @@ impl Vm {
         self.text_constants = Vec::new();
         self.shapes = Default::default();
         self.prop_ics = Vec::new();
-        self.stack = Vec::new();
+        self.stack = ValueVec::default();
         self.method_keys = Vec::new();
         self.frames = Vec::new();
         self.handlers = Vec::new();
@@ -339,13 +341,13 @@ impl Vm {
 
     #[inline(always)]
     fn push(&mut self, v: Value) -> Exec {
-        self.bytes.push(&mut self.stack, v)
+        self.stack.push(&mut self.bytes, v)
     }
     fn pop(&mut self) -> Exec<Value> {
         self.stack.pop().ok_or_else(invalid)
     }
     fn top(&self) -> Exec<Value> {
-        self.stack.last().copied().ok_or_else(invalid)
+        self.stack.last().ok_or_else(invalid)
     }
     fn alloc(&mut self, cell: Cell) -> Exec<Id> {
         self.heap.alloc(&mut self.bytes, cell)
@@ -357,13 +359,12 @@ impl Vm {
     }
     fn array(&mut self) -> Exec<Value> {
         Ok(Value::new(Kind::Array(
-            self.alloc(Cell::Array(Vec::new()))?,
+            self.alloc(Cell::Array(ValueVec::default()))?,
         )))
     }
     fn object(&mut self) -> Exec<Value> {
         Ok(Value::new(Kind::Object(self.alloc(Cell::Object(
-            Vec::new(),
-            None,
+            ObjectFields::default(),
             shapes::ROOT,
         ))?)))
     }
@@ -371,11 +372,11 @@ impl Vm {
     fn reserve_locals(&mut self, count: u16) -> Exec {
         debug_assert_eq!(self.stack.len(), self.frame.base);
         self.fuel.consume(u64::from(count))?;
-        self.bytes.grow_vec(&mut self.stack, usize::from(count))?;
         self.stack.resize(
+            &mut self.bytes,
             self.frame.base + usize::from(count),
             Value::new(Kind::Uninitialized),
-        );
+        )?;
         Ok(())
     }
 
@@ -433,30 +434,32 @@ impl Vm {
             ClearLocals(first, count) => {
                 let start = self.frame.base + usize::from(first);
                 self.fuel.consume(u64::from(count))?;
-                self.stack
-                    .get_mut(start..start + usize::from(count))
-                    .ok_or_else(invalid)?
-                    .fill(Value::new(Kind::Uninitialized));
+                self.stack.fill(
+                    &mut self.bytes,
+                    start..start + usize::from(count),
+                    Value::new(Kind::Uninitialized),
+                )?;
             }
             InitVar(slot) => {
-                *self
-                    .stack
-                    .get_mut(self.frame.base + usize::from(slot))
-                    .ok_or_else(invalid)? = Value::UNDEFINED;
+                self.stack.set(
+                    &mut self.bytes,
+                    self.frame.base + usize::from(slot),
+                    Value::UNDEFINED,
+                )?;
             }
             Capture => {
                 self.frame.env = Some(self.alloc(Cell::Env {
-                    parent: self.frame.env,
-                    vars: Vec::new(),
+                    parent: self.frame.env.unwrap_or(crate::arena::NO_SLOT),
+                    vars: ValueVec::default(),
                 })?)
             }
             Exit => self.frame.env = self.heap.env(self.frame.env.ok_or_else(invalid)?)?.0,
             Fork(iteration) => {
                 let (parent, old) = self.heap.env(self.frame.env.ok_or_else(invalid)?)?;
-                let mut vars = Vec::new();
+                let mut vars = ValueVec::default();
                 self.fuel.consume(old.len() as u64)?;
-                self.bytes.grow_vec(&mut vars, old.len())?;
-                vars.extend_from_slice(old);
+                vars.append_view(&mut self.bytes, old.values())?;
+                let parent = parent.unwrap_or(crate::arena::NO_SLOT);
                 self.frame.env = Some(self.alloc(Cell::Env { parent, vars })?);
                 // A continue must restore the current iteration, not the initial one.
                 if iteration {
@@ -474,7 +477,7 @@ impl Vm {
                 } else {
                     Value::new(Kind::Uninitialized)
                 };
-                self.bytes.push(vars, value)?;
+                vars.push(&mut self.bytes, value)?;
             }
             MissingBinding => return Err(exception("ReferenceError", "binding not found")),
             GetLocal(slot)
@@ -483,16 +486,17 @@ impl Vm {
             | LessLocalJump(slot, ..)
             | LessLocalConstJump(slot, ..)
             | GetPropLocal(slot, _) => {
-                let value = *self
+                let value = self
                     .stack
                     .get(self.frame.base + usize::from(slot))
                     .ok_or_else(invalid)?;
                 self.push(Self::initialized(value)?)?;
             }
             Read(hops, slot) => {
-                let value = *self
+                let (vars, i) = self
                     .heap
                     .resolve(&mut self.fuel, self.frame.env, hops, slot)?;
+                let value = vars.get(i).ok_or_else(invalid)?;
                 self.push(Self::initialized(value)?)?;
             }
             SetLocal(slot, store) | Write(_, slot, store) => {
@@ -502,29 +506,27 @@ impl Vm {
                 } else {
                     self.top()?
                 };
-                let target = if let Write(hops, ..) = op {
+                let (target, i) = if let Write(hops, ..) = op {
                     self.heap
                         .resolve(&mut self.fuel, self.frame.env, hops, slot)?
                 } else {
-                    self.stack
-                        .get_mut(self.frame.base + usize::from(slot))
-                        .ok_or_else(invalid)?
+                    (&mut self.stack, self.frame.base + usize::from(slot))
                 };
                 if !matches!(store, Store::Init) {
-                    Self::initialized(*target)?;
+                    Self::initialized(target.get(i).ok_or_else(invalid)?)?;
                     if matches!(store, Store::Const) {
                         return Err(exception("TypeError", "assignment to constant variable"));
                     }
                 }
-                *target = value;
+                target.set(&mut self.bytes, i, value)?;
             }
-            This => self.push(self.frame.receiver)?,
-            Callee => self.push(self.frame.callee)?,
+            This => self.push(self.frame.receiver())?,
+            Callee => self.push(self.frame.callee())?,
             Closure(template) => {
                 let id = self.alloc(Cell::Closure {
                     template,
                     env: self.frame.env,
-                    receiver: self.frame.receiver,
+                    receiver: self.frame.receiver(),
                 })?;
                 self.push(Value::new(Kind::Function(id)))?;
             }
@@ -637,7 +639,7 @@ impl Vm {
                     }
                     self.push(v)?;
                 } else {
-                    *self.stack.last_mut().ok_or_else(invalid)? = v;
+                    self.stack.set(&mut self.bytes, self.stack.len() - 1, v)?;
                 }
             }
             SetProp(site) | DefineProp(site) => {
@@ -645,7 +647,7 @@ impl Vm {
                 let obj = self.top()?;
                 self.set_prop(chunk, site, obj, v)?;
                 if matches!(op, SetProp(_)) {
-                    *self.stack.last_mut().ok_or_else(invalid)? = v;
+                    self.stack.set(&mut self.bytes, self.stack.len() - 1, v)?;
                 }
             }
             SaveOldProp => {
@@ -723,7 +725,7 @@ impl Vm {
                     return Err(invalid());
                 };
                 let id = self.top()?.id().ok_or_else(invalid)?;
-                if let Some(&v) = self.heap.array(id)?.get(i as usize) {
+                if let Some(v) = self.heap.array(id)?.get(i as usize) {
                     self.push(Value::number(i + 1.))?;
                     self.push(if v.kind == Kind::Hole {
                         Value::UNDEFINED

@@ -184,8 +184,8 @@ impl Vm {
         let mut text = String::new();
         for i in 0..=n {
             self.fuel.consume(1)?;
-            let span = *self.heap.array(spans)?.get(i).ok_or_else(invalid)?;
-            let value = if let Some(&v) = self.heap.array(values)?.get(i) {
+            let span = self.heap.array(spans)?.get(i).ok_or_else(invalid)?;
+            let value = if let Some(v) = self.heap.array(values)?.get(i) {
                 self.stringify(v)?
             } else {
                 Value::atom(Atom::Empty)

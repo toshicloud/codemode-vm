@@ -136,18 +136,22 @@ pub(super) enum Keys {
 }
 
 impl Keys {
+    // Hash and equality ignore provenance. Fetch the original labels only on a hit.
     fn at(self, heap: &Arena, id: Id, pos: usize) -> Exec<Value> {
         match self {
             Self::Fields => {
-                let Cell::Object(fields, _, _) = heap.get(id)? else {
+                let Cell::Object(fields, _) = heap.get(id)? else {
                     return Err(invalid());
                 };
-                fields.get(pos).map(|p| p.0).ok_or_else(invalid)
+                fields
+                    .get_raw(pos)
+                    .map(|p| Value::new(p.0.kind()))
+                    .ok_or_else(invalid)
             }
             Self::Collection(width) => heap
                 .array(id)?
-                .get(pos * width)
-                .copied()
+                .get_raw(pos * width)
+                .map(|raw| Value::new(raw.kind()))
                 .ok_or_else(invalid),
         }
     }
