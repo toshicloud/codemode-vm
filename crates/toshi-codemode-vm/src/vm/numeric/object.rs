@@ -64,13 +64,10 @@ impl Vm {
                                 .is_some_and(|b| (i as usize) < b.len())
                         })
                     }
-                    Kind::Static(_) | Kind::Text(_) => {
-                        let s = self.heap.text(a)?;
-                        self.fuel.consume(s.len() as u64)?;
-                        name == "length"
-                            || index(name)
-                                .is_some_and(|i| s.encode_utf16().nth(i as usize).is_some())
-                    }
+                    Kind::Static(_) | Kind::Text(_) => match index(name) {
+                        Some(i) => (i as usize) < self.heap.units(&mut self.fuel, a)?,
+                        None => name == "length",
+                    },
                     Kind::Number(_) | Kind::Bool(_) => false,
                     _ => return self.has(a, key),
                 };
@@ -128,16 +125,11 @@ impl Vm {
                         .and_then(|i| self.typed_array_bytes(id).ok()?.get(i as usize).copied())
                         .map(|b| Value::number(b as f64).tagged(a.label)),
                     Kind::Static(_) | Kind::Text(_) => {
-                        let s = self.heap.text(a)?;
-                        self.fuel.consume(s.len() as u64)?;
                         if name == "length" {
-                            Some(Value::number(s.encode_utf16().count() as f64).tagged(a.label))
-                        } else if let Some(i) = index(name)
-                            && let Some(unit) = s.encode_utf16().nth(i as usize)
-                        {
-                            let ch = char::from_u32(u32::from(unit))
-                                .unwrap_or(char::REPLACEMENT_CHARACTER);
-                            Some(self.text(ch.encode_utf8(&mut [0; 4]))?.tagged(a.label))
+                            let len = self.heap.units(&mut self.fuel, a)?;
+                            Some(Value::number(len as f64).tagged(a.label))
+                        } else if let Some(i) = index(name) {
+                            self.unit_text(a, i as usize)?.map(|v| v.tagged(a.label))
                         } else {
                             None
                         }

@@ -121,3 +121,27 @@ fn indexed_keys_preserve_order_identity_and_labels() {
     );
     assert!(out.label.is_secret());
 }
+
+// Rescanning the text for each length or position would make these quadratic.
+#[test]
+fn string_scans_take_linear_fuel() {
+    for scan in [
+        "for (let i = 0; i < text.length; i++) if (text[i] === '\\n') n++;",
+        "for (let i = text.length - 1; i >= 0; i--) if (text.charCodeAt(i) === 10) n++;",
+        "for (let i = 0; i < text.length; i += 8) n += text.slice(i, i + 8).length;",
+        "for (let i = -1; (i = text.indexOf('\\n', i + 1)) !== -1;) n++;",
+        "for (let i = text.length; i > 0 && (i = text.lastIndexOf('\\n', i - 1)) !== -1;) n++;",
+        "const re = /\\n/g; for (let i = 0; i < text.length; i += 8) { re.lastIndex = text.length - 1; n += re.exec(text).index; }",
+    ] {
+        for line in ["an ordinary line of ascii\n", "naïve — “quoted” 😀 line\n"] {
+            let cost = |lines: usize| {
+                let mut vm = loaded(&format!("let n = 0; {scan} return n;"), VmConfig::default());
+                vm.set_global_json("text", json!(line.repeat(lines)), Label::TRUSTED_LOCAL)
+                    .unwrap();
+                finish(&mut vm).fuel_consumed
+            };
+            let (small, large) = (cost(50), cost(400));
+            assert!(large < small * 12, "{scan} {line:?}: {small}, then {large}");
+        }
+    }
+}

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::arena::{Arena, Binding, Cell, exception, exception_owned, invalid};
+use crate::arena::{Arena, Binding, Cell, exception, exception_owned, invalid, utf16_len};
 use crate::budget::{ByteBudget, DEFAULT_MAX_FUEL, DEFAULT_MAX_HEAP_BYTES, FuelBudget};
 use crate::bytecode::{Chunk, Constant, Op, Test};
 use crate::compiler::{CompileOptions, Program};

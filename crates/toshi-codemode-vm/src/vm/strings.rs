@@ -13,52 +13,6 @@ fn relative(n: f64, len: usize) -> usize {
     }
 }
 
-// Return the byte boundary at or before a UTF-16 position, and whether
-// that position is between the halves of an astral character.
-fn boundary(s: &str, mut pos: usize) -> (usize, bool) {
-    for (i, c) in s.char_indices() {
-        if pos < c.len_utf16() {
-            return (i, pos != 0);
-        }
-        pos -= c.len_utf16();
-    }
-    (s.len(), false)
-}
-
-fn search(method: &str, s: &str, needle: &str, pos: usize) -> Exec<Value> {
-    let (i, split) = boundary(s, pos);
-    let at = if split { i + 4 } else { i };
-    let suffix = s.get(at..).ok_or_else(invalid)?;
-    let yes = |b| Value::new(Kind::Bool(b));
-    let found = match method {
-        "String.startsWith" => {
-            return Ok(yes(
-                needle.is_empty() || (!split && suffix.starts_with(needle))
-            ));
-        }
-        "String.endsWith" => {
-            let prefix = s.get(..i).ok_or_else(invalid)?;
-            return Ok(yes(
-                needle.is_empty() || (!split && prefix.ends_with(needle))
-            ));
-        }
-        "String.includes" => return Ok(yes(suffix.contains(needle))),
-        _ if needle.is_empty() => return Ok(Value::number(pos as f64)),
-        "String.indexOf" => suffix.find(needle).map(|offset| at + offset),
-        "String.lastIndexOf" => {
-            // Bound the match start, not its end. Include overlapping matches.
-            let end = s.floor_char_boundary(i.saturating_add(needle.len()));
-            s.get(..end).ok_or_else(invalid)?.rfind(needle)
-        }
-        _ => return Err(invalid()),
-    };
-    let Some(offset) = found else {
-        return Ok(Value::number(-1.));
-    };
-    let prefix = s.get(..offset).ok_or_else(invalid)?;
-    Ok(Value::number(prefix.encode_utf16().count() as f64))
-}
-
 // Like indexed property reads, represent an isolated surrogate as U+FFFD.
 fn units(s: &str, start: usize, count: usize) -> impl Iterator<Item = char> {
     char::decode_utf16(s.encode_utf16().skip(start).take(count))
@@ -70,6 +24,93 @@ fn range_error() -> VmError {
 }
 
 impl Vm {
+    /// The string at one UTF-16 position, or `None` past the end. Either half of
+    /// an astral character reads as U+FFFD.
+    pub(super) fn unit_text(&mut self, text: Value, pos: usize) -> Exec<Option<Value>> {
+        let Some((c, _)) = self.heap.char_at(&mut self.fuel, text, pos)? else {
+            return Ok(None);
+        };
+        let c = if c.len_utf16() == 1 {
+            c
+        } else {
+            char::REPLACEMENT_CHARACTER
+        };
+        self.text(c.encode_utf8(&mut [0; 4])).map(Some)
+    }
+
+    // Copy a UTF-16 range. A bound between the halves of an astral character
+    // leaves an isolated surrogate, which becomes U+FFFD.
+    fn copy_units(&mut self, text: Value, start: usize, end: usize) -> Exec<String> {
+        let mut out = String::new();
+        if start >= end {
+            return Ok(out);
+        }
+        let (from, head) = self.heap.seek(&mut self.fuel, text, start)?;
+        let (to, tail) = self.heap.seek(&mut self.fuel, text, end)?;
+        let from = if head { from + 4 } else { from };
+        let body = self.heap.text(text)?.get(from..to).ok_or_else(invalid)?;
+        let halves = usize::from(head) + usize::from(tail);
+        let size = body.len() + halves * char::REPLACEMENT_CHARACTER.len_utf8();
+        self.fuel.consume_bytes(size)?;
+        self.bytes.grow_string(&mut out, size)?;
+        if head {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+        out.push_str(body);
+        if tail {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+        Ok(out)
+    }
+
+    fn search(&mut self, method: &str, text: Value, needle: Value, pos: usize) -> Exec<Value> {
+        let (i, split) = self.heap.seek(&mut self.fuel, text, pos)?;
+        let s = self.heap.text(text)?;
+        let needle = self.heap.text(needle)?;
+        self.fuel.consume_bytes(needle.len())?;
+        let yes = |b| Ok(Value::new(Kind::Bool(b)));
+        if needle.is_empty() {
+            return match method {
+                "String.indexOf" | "String.lastIndexOf" => Ok(Value::number(pos as f64)),
+                _ => yes(true),
+            };
+        }
+        // Count from the known position to the match, not from the start.
+        let index = match method {
+            "String.endsWith" => {
+                let prefix = s.get(..i).ok_or_else(invalid)?;
+                return yes(!split && prefix.ends_with(needle));
+            }
+            "String.lastIndexOf" => {
+                // Bound the match start, not its end. Include overlapping matches.
+                let end = s.floor_char_boundary(i.saturating_add(needle.len()));
+                let found = s.get(..end).ok_or_else(invalid)?.rfind(needle);
+                self.fuel.consume_bytes(end - found.unwrap_or(0))?;
+                let Some(n) = found else {
+                    return Ok(Value::number(-1.));
+                };
+                pos - usize::from(split) - utf16_len(s.get(n..i).ok_or_else(invalid)?)
+            }
+            _ => {
+                let at = if split { i + 4 } else { i };
+                let suffix = s.get(at..).ok_or_else(invalid)?;
+                if method == "String.startsWith" {
+                    return yes(!split && suffix.starts_with(needle));
+                }
+                let found = suffix.find(needle);
+                self.fuel.consume_bytes(found.unwrap_or(suffix.len()))?;
+                if method == "String.includes" {
+                    return yes(found.is_some());
+                }
+                let Some(n) = found else {
+                    return Ok(Value::number(-1.));
+                };
+                pos + usize::from(split) + utf16_len(suffix.get(..n).ok_or_else(invalid)?)
+            }
+        };
+        Ok(Value::number(index as f64))
+    }
+
     pub(super) fn strings_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         if obj.kind == Kind::Native(Native::String) {
             let name = match key {
@@ -225,13 +266,11 @@ impl Vm {
         let first = args.first().copied().unwrap_or(Value::UNDEFINED);
         let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let mut label = text.label.join(first.label);
-        let s = self.heap.text(text)?;
-        self.fuel.consume_bytes(s.len())?;
-        let len = s.encode_utf16().count();
         let mut out = String::new();
         match method {
             "String.slice" | "String.substring" => {
                 label = label.join(second.label);
+                let len = self.heap.units(&mut self.fuel, text)?;
                 let a = self.number(first)?.trunc();
                 let b = if second.kind == Kind::Undefined {
                     len as f64
@@ -245,43 +284,49 @@ impl Vm {
                     let b = (b as usize).min(len);
                     (a.min(b), a.max(b))
                 };
-                let s = self.heap.text(text)?;
-                for c in units(s, start, end.saturating_sub(start)) {
-                    self.bytes.grow_string(&mut out, c.len_utf8())?;
-                    out.push(c);
-                }
+                out = self.copy_units(text, start, end)?;
             }
-            "String.at" | "String.charAt" | "String.charCodeAt" | "String.codePointAt" => {
+            "String.at" | "String.charAt" => {
                 let mut n = self.number(first)?.trunc();
                 if method == "String.at" && n < 0. {
-                    n += len as f64;
+                    n += self.heap.units(&mut self.fuel, text)? as f64;
                 }
-                let s = self.heap.text(text)?;
-                let unit = if n < 0. {
+                let found = if n < 0. {
                     None
                 } else {
-                    s.encode_utf16().nth(n as usize)
+                    self.unit_text(text, n as usize)?
                 };
-                let value = match (method, unit) {
-                    ("String.charCodeAt", u) => Value::number(u.map_or(f64::NAN, f64::from)),
-                    ("String.charAt", None) => Value::new(Kind::Static("")),
-                    (_, None) => Value::UNDEFINED,
-                    ("String.codePointAt", Some(u)) => {
-                        let (i, split) = boundary(s, n as usize);
-                        let c = s
-                            .get(i..)
-                            .and_then(|rest| rest.chars().next())
-                            .ok_or_else(invalid)?;
-                        Value::number(if split { f64::from(u) } else { c as u32 as f64 })
+                let value = match found {
+                    Some(value) => value,
+                    None if method == "String.at" => Value::UNDEFINED,
+                    None => Value::new(Kind::Static("")),
+                };
+                return Ok(value.tagged(label));
+            }
+            "String.charCodeAt" | "String.codePointAt" => {
+                let n = self.number(first)?.trunc();
+                let found = if n < 0. {
+                    None
+                } else {
+                    self.heap.char_at(&mut self.fuel, text, n as usize)?
+                };
+                let value = match found {
+                    Some((c, false)) if method == "String.codePointAt" => {
+                        Value::number(u32::from(c).into())
                     }
-                    (_, Some(u)) => {
-                        let c = char::from_u32(u.into()).unwrap_or(char::REPLACEMENT_CHARACTER);
-                        self.text(c.encode_utf8(&mut [0; 4]))?
+                    Some((c, split)) => {
+                        let mut pair = [0; 2];
+                        let unit = c.encode_utf16(&mut pair).get(usize::from(split));
+                        Value::number((*unit.ok_or_else(invalid)?).into())
                     }
+                    None if method == "String.codePointAt" => Value::UNDEFINED,
+                    None => Value::number(f64::NAN),
                 };
                 return Ok(value.tagged(label));
             }
             "String.trim" | "String.trimStart" | "String.trimEnd" => {
+                let s = self.heap.text(text)?;
+                self.fuel.consume_bytes(s.len())?;
                 let trimmed = match method {
                     "String.trimStart" => s.trim_start_matches(whitespace),
                     "String.trimEnd" => s.trim_end_matches(whitespace),
@@ -290,6 +335,8 @@ impl Vm {
                 out = self.bytes.copy(trimmed)?;
             }
             "String.toUpperCase" | "String.toLowerCase" => {
+                let s = self.heap.text(text)?;
+                self.fuel.consume_bytes(s.len())?;
                 let upper = method == "String.toUpperCase";
                 let mut previous_cased = false;
                 for (i, c) in s.char_indices() {
@@ -317,6 +364,7 @@ impl Vm {
                 let needle = self.stringify(first)?;
                 label = label.join(needle.label).join(second.label);
                 let n = self.number(second)?;
+                let len = self.heap.units(&mut self.fuel, text)?;
                 let pos = if (method == "String.endsWith" && second.kind == Kind::Undefined)
                     || (method == "String.lastIndexOf" && n.is_nan())
                 {
@@ -324,9 +372,7 @@ impl Vm {
                 } else {
                     (n as usize).min(len)
                 };
-                let needle = self.heap.text(needle)?;
-                self.fuel.consume_bytes(needle.len())?;
-                return Ok(search(method, self.heap.text(text)?, needle, pos)?.tagged(label));
+                return Ok(self.search(method, text, needle, pos)?.tagged(label));
             }
             "String.repeat" => {
                 let n = self.number(first)?.trunc();
@@ -345,6 +391,7 @@ impl Vm {
                 }
             }
             "String.padStart" | "String.padEnd" => {
+                let len = self.heap.units(&mut self.fuel, text)?;
                 let target = self.number(first)? as usize;
                 if target <= len {
                     return Ok(text.tagged(label));
@@ -362,11 +409,12 @@ impl Vm {
                 let extra = target - len;
                 self.fuel.consume(extra as u64)?;
                 self.fuel.consume(fill.len() as u64)?;
-                let width = fill.encode_utf16().count();
+                let width = utf16_len(fill);
                 let copies = extra / width;
                 let remainder = extra % width;
                 let tail: usize = units(fill, 0, remainder).map(char::len_utf8).sum();
                 let s = self.heap.text(text)?;
+                self.fuel.consume_bytes(s.len())?;
                 let size = copies
                     .checked_mul(fill.len())
                     .and_then(|n| n.checked_add(tail))
