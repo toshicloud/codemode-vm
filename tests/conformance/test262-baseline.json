@@ -1,11 +1,11 @@
 {
-  "failed": 10762,
+  "failed": 10758,
   "failure_kinds": {
-    "missing_harness": 633,
+    "missing_harness": 638,
     "unsupported_construct": 1056,
-    "vm_semantic_gap": 9073
+    "vm_semantic_gap": 9064
   },
-  "passed": 5897,
+  "passed": 5901,
   "passed_tests": [
     "built-ins/Array/15.4.5-1.js",
     "built-ins/Array/S15.4.1_A1.3_T1.js",
@@ -611,6 +611,7 @@
     "built-ins/Array/prototype/sort/S15.4.4.11_A2.2_T2.js",
     "built-ins/Array/prototype/sort/stability-11-elements.js",
     "built-ins/Array/prototype/sort/stability-5-elements.js",
+    "built-ins/Array/prototype/sort/stability-513-elements.js",
     "built-ins/Array/prototype/splice/15.4.4.12-9-a-1.js",
     "built-ins/Array/prototype/splice/S15.4.4.12_A6.1_T1.js",
     "built-ins/Array/prototype/splice/called_with_one_argument.js",
@@ -957,6 +958,7 @@
     "built-ins/Math/ceil/S15.8.2.6_A4.js",
     "built-ins/Math/ceil/S15.8.2.6_A5.js",
     "built-ins/Math/ceil/S15.8.2.6_A6.js",
+    "built-ins/Math/ceil/S15.8.2.6_A7.js",
     "built-ins/Math/clz32/Math.clz32.js",
     "built-ins/Math/clz32/Math.clz32_1.js",
     "built-ins/Math/clz32/Math.clz32_2.js",
@@ -981,6 +983,7 @@
     "built-ins/Math/floor/S15.8.2.9_A4.js",
     "built-ins/Math/floor/S15.8.2.9_A5.js",
     "built-ins/Math/floor/S15.8.2.9_A6.js",
+    "built-ins/Math/floor/S15.8.2.9_A7.js",
     "built-ins/Math/fround/Math.fround_Infinity.js",
     "built-ins/Math/fround/Math.fround_NaN.js",
     "built-ins/Math/fround/Math.fround_Zero.js",
@@ -1040,6 +1043,7 @@
     "built-ins/Math/round/S15.8.2.15_A3.js",
     "built-ins/Math/round/S15.8.2.15_A4.js",
     "built-ins/Math/round/S15.8.2.15_A5.js",
+    "built-ins/Math/round/S15.8.2.15_A6.js",
     "built-ins/Math/round/S15.8.2.15_A7.js",
     "built-ins/Math/sign/sign-specialVals.js",
     "built-ins/Math/sin/S15.8.2.16_A1.js",
@@ -5906,13 +5910,13 @@
     "language/statements/while/labelled-fn-stmt.js"
   ],
   "per_dir_passed": {
-    "built-ins/Array": 644,
+    "built-ins/Array": 645,
     "built-ins/Date": 101,
     "built-ins/Error": 11,
     "built-ins/Iterator": 23,
     "built-ins/JSON": 68,
     "built-ins/Map": 60,
-    "built-ins/Math": 152,
+    "built-ins/Math": 155,
     "built-ins/Number": 158,
     "built-ins/Object": 283,
     "built-ins/Promise": 129,
