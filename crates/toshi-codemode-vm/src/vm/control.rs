@@ -452,6 +452,12 @@ impl Vm {
             }
             Kind::Native(n) => {
                 if matches!(n, Native::PromiseMethod("try")) {
+                    if receiver.kind != Kind::Native(Native::Promise) {
+                        return Err(exception(
+                            "TypeError",
+                            "Promise.try requires Promise constructor receiver",
+                        ));
+                    }
                     return self.promise_try(chunk, args);
                 }
                 if let Native::Builtin(name) = n {

@@ -480,29 +480,36 @@ impl Vm {
             ));
             return self.failure(chunk, reason);
         }
-        let has_work = !wait.draining.is_empty()
-            || !self.bridge.cancelled.is_empty()
-            || self.nursery.has_queued_calls(&mut self.fuel)?;
-        if has_work {
-            let next = self.bridge.suspensions.saturating_add(1);
-            if let Some(limit) = self.config.max_suspensions
-                && next > limit
-            {
-                self.bytes
-                    .release(wait.draining.capacity() * size_of::<CallId>());
-                self.bytes
-                    .release(wait.to_cancel.capacity() * size_of::<CallId>());
-                return Err(VmError::Runtime(RuntimeError::new(
-                    "SuspensionLimitExceeded",
-                    format!("maximum host suspensions {limit} exceeded"),
-                )));
+        if let Some(limit) = self.config.max_suspensions {
+            let has_work = !wait.draining.is_empty()
+                || !self.bridge.cancelled.is_empty()
+                || self.nursery.has_queued_calls(&mut self.fuel)?;
+            if has_work {
+                let next = self.bridge.suspensions.saturating_add(1);
+                if next > limit {
+                    self.bytes
+                        .release(wait.draining.capacity() * size_of::<CallId>());
+                    self.bytes
+                        .release(wait.to_cancel.capacity() * size_of::<CallId>());
+                    return Err(VmError::Runtime(RuntimeError::new(
+                        "SuspensionLimitExceeded",
+                        format!("maximum host suspensions {limit} exceeded"),
+                    )));
+                }
+                self.bridge.suspensions = next;
             }
-            self.bridge.suspensions = next;
         }
         wait.to_dispatch = self
             .nursery
             .try_take_dispatchable(&mut self.bytes, &mut self.fuel)?;
         wait.to_cancel = std::mem::take(&mut self.bridge.cancelled);
+        if self.config.max_suspensions.is_none()
+            && (!wait.draining.is_empty()
+                || !wait.to_cancel.is_empty()
+                || !wait.to_dispatch.is_empty())
+        {
+            self.bridge.suspensions = self.bridge.suspensions.saturating_add(1);
+        }
         Ok(StepResult::Suspended(wait))
     }
     pub(super) fn shutdown(&mut self, result: StepResult) -> Exec<StepResult> {
