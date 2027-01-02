@@ -1,6 +1,13 @@
 //! Own properties, array iteration and synchronous native calls.
 use super::*;
 
+fn array_item(items: &ValueVec, i: usize) -> Value {
+    items
+        .get(i)
+        .filter(|v| v.kind != Kind::Hole)
+        .unwrap_or(Value::UNDEFINED)
+}
+
 pub(super) fn index(key: &str) -> Option<usize> {
     if key.is_empty() || key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
         return None;
@@ -143,7 +150,7 @@ impl Vm {
             return Err(exception("TypeError", "expected array"));
         };
         let label = self.heap.label(v)?;
-        let items = self.heap.array_mut(id)?;
+        let mut items = self.heap.array_mut(id)?;
         items.push(&mut self.bytes, v)?;
         self.heap.join_label(id, label)
     }
@@ -191,6 +198,7 @@ impl Vm {
         if !v.string() {
             return Err(exception("TypeError", "value is not iterable"));
         }
+        self.flatten_if_rope(v)?;
         let out = self.array()?;
         let mut offset = 0;
         while let Some(c) = self
@@ -244,7 +252,7 @@ impl Vm {
             }
             return Ok(Some((value, true)));
         }
-        if self.heap.text(key)? == "stack"
+        if self.heap.text(key)?.as_str() == "stack"
             && let Cell::Object(fields, _) = self.heap.get(id)?
             && let Some(tag) = fields.tag()
         {
@@ -264,7 +272,7 @@ impl Vm {
                 found.is_some()
             }
             Kind::Array(id) => {
-                let name = self.heap.text(key)?;
+                let name = &*self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
                 let exists = index(name)
                     .and_then(|i| self.heap.array(id).ok()?.get(i))
@@ -325,6 +333,14 @@ impl Vm {
         self.get_at(obj, key, None)
     }
     pub(super) fn get_at(&mut self, obj: Value, key: Value, site: Option<u32>) -> Exec<Value> {
+        if let (Kind::Array(id), Kind::Number(Num(n))) = (obj.kind, key.kind)
+            && let Some((i, cost)) = arrays::numeric_index(n)
+        {
+            self.fuel.consume(cost)?;
+            return Ok(array_item(self.heap.array(id)?, i)
+                .tagged(obj.label)
+                .tagged(key.label));
+        }
         if obj.nullish() {
             return Err(exception(
                 "TypeError",
@@ -332,7 +348,7 @@ impl Vm {
             ));
         }
         let key = self.stringify(key)?;
-        let name = self.heap.text(key)?;
+        let name = &*self.heap.text(key)?;
         self.fuel.consume(name.len() as u64)?;
         if obj.kind == Kind::Native(Native::CodeMode) {
             if name == "state" {
@@ -383,7 +399,7 @@ impl Vm {
         if let Some(method) = self.builtin_get(obj, key)? {
             return Ok(method.tagged(obj.label).tagged(key.label));
         }
-        let name = self.heap.text(key)?;
+        let name = &*self.heap.text(key)?;
         let result = match obj.kind {
             Kind::Native(Native::Tools | Native::Mcp | Native::Server(_)) => {
                 self.tool_path(obj, key)?
@@ -412,19 +428,16 @@ impl Vm {
                 let items = self.heap.array(id)?;
                 match name {
                     "length" => Value::number(items.len() as f64).tagged(self.heap.label(obj)?),
-                    _ => index(name)
-                        .and_then(|i| items.get(i))
-                        .filter(|v| v.kind != Kind::Hole)
-                        .unwrap_or(Value::UNDEFINED),
+                    _ => index(name).map_or(Value::UNDEFINED, |i| array_item(items, i)),
                 }
             }
             Kind::Uint8Array(id) => index(name)
                 .and_then(|i| self.typed_array_bytes(id).ok()?.get(i).copied())
                 .map(|b| Value::number(b as f64).tagged(obj.label))
                 .unwrap_or(Value::UNDEFINED),
-            Kind::Static(_) | Kind::Text(_) => {
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
                 if name == "length" {
-                    Value::number(self.heap.units(&mut self.fuel, obj)? as f64)
+                    Value::number(self.text_units(obj)? as f64)
                 } else if let Some(i) = index(name) {
                     self.unit_text(obj, i)?.unwrap_or(Value::UNDEFINED)
                 } else {
@@ -455,9 +468,15 @@ impl Vm {
         value: Value,
         site: Option<u32>,
     ) -> Exec {
+        if let (Kind::Array(id), Kind::Number(Num(n))) = (obj.kind, key.kind)
+            && let Some((i, cost)) = arrays::numeric_index(n)
+        {
+            self.fuel.consume(cost)?;
+            return self.set_array(id, Some(i), i + 1, key.label, value);
+        }
         let string = key.string();
         let key = self.stringify(key)?;
-        let name = self.heap.text(key)?;
+        let name = &*self.heap.text(key)?;
         self.fuel.consume(name.len() as u64)?;
         if matches!(obj.kind, Kind::Url(_)) {
             return self.url_set(obj, key, value);
@@ -468,7 +487,7 @@ impl Vm {
         {
             return Ok(());
         }
-        let name = self.heap.text(key)?;
+        let name = &*self.heap.text(key)?;
         match obj.kind {
             Kind::Object(id) => self.set_object(id, key, value, string, site),
             Kind::Array(id) => {
@@ -484,24 +503,7 @@ impl Vm {
                 } else {
                     return Err(exception("TypeError", "invalid array property"));
                 };
-                let items = self.heap.array_mut(id)?;
-                if length > items.len() {
-                    let count = length - items.len();
-                    let label = if pos.is_some() {
-                        value.label.join(key.label)
-                    } else {
-                        Label::TRUSTED_LOCAL
-                    };
-                    items.reserve_to(&mut self.bytes, length, label)?;
-                    self.fuel.consume(count as u64)?;
-                    items.resize(&mut self.bytes, length, Value::new(Kind::Hole))?;
-                }
-                if let Some(i) = pos {
-                    items.set(&mut self.bytes, i, value.tagged(key.label))?;
-                } else {
-                    items.truncate(length);
-                }
-                self.heap.join_label(id, key.label.join(value.label))
+                self.set_array(id, pos, length, key.label, value)
             }
             Kind::Uint8Array(id) => {
                 if let Some(i) = index(name) {
@@ -530,7 +532,7 @@ impl Vm {
         let key = self.stringify(key)?;
         match obj.kind {
             Kind::Object(id) => {
-                if self.heap.text(key)? == "stack"
+                if self.heap.text(key)?.as_str() == "stack"
                     && let Cell::Object(fields, _) = self.heap.get_mut(id)?
                     && let Some(tag) = fields.tag_mut()
                     && tag.stack.take().is_some()
@@ -541,7 +543,7 @@ impl Vm {
                 Ok(true)
             }
             Kind::Array(id) => {
-                let name = self.heap.text(key)?;
+                let name = &*self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
                 let is_template = matches!(
                     self.heap.get(id)?,
@@ -554,18 +556,18 @@ impl Vm {
                     if is_template {
                         return Err(exception("TypeError", "cannot delete property"));
                     }
-                    let items = self.heap.array_mut(id)?;
+                    let mut items = self.heap.array_mut(id)?;
                     if i < items.len() {
                         items.set(&mut self.bytes, i, Value::new(Kind::Hole))?;
                     }
                 }
                 Ok(true)
             }
-            Kind::Static(_) | Kind::Text(_) => {
-                let name = self.heap.text(key)?;
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                let name = &*self.heap.text(key)?;
                 self.fuel.consume(name.len() as u64)?;
                 let own = match index(name) {
-                    Some(i) => i < self.heap.units(&mut self.fuel, obj)?,
+                    Some(i) => i < self.text_units(obj)?,
                     None => name == "length",
                 };
                 if own {

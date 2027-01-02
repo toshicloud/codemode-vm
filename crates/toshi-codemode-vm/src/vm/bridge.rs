@@ -44,6 +44,40 @@ impl Default for Bridge {
     }
 }
 
+impl Bridge {
+    pub(super) fn begin(&mut self, bytes: &mut ByteBudget) {
+        self.reset_calls();
+        bytes.release(bytes.used().saturating_sub(self.effects_bytes()));
+    }
+
+    pub(super) fn reset_calls(&mut self) {
+        *self = Self {
+            effects: std::mem::take(&mut self.effects),
+            effects_map: std::mem::take(&mut self.effects_map),
+            effects_map_bytes: self.effects_map_bytes,
+            quiesce: self.quiesce,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn effects_bytes(&self) -> usize {
+        // Registrations may precede or follow load. Keep their charges here
+        // rather than charging them a second time on the first step.
+        self.effects_map_bytes
+            + self.effects.capacity() * size_of::<(String, EffectClass)>()
+            + self
+                .effects
+                .iter()
+                .map(|(key, _)| key.capacity())
+                .sum::<usize>()
+    }
+
+    fn discard_effects_map(&mut self, bytes: &mut ByteBudget) {
+        self.effects_map = HashMap::new();
+        bytes.release(std::mem::take(&mut self.effects_map_bytes));
+    }
+}
+
 impl Vm {
     /// Declare a host-authoritative tool name, e.g. "read" or "mcp.docs.lookup".
     /// Undeclared names are never dispatched.
@@ -57,7 +91,11 @@ impl Vm {
         }
         let key = self.bytes.copy(name)?;
         let synced = self.bridge.effects_map.len() == self.bridge.effects.len();
-        self.bytes.push(&mut self.bridge.effects, (key, effect))?;
+        if let Err(err) = self.bytes.grow_vec(&mut self.bridge.effects, 1) {
+            self.bytes.release(key.capacity());
+            return Err(err);
+        }
+        self.bridge.effects.push((key, effect));
         if synced {
             self.insert_effect_map(name, effect)?;
         }
@@ -84,6 +122,7 @@ impl Vm {
         if extra > 0
             && let Err(err) = self.bytes.try_alloc(extra)
         {
+            self.bridge.discard_effects_map(&mut self.bytes);
             self.bytes.release(key.capacity());
             return Err(err);
         }
@@ -96,14 +135,11 @@ impl Vm {
         Ok(())
     }
 
-    fn sync_effects_map(&mut self) -> Exec {
+    pub(super) fn sync_effects_map(&mut self) -> Exec {
         if self.bridge.effects_map.len() == self.bridge.effects.len() {
             return Ok(());
         }
-        self.bridge.effects_map.clear();
-        let old_bytes = std::mem::take(&mut self.bridge.effects_map_bytes);
-        self.bytes.release(old_bytes);
-        self.bridge.effects_map = HashMap::new();
+        self.bridge.discard_effects_map(&mut self.bytes);
         let count = self.bridge.effects.len();
         if count == 0 {
             return Ok(());
@@ -116,16 +152,17 @@ impl Vm {
             });
         }
         let table_bytes = Self::effects_map_cost(self.bridge.effects_map.capacity());
-        self.bytes.try_alloc(table_bytes)?;
+        if let Err(err) = self.bytes.try_alloc(table_bytes) {
+            self.bridge.effects_map = HashMap::new();
+            return Err(err);
+        }
         self.bridge.effects_map_bytes = table_bytes;
         for i in 0..count {
             let (name, effect) = &self.bridge.effects[i];
             let key = self.bytes.copy(name)?;
             let effect = *effect;
-            self.bridge.effects_map_bytes = self
-                .bridge
-                .effects_map_bytes
-                .saturating_add(key.capacity());
+            self.bridge.effects_map_bytes =
+                self.bridge.effects_map_bytes.saturating_add(key.capacity());
             self.bridge.effects_map.insert(key, effect);
         }
         Ok(())
@@ -159,7 +196,7 @@ impl Vm {
         })
     }
     pub(super) fn tool_path(&mut self, obj: Value, key: Value) -> Exec<Value> {
-        let s = self.heap.text(key)?;
+        let s = &*self.heap.text(key)?;
         if s.is_empty() || s.contains('.') {
             return Ok(Value::UNDEFINED);
         }
@@ -168,7 +205,7 @@ impl Vm {
         }
         let server = obj.kind == Kind::Native(Native::Mcp);
         let prefix = match obj.kind {
-            Kind::Native(Native::Server(i)) => self.heap.text(Value::new(Kind::Text(i)))?,
+            Kind::Native(Native::Server(i)) => &*self.heap.text(Value::new(Kind::Text(i)))?,
             _ if server => "mcp",
             _ => "",
         };
@@ -193,7 +230,7 @@ impl Vm {
     pub(super) fn dispatch_tool(&mut self, _chunk: &Chunk, path: Id, args: Value) -> Exec<Value> {
         let (args, label) = self.tool_args_json(args)?;
         self.sync_effects_map()?;
-        let name = self.heap.text(Value::new(Kind::Text(path)))?;
+        let name = &*self.heap.text(Value::new(Kind::Text(path)))?;
         self.fuel.consume(1)?;
         let effect = self
             .bridge
@@ -234,7 +271,7 @@ impl Vm {
         self.bridge.reserved = self.bridge.reserved.saturating_add(reserve);
         let call_site = self.capture_call_site()?;
         self.bytes.grow_vec(&mut self.bridge.call_sites, 1)?;
-        let name = self.heap.text(Value::new(Kind::Text(path)))?;
+        let name = &*self.heap.text(Value::new(Kind::Text(path)))?;
         let call = self.nursery.try_register(
             name,
             args,
@@ -246,7 +283,8 @@ impl Vm {
         let idx = call.index().ok_or_else(invalid)?;
         let site_needed = (idx + 1).saturating_sub(self.bridge.call_sites.len());
         if site_needed > 0 {
-            self.bytes.grow_vec(&mut self.bridge.call_sites, site_needed)?;
+            self.bytes
+                .grow_vec(&mut self.bridge.call_sites, site_needed)?;
         }
         let slot_needed = (idx + 1).saturating_sub(self.heap.tasks.call_slots.len());
         if slot_needed > 0 {
@@ -344,7 +382,7 @@ impl Vm {
         };
         let v = self.import_json(&result, label)?;
         #[cfg(feature = "snapshots")]
-        let event = if self.config.record_snapshots {
+        let event = if self.record_replay() {
             Some(snapshot::Event {
                 step: self.session.steps,
                 call: id,
@@ -381,7 +419,7 @@ impl Vm {
         };
         let v = Value::new(Kind::Text(self.alloc(Cell::Shared(text))?)).tagged(label);
         #[cfg(feature = "snapshots")]
-        let event = if self.config.record_snapshots {
+        let event = if self.record_replay() {
             Some(snapshot::Event {
                 step: self.session.steps,
                 call: id,
@@ -413,7 +451,7 @@ impl Vm {
         };
         let v = self.import_json_str(json, label)?;
         #[cfg(feature = "snapshots")]
-        let event = if self.config.record_snapshots {
+        let event = if self.record_replay() {
             Some(snapshot::Event {
                 step: self.session.steps,
                 call: id,
@@ -496,7 +534,7 @@ impl Vm {
             self.set(v, Value::atom(Atom::Meter), value)?;
         }
         #[cfg(feature = "snapshots")]
-        let event = if self.config.record_snapshots {
+        let event = if self.record_replay() {
             let mut scratch = ByteBudget::new(self.bytes.remaining());
             let data = scratch.copy(message)?;
             let error = Some(scratch.copy(kind)?);

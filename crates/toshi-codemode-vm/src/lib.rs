@@ -49,5 +49,5 @@ pub use nursery::{
 pub use regex_engine::{CompiledRegex, RegexEngine, RegexFlags};
 pub use vm::{
     BaseImage, CallPolicy, ConsoleEntry, ConsoleLevel, FailureReport, LabelPolicy, Outcome,
-    StateEntry, StepResult, ToolCallPolicyRequest, Vm, VmConfig,
+    PersistentVar, StateEntry, StepResult, ToolCallPolicyRequest, Vm, VmConfig,
 };

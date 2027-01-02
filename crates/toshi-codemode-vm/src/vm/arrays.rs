@@ -1,6 +1,18 @@
 //! Synchronous Array builtins. Preserve holes except when reading through an iterator.
 use super::*;
 
+// Round-trip accepts -0 but rejects fractional, negative and non-finite keys.
+// Charge the same decimal digits for both ToString and the property lookup.
+#[inline]
+pub(super) fn numeric_index(n: f64) -> Option<(usize, u64)> {
+    let i = n as u32;
+    if i == u32::MAX || f64::from(i) != n {
+        return None;
+    }
+    let digits = i.max(1).ilog10() + 1;
+    Some((i as usize, 2 * u64::from(digits)))
+}
+
 fn read_item(value: Value) -> Value {
     if value.kind == Kind::Hole {
         Value::UNDEFINED
@@ -19,6 +31,34 @@ fn relative(n: f64, len: usize) -> Option<usize> {
 }
 
 impl Vm {
+    pub(super) fn set_array(
+        &mut self,
+        id: Id,
+        pos: Option<usize>,
+        length: usize,
+        key: Label,
+        value: Value,
+    ) -> Exec {
+        let mut items = self.heap.array_mut(id)?;
+        if length > items.len() {
+            let count = length - items.len();
+            let label = if pos.is_some() {
+                value.label.join(key)
+            } else {
+                Label::TRUSTED_LOCAL
+            };
+            items.reserve_to(&mut self.bytes, length, label)?;
+            self.fuel.consume(count as u64)?;
+            items.resize(&mut self.bytes, length, Value::new(Kind::Hole))?;
+        }
+        if let Some(i) = pos {
+            items.set(&mut self.bytes, i, value.tagged(key))?;
+        } else {
+            items.truncate(length);
+        }
+        self.heap.join_label(id, key.join(value.label))
+    }
+
     pub(super) fn arrays_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
         let name = match obj.kind {
             Kind::Native(Native::Array) => match key {
@@ -145,14 +185,14 @@ impl Vm {
                 out
             }
             Bi::ArrayPop | Bi::ArrayShift => {
-                let items = self.array_items_mut(id)?;
+                let mut items = self.heap.array_mut(id)?;
                 if method == Bi::ArrayPop {
                     read_item(items.pop().unwrap_or(Value::UNDEFINED))
                 } else if items.is_empty() {
                     Value::UNDEFINED
                 } else {
                     self.fuel.consume(len as u64)?;
-                    read_item(self.array_items_mut(id)?.remove(0))
+                    read_item(self.heap.array_mut(id)?.remove(0))
                 }
             }
             Bi::ArrayUnshift => {
@@ -161,7 +201,7 @@ impl Vm {
             }
             Bi::ArrayReverse => {
                 self.fuel.consume(len as u64)?;
-                self.array_items_mut(id)?.reverse();
+                self.heap.array_mut(id)?.reverse();
                 receiver
             }
             Bi::ArrayToReversed => {
@@ -230,7 +270,7 @@ impl Vm {
                 let count = end.saturating_sub(from).min(len.saturating_sub(to));
                 self.fuel.consume(count as u64)?;
                 if count > 0 && from != to {
-                    self.array_items_mut(id)?.copy_within(from..from + count, to);
+                    self.heap.array_mut(id)?.copy_within(from..from + count, to);
                 }
                 receiver.tagged(a.label.join(b.label).join(c.label))
             }
@@ -277,10 +317,6 @@ impl Vm {
         Ok(result.tagged(receiver.label))
     }
 
-    fn array_items_mut(&mut self, id: Id) -> Exec<&mut ValueVec> {
-        self.heap.array_mut(id)
-    }
-
     fn array_bound(&mut self, v: Value, len: usize, default: usize) -> Exec<usize> {
         if v.kind == Kind::Undefined {
             return Ok(default);
@@ -313,9 +349,9 @@ impl Vm {
         }
         let len = self.heap.array(id)?.len();
         self.fuel.consume((len - start) as u64)?;
-        self.array_items_mut(id)?.drain(start..start + count);
+        self.heap.array_mut(id)?.drain(start..start + count);
         args.append_to(self, arr, self.stack.len(), skip)?;
-        self.array_items_mut(id)?.rotate_tail(start, insert);
+        self.heap.array_mut(id)?.rotate_tail(start, insert);
         Ok(())
     }
 
@@ -445,7 +481,7 @@ impl Vm {
     // then reserves the result once instead of repeatedly growing and copying.
     fn join_scalar_len(&mut self, v: Value) -> Exec<Option<usize>> {
         match v.kind {
-            Kind::Text(_) | Kind::Static(_) => Ok(Some(self.heap.text(v)?.len())),
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => Ok(Some(self.text_len(v)?)),
             Kind::Number(Num(n)) => {
                 let mut buffer = zmij_ecma::Buffer::new();
                 Ok(Some(buffer.format(n).len()))
@@ -526,7 +562,7 @@ impl Vm {
             };
             if i != 0 {
                 let s = if id == root {
-                    self.heap.text(sep)?
+                    &*self.heap.text(sep)?
                 } else {
                     ","
                 };
@@ -552,8 +588,9 @@ impl Vm {
             } else if !v.nullish() && v.kind != Kind::Hole {
                 if reserved {
                     match v.kind {
-                        Kind::Text(_) | Kind::Static(_) => {
-                            let s = self.heap.text(v)?;
+                        Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                            self.flatten_if_rope(v)?;
+                            let s = &*self.heap.text(v)?;
                             self.fuel.consume(s.len() as u64)?;
                             out.push_str(s);
                         }
@@ -573,7 +610,7 @@ impl Vm {
                         }
                         _ => {
                             let text = self.stringify(v)?;
-                            let s = self.heap.text(text)?;
+                            let s = &*self.heap.text(text)?;
                             self.fuel.consume(s.len() as u64)?;
                             self.bytes.grow_string(&mut out, s.len())?;
                             out.push_str(s);
@@ -581,7 +618,7 @@ impl Vm {
                     }
                 } else {
                     let text = self.stringify(v)?;
-                    let s = self.heap.text(text)?;
+                    let s = &*self.heap.text(text)?;
                     self.fuel.consume(s.len() as u64)?;
                     self.bytes.grow_string(&mut out, s.len())?;
                     out.push_str(s);
@@ -643,7 +680,7 @@ impl Vm {
             width *= 2;
         }
         self.fuel.consume(len as u64)?;
-        let items = self.heap.array_mut(id)?;
+        let mut items = self.heap.array_mut(id)?;
         for (i, (v, _)) in entries.iter().enumerate() {
             items.set(&mut self.bytes, i, *v)?;
         }

@@ -8,8 +8,10 @@ pub(super) fn gap(vm: &mut Vm, space: Value) -> Exec<Value> {
             n = (width as usize).min(10);
             buf.fill(b' ');
         }
-        Kind::Static(_) | Kind::Text(_) => {
-            let units = vm.heap.text(space)?.encode_utf16().take(10);
+        Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+            vm.flatten_if_rope(space)?;
+            let text = &*vm.heap.text(space)?;
+            let units = text.encode_utf16().take(10);
             for c in char::decode_utf16(units) {
                 let dst = buf.get_mut(n..).ok_or_else(invalid)?;
                 n += c
@@ -39,10 +41,10 @@ pub(super) fn filter(vm: &mut Vm, replacer: Value) -> Exec<Value> {
             continue;
         }
         let key = vm.stringify(item)?;
-        let name = vm.heap.text(key)?;
+        let name = &*vm.heap.text(key)?;
         let mut duplicate = false;
         for prev in vm.heap.array(list)?.iter() {
-            let other = vm.heap.text(prev)?;
+            let other = &*vm.heap.text(prev)?;
             vm.fuel.consume(1 + name.len().min(other.len()) as u64)?;
             if name == other {
                 duplicate = true;
@@ -80,7 +82,7 @@ pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
         .consume((n as u64).saturating_mul(1 + n.checked_ilog2().unwrap_or(0) as u64))?;
     vm.bytes.grow_vec(&mut keys, n)?;
     for (i, (key, _)) in fields.iter().enumerate() {
-        let name = vm.heap.text(key)?;
+        let name = &*vm.heap.text(key)?;
         vm.fuel.consume(name.len() as u64)?;
         let index = if name.starts_with('+') || (name.len() > 1 && name.starts_with('0')) {
             u32::MAX
@@ -91,7 +93,7 @@ pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
     }
     keys.sort_unstable_by_key(|&(index, i, _)| (index, i));
     let id = vm.alloc(Cell::Array(ValueVec::default()))?;
-    let ordered = vm.heap.array_mut(id)?;
+    let mut ordered = vm.heap.array_mut(id)?;
     for &(_, _, key) in &keys {
         ordered.push(&mut vm.bytes, key)?;
     }
@@ -119,7 +121,7 @@ impl Writer {
             return Ok(());
         }
         self.push(vm, "\n")?;
-        let gap = vm.heap.text(self.gap)?;
+        let gap = &*vm.heap.text(self.gap)?;
         let len = gap.len().saturating_mul(depth);
         vm.fuel.consume(len as u64)?;
         vm.bytes.grow_string(&mut self.text, len)?;
@@ -131,7 +133,8 @@ impl Writer {
 
     fn quote(&mut self, vm: &mut Vm, value: Value) -> Exec {
         self.push(vm, "\"")?;
-        let s = vm.heap.text(value)?;
+        vm.flatten_if_rope(value)?;
+        let s = &*vm.heap.text(value)?;
         vm.fuel.consume(s.len() as u64)?;
         for c in s.chars() {
             let mut buf = [0; 6];
@@ -190,7 +193,7 @@ impl Writer {
 
     pub fn value(&mut self, vm: &mut Vm, v: Value) -> Exec {
         match v.kind {
-            Kind::Static(_) | Kind::Text(_) => self.quote(vm, v),
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => self.quote(vm, v),
             Kind::Number(n) if n.0.is_finite() => {
                 self.push(vm, zmij_ecma::Buffer::new().format(n.0))
             }

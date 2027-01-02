@@ -40,10 +40,9 @@ impl Vm {
                 self.console_value(msg_val, depth + 1, seen, node_budget, usize::MAX)?
             };
             let label = v.label.join(name.label).join(msg.label);
-            let name_s = self.heap.text(name)?;
-            let msg_s = self.heap.text(msg)?;
-            self.fuel
-                .consume((name_s.len() + msg_s.len() + 1) as u64)?;
+            let name_s = &*self.heap.text(name)?;
+            let msg_s = &*self.heap.text(msg)?;
+            self.fuel.consume((name_s.len() + msg_s.len() + 1) as u64)?;
             if name_s.is_empty() {
                 return Ok(msg.tagged(label));
             }
@@ -51,8 +50,10 @@ impl Vm {
                 return Ok(name.tagged(label));
             }
             let mut out = String::new();
-            self.bytes
-                .grow_string(&mut out, name_s.len().saturating_add(2).saturating_add(msg_s.len()))?;
+            self.bytes.grow_string(
+                &mut out,
+                name_s.len().saturating_add(2).saturating_add(msg_s.len()),
+            )?;
             out.push_str(name_s);
             out.push_str(": ");
             out.push_str(msg_s);
@@ -128,9 +129,10 @@ impl Vm {
                                 _ => self.scalar_at(item, 0)?,
                             };
                             label = label.join(s.label);
-                            let text = self.heap.text(s)?;
-                            let take = text
-                                .floor_char_boundary(remaining.saturating_sub(out.len()).min(text.len()));
+                            let text = &*self.heap.text(s)?;
+                            let take = text.floor_char_boundary(
+                                remaining.saturating_sub(out.len()).min(text.len()),
+                            );
                             self.fuel.consume(take as u64)?;
                             self.bytes.grow_string(&mut out, take)?;
                             out.push_str(text.get(..take).ok_or_else(invalid)?);
@@ -166,7 +168,7 @@ impl Vm {
             self.bytes.release(seen.capacity() * size_of::<Id>());
             let s = s?;
             label = label.join(s.label);
-            let text = self.heap.text(s)?;
+            let text = &*self.heap.text(s)?;
             if i > 0 && message.len() < remaining {
                 self.bytes.grow_string(&mut message, 1)?;
                 message.push(' ');
@@ -199,11 +201,7 @@ impl Vm {
         self.json_with(root, RegExpJson::RustPattern)
     }
 
-    fn json_with(
-        &mut self,
-        root: Value,
-        regexp_mode: RegExpJson,
-    ) -> Exec<(JsonValue, Label)> {
+    fn json_with(&mut self, root: Value, regexp_mode: RegExpJson) -> Exec<(JsonValue, Label)> {
         let mut stack: Vec<Container> = Vec::new();
         let mut next = Some(root);
         let mut result = None;
@@ -259,7 +257,7 @@ impl Vm {
                     Kind::Url(_) => {
                         let href = self.url_href_value(v)?;
                         label = label.join(href.label);
-                        let s = self.heap.text(href)?;
+                        let s = &*self.heap.text(href)?;
                         self.fuel.consume(s.len() as u64)?;
                         result = Some(JsonValue::String(self.bytes.copy(s)?));
                     }
@@ -283,8 +281,8 @@ impl Vm {
                             let (source_val, flags_val, _) =
                                 super::matching::fields(&self.heap, v)?;
                             label = label.join(source_val.label).join(flags_val.label);
-                            let raw_source = self.heap.text(source_val)?;
-                            let raw_flags = self.heap.text(flags_val)?;
+                            let raw_source = &*self.heap.text(source_val)?;
+                            let raw_flags = &*self.heap.text(flags_val)?;
                             self.fuel
                                 .consume((raw_source.len() + raw_flags.len() + 1) as u64)?;
                             let pattern =
@@ -292,10 +290,7 @@ impl Vm {
                             result = Some(JsonValue::String(pattern));
                         }
                     },
-                    Kind::Map(_)
-                    | Kind::Set(_)
-                    | Kind::UrlSearchParams(_)
-                    | Kind::Promise(_) => {
+                    Kind::Map(_) | Kind::Set(_) | Kind::UrlSearchParams(_) | Kind::Promise(_) => {
                         result = Some(JsonValue::Object(serde_json::Map::new()))
                     }
                     Kind::Bool(b) => result = Some(JsonValue::Bool(b)),
@@ -306,8 +301,9 @@ impl Vm {
                             JsonValue::from(n)
                         });
                     }
-                    Kind::Text(_) | Kind::Static(_) => {
-                        let s = self.heap.text(v)?;
+                    Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                        self.flatten_if_rope(v)?;
+                        let s = &*self.heap.text(v)?;
                         self.fuel.consume(s.len() as u64)?;
                         result = Some(JsonValue::String(self.bytes.copy(s)?));
                     }
@@ -332,7 +328,7 @@ impl Vm {
                     if let Some(value) = result.take() {
                         let (key, _) = fields.get(parent.index).ok_or_else(invalid)?;
                         label = label.join(key.label);
-                        let s = self.heap.text(key)?;
+                        let s = &*self.heap.text(key)?;
                         self.fuel.consume(s.len() as u64)?;
                         // The boundary map is owned by serde_json, not the JS arena.
                         // Charge tree node overhead before handing it the key and value.
@@ -362,7 +358,7 @@ impl Vm {
 
     // The host owns the projection until it crosses the result boundary.
     // Charge its tree just as for values built by the ordinary output walk.
-    fn charge_projection(&mut self, value: &JsonValue, depth: usize) -> Exec {
+    pub(super) fn charge_projection(&mut self, value: &JsonValue, depth: usize) -> Exec {
         self.fuel.consume(1)?;
         let limit = self.config.max_call_depth.min(128);
         match value {
@@ -432,8 +428,9 @@ impl Vm {
             }
         }
         let s = self.stringify(msg)?;
-        let name = self.heap.text(kind)?;
-        let text = self.heap.text(s)?;
+        self.flatten_if_rope(kind)?;
+        let name = &*self.heap.text(kind)?;
+        let text = &*self.heap.text(s)?;
         self.fuel.consume((name.len() + text.len()) as u64)?;
         let mut error = RuntimeError::new(self.bytes.copy(name)?, self.bytes.copy(text)?);
         if let Kind::Object(id) = v.kind
@@ -468,11 +465,7 @@ enum RegExpJson {
     RustPattern,
 }
 
-fn format_rust_regex(
-    bytes: &mut ByteBudget,
-    raw_source: &str,
-    raw_flags: &str,
-) -> Exec<String> {
+fn format_rust_regex(bytes: &mut ByteBudget, raw_source: &str, raw_flags: &str) -> Exec<String> {
     let raw_body = if raw_source.is_empty() {
         "(?:)"
     } else {

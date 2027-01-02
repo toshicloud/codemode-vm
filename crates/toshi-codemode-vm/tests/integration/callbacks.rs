@@ -30,6 +30,21 @@ fn stable_comparator_and_holes() {
     );
 }
 #[test]
+fn comparator_throw_after_partial_merges_leaves_original_intact() {
+    let src = r#"
+        const items = [5,4,3,2,1];
+        let calls = 0;
+        try {
+            items.sort((a,b) => {
+                if (++calls === 4) throw 17;
+                return a-b;
+            });
+        } catch (e) { return [items, calls, e]; }
+    "#;
+    assert_eq!(run(src).unwrap(), json!([[5, 4, 3, 2, 1], 4, 17]));
+}
+
+#[test]
 fn sparse_reduce_and_receiver() {
     let src = "let a=[,1,2,,3];let b=a.map(function(x){return this.n*x},{n:3});return [b,0 in b,a.reduce((x,y)=>x+y),a.reduceRight((s,x)=>s+x,''),Array.from(new Set([2,3,2]),(v,i)=>v+i)]";
     assert_eq!(

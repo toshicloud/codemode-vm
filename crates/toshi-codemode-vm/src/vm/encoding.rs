@@ -95,7 +95,7 @@ impl Vm {
             let encoder = method == Bi::TextEncoder;
             if !encoder && a.kind != Kind::Undefined {
                 let name = self.stringify(a)?;
-                let name = self.heap.text(name)?;
+                let name = &*self.heap.text(name)?;
                 self.fuel.consume_bytes(name.len())?;
                 if !["utf-8", "utf8", "unicode-1-1-utf-8"]
                     .iter()
@@ -148,7 +148,7 @@ impl Vm {
             self.stringify(a)?
         };
         let label = label.join(value.label);
-        let raw = self.heap.text(value)?;
+        let raw = &*self.heap.text(value)?;
         self.fuel.consume(raw.len() as u64 + 1)?;
         let text = match method {
             Bi::TextEncoderEncode => {

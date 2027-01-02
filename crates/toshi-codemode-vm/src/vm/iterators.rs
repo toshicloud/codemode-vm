@@ -310,7 +310,7 @@ impl Vm {
         let kind = match v.kind {
             Kind::Iterator(_) => return Ok(v),
             Kind::Array(_) => IterKind::Array { source: v, index: 0 },
-            Kind::Static(_) | Kind::Text(_) => IterKind::String { source: v, offset: 0 },
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => IterKind::String { source: v, offset: 0 },
             Kind::Map(_) => IterKind::Map { source: v, index: 0 },
             Kind::Set(_) => IterKind::Set { source: v, index: 0 },
             Kind::Uint8Array(_) => IterKind::Uint8Array { source: v, index: 0 },

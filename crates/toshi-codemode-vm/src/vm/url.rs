@@ -465,8 +465,8 @@ impl Vm {
             let k = self.heap.array(pid)?.get(i).ok_or_else(invalid)?;
             let v = self.heap.array(pid)?.get(i + 1).ok_or_else(invalid)?;
             label = label.join(k.label).join(v.label);
-            let ks = encode_bytes(self.heap.text(k)?, true, keep_form, &mut self.bytes, &mut self.fuel)?;
-            let vs = encode_bytes(self.heap.text(v)?, true, keep_form, &mut self.bytes, &mut self.fuel)?;
+            let ks = encode_bytes(self.heap.text(k)?.as_str(), true, keep_form, &mut self.bytes, &mut self.fuel)?;
+            let vs = encode_bytes(self.heap.text(v)?.as_str(), true, keep_form, &mut self.bytes, &mut self.fuel)?;
             if !out.is_empty() { self.bytes.grow_string(&mut out, 1)?; out.push('&'); }
             self.bytes.grow_string(&mut out, ks.len() + 1 + vs.len())?;
             out.push_str(&ks); out.push('='); out.push_str(&vs);
@@ -480,7 +480,7 @@ impl Vm {
         let params = self.heap.array(uid)?.get(U_PARAMS).ok_or_else(invalid)?;
         let Kind::UrlSearchParams(pid) = params.kind else { return Err(invalid()); };
         let ser = self.serialize_params(pid, label.join(params.label))?;
-        let text = self.heap.text(ser)?;
+        let text = &*self.heap.text(ser)?;
         if text.is_empty() { return Ok(Value::atom(Atom::Empty).tagged(ser.label)); }
         let mut s = String::new();
         self.bytes.grow_string(&mut s, text.len() + 1)?;
@@ -499,7 +499,7 @@ impl Vm {
             s.get(U_HASH).ok_or_else(invalid)?,
             s.get(U_AUTH).ok_or_else(invalid)?,
         );
-        let auth = authority.kind == Kind::Bool(true) || self.heap.text(proto)? == "file:";
+        let auth = authority.kind == Kind::Bool(true) || self.heap.text(proto)?.as_str() == "file:";
         let label = obj
             .label
             .join(proto.label)
@@ -508,8 +508,8 @@ impl Vm {
             .join(search.label)
             .join(hash.label);
         let mut out = String::new();
-        for p in [self.heap.text(proto)?, if auth { "//" } else { "" },
-            self.heap.text(host)?, self.heap.text(path)?, self.heap.text(search)?, self.heap.text(hash)?]
+        for p in [self.heap.text(proto)?.as_str(), if auth { "//" } else { "" },
+            self.heap.text(host)?.as_str(), self.heap.text(path)?.as_str(), self.heap.text(search)?.as_str(), self.heap.text(hash)?.as_str()]
         {
             self.fuel.consume(p.len() as u64)?;
             self.bytes.grow_string(&mut out, p.len())?;
@@ -595,7 +595,7 @@ impl Vm {
                 } else {
                     None
                 };
-                let parsed = parse_url(self.heap.text(iv)?, base, &mut self.bytes, &mut self.fuel)?;
+                let parsed = parse_url(self.heap.text(iv)?.as_str(), base.as_deref(), &mut self.bytes, &mut self.fuel)?;
                 if method == Bi::UrlCanParse {
                     if let Some(u) = &parsed {
                         self.bytes.release(u.capacity());
@@ -613,7 +613,7 @@ impl Vm {
                     let slot = Value::new(Kind::Text(self.alloc(Cell::Text(part))?)).tagged(label);
                     self.heap.array_mut(uid)?.push(&mut self.bytes, slot)?;
                 }
-                let slots = self.heap.array_mut(uid)?;
+                let mut slots = self.heap.array_mut(uid)?;
                 slots.push(&mut self.bytes, Value::new(Kind::UrlSearchParams(pid)).tagged(label))?;
                 slots.push(&mut self.bytes, Value::new(Kind::Bool(u.has_auth)))?;
                 Ok(uval)
@@ -670,7 +670,7 @@ impl Vm {
             }
             _ => {
                 let s = self.stringify(init)?;
-                let text = self.bytes.copy(self.heap.text(s)?)?;
+                let text = self.bytes.copy(self.heap.text(s)?.as_str())?;
                 let result = self.parse_query_pairs(&text, pid, s.label);
                 self.bytes.release(text.capacity());
                 result?;
@@ -697,13 +697,13 @@ impl Vm {
                 for i in (1..self.heap.array(id)?.len()).step_by(2) {
                     self.fuel.consume(1)?;
                     let k = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
-                    if self.heap.text(k)? != self.heap.text(key)? { continue; }
+                    if self.heap.text(k)?.as_str() != self.heap.text(key)?.as_str() { continue; }
                     let v = self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
                     if let Some(arr) = out {
                         self.append(arr, v.tagged(rl))?;
                     } else if method == Bi::UrlSearchParamsGet {
                         return Ok(v.tagged(rl));
-                    } else if fv.is_none() || self.heap.text(v)? == self.heap.text(fv.ok_or_else(invalid)?)? {
+                    } else if fv.is_none() || self.heap.text(v)?.as_str() == self.heap.text(fv.ok_or_else(invalid)?)?.as_str() {
                         return Ok(Value::new(Kind::Bool(true)).tagged(rl));
                     }
                 }
@@ -732,9 +732,9 @@ impl Vm {
                     self.fuel.consume(1)?;
                     let ck = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
                     let cv = self.heap.array(id)?.get(i + 1).ok_or_else(invalid)?;
-                    let mk = self.heap.text(ck)? == self.heap.text(k)?;
+                    let mk = self.heap.text(ck)?.as_str() == self.heap.text(k)?.as_str();
                     let mv = match fv {
-                        Some(f) => self.heap.text(cv)? == self.heap.text(f)?,
+                        Some(f) => self.heap.text(cv)?.as_str() == self.heap.text(f)?.as_str(),
                         None => true,
                     };
                     if mk && (is_set || mv) {
@@ -772,8 +772,8 @@ impl Vm {
                     let n = count as u64;
                     self.fuel.consume(n.saturating_mul(u64::from(n.max(1).ilog2())))?;
                     pairs.sort_by(|(ka, _), (kb, _)| {
-                        self.heap.text(*ka).unwrap_or("").encode_utf16()
-                            .cmp(self.heap.text(*kb).unwrap_or("").encode_utf16())
+                        self.heap.text(*ka).as_deref().unwrap_or("").encode_utf16()
+                            .cmp(self.heap.text(*kb).as_deref().unwrap_or("").encode_utf16())
                     });
                     let Cell::Array(items) = self.heap.get_mut(id)? else { return Err(invalid()); };
                     for (idx, (k, v)) in pairs.iter().enumerate() {

@@ -335,6 +335,7 @@ impl Compiler<'_> {
             Statement::ForStatement(f) => {
                 let scope = self.enter(f.scope_id.get())?;
                 let mut fork = false;
+                let before_init = self.chunk.functions.len();
                 if let Some(init) = &f.init {
                     if let ForStatementInit::VariableDeclaration(d) = init {
                         self.declaration(d)?;
@@ -344,7 +345,9 @@ impl Compiler<'_> {
                         self.emit(Op::Pop)?;
                     }
                 }
-                if fork {
+                // Only a closure created during initialization can observe
+                // the binding before the first per-iteration environment.
+                if fork && self.chunk.functions.len() != before_init {
                     self.emit(Op::Fork(false))?;
                 }
                 let start = self.start_target(TargetKind::Loop)?;

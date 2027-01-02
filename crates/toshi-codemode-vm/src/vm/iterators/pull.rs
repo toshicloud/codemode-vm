@@ -22,21 +22,21 @@ impl Vm {
     }
 
     fn stack_set_stage(&mut self, stack: Value, depth: usize, stage: PullStage) -> Exec {
-        let items = self.heap.array_mut(stack.id().ok_or_else(invalid)?)?;
+        let mut items = self.heap.array_mut(stack.id().ok_or_else(invalid)?)?;
         let index = (depth - 1) * 3 + 1;
         items.set(&mut self.bytes, index, Value::number(stage.code() as f64))?;
         Ok(())
     }
 
     fn stack_set_item(&mut self, stack: Value, depth: usize, item: Value) -> Exec {
-        let items = self.heap.array_mut(stack.id().ok_or_else(invalid)?)?;
+        let mut items = self.heap.array_mut(stack.id().ok_or_else(invalid)?)?;
         let index = (depth - 1) * 3 + 2;
         items.set(&mut self.bytes, index, item)?;
         Ok(())
     }
 
     fn stack_pop(&mut self, stack: Value, depth: &mut usize) -> Exec {
-        let items = self.heap.array_mut(stack.id().ok_or_else(invalid)?)?;
+        let mut items = self.heap.array_mut(stack.id().ok_or_else(invalid)?)?;
         if items.len() < 3 {
             return Err(invalid());
         }
@@ -384,7 +384,8 @@ impl Vm {
                 }
                 Begin::String(source, offset) => {
                     let next = {
-                        let text = self.heap.text(source)?;
+                        self.flatten_if_rope(source)?;
+                        let text = &*self.heap.text(source)?;
                         text.get(offset..).and_then(|s| s.chars().next()).map(|c| {
                             let mut buf = [0u8; 4];
                             let len = c.len_utf8();

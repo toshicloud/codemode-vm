@@ -33,6 +33,8 @@ mod json;
 mod matching;
 mod numeric;
 mod objects;
+mod persistent;
+pub use persistent::PersistentVar;
 mod session;
 mod shapes;
 #[cfg(feature = "snapshots")]
@@ -42,6 +44,7 @@ pub use session::{BaseImage, CallPolicy, LabelPolicy, StateEntry, ToolCallPolicy
 pub(crate) mod promises;
 mod strings;
 pub(crate) mod tasks;
+mod text;
 mod typed_array;
 mod url;
 use tasks::Reply;
@@ -180,8 +183,9 @@ pub struct Vm {
     regex: RegexEngine,
     console: Vec<ConsoleEntry>,
     program: Option<Program>,
+    persistent: persistent::Persistence,
     heap: Arena,
-    text_constants: Vec<Option<Id>>,
+    text_constants: Vec<RawValue>,
     shapes: shapes::ShapeTable,
     prop_ics: Vec<shapes::PropIc>,
     stack: ValueVec,
@@ -212,6 +216,7 @@ impl Vm {
             nursery: CallNursery::new(),
             console: Vec::new(),
             program: None,
+            persistent: Default::default(),
             heap: Arena::default(),
             text_constants: Vec::new(),
             shapes: Default::default(),
@@ -268,17 +273,12 @@ impl Vm {
 
     /// Loads a compiled [`Program`] into the VM.
     pub fn load(&mut self, program: Program) {
+        self.persistent = Default::default();
         self.session.begin();
         self.heap = Arena::default();
-        self.match_cache.clear(&mut self.bytes);
         self.random_state = self.config.rng_seed;
-        self.nursery = CallNursery::new();
-        self.nursery.set_quiesce_ms(self.bridge.quiesce);
-        self.bridge = bridge::Bridge {
-            effects: std::mem::take(&mut self.bridge.effects),
-            quiesce: self.bridge.quiesce,
-            ..Default::default()
-        };
+        self.reset_turn();
+        self.bridge.begin(&mut self.bytes);
         self.text_constants = Vec::new();
         self.shapes = Default::default();
         self.prop_ics = Vec::new();
@@ -286,12 +286,6 @@ impl Vm {
         self.method_keys = Vec::new();
         self.frames = Vec::new();
         self.handlers = Vec::new();
-        self.frame = Frame::default();
-        self.console = Vec::new();
-        self.console_bytes = 0;
-        self.fuel = FuelBudget::new(self.config.max_fuel);
-        self.fuel.set_cpu_budget(self.config.cpu_budget);
-        self.bytes = ByteBudget::new(self.config.max_heap_bytes);
         self.program = Some(program);
     }
 
@@ -323,6 +317,7 @@ impl Vm {
                 .and_then(|_| self.run_slice(&mut program))
                 .and_then(|step| self.fuel.check_time().map(|()| step));
             self.fuel.end_slice();
+            self.persistent.poisoned |= slice.is_err();
             match slice {
                 Ok(step) => self.shutdown(step),
                 Err(error) if self.bridge.reserved > 0 => {
@@ -333,8 +328,11 @@ impl Vm {
             }
         };
         self.session.record_step(&result);
+        self.persistent.poisoned |= result.is_err();
         if matches!(result, Ok(StepResult::Yielded | StepResult::Suspended(_))) {
             self.program = Some(program);
+        } else if self.persistent.active && !self.persistent.poisoned {
+            self.persistent.base = Some(program);
         }
         result
     }
@@ -352,21 +350,19 @@ impl Vm {
     fn alloc(&mut self, cell: Cell) -> Exec<Id> {
         self.heap.alloc(&mut self.bytes, cell)
     }
-    fn text(&mut self, s: &str) -> Exec<Value> {
-        self.fuel.consume(s.len() as u64)?;
-        let text = self.bytes.copy(s)?;
-        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(text))?)))
-    }
     fn array(&mut self) -> Exec<Value> {
         Ok(Value::new(Kind::Array(
             self.alloc(Cell::Array(ValueVec::default()))?,
         )))
     }
     fn object(&mut self) -> Exec<Value> {
-        Ok(Value::new(Kind::Object(self.alloc(Cell::Object(
-            ObjectFields::default(),
-            shapes::ROOT,
-        ))?)))
+        self.object_with_cap(0)
+    }
+    fn object_with_cap(&mut self, cap: usize) -> Exec<Value> {
+        let fields = ObjectFields::with_capacity(&mut self.bytes, cap)?;
+        Ok(Value::new(Kind::Object(
+            self.alloc(Cell::Object(fields, shapes::ROOT))?,
+        )))
     }
 
     fn reserve_locals(&mut self, count: u16) -> Exec {
@@ -447,41 +443,59 @@ impl Vm {
                     Value::UNDEFINED,
                 )?;
             }
-            Capture => {
-                self.frame.env = Some(self.alloc(Cell::Env {
-                    parent: self.frame.env.unwrap_or(crate::arena::NO_SLOT),
-                    vars: ValueVec::default(),
-                })?)
+            Capture(single) => {
+                let env = Cell::environment(self.frame.env, single);
+                self.frame.env = Some(self.alloc(env)?);
             }
-            Exit => self.frame.env = self.heap.env(self.frame.env.ok_or_else(invalid)?)?.0,
+            Exit => self.frame.env = self.heap.env_parent(self.frame.env.ok_or_else(invalid)?)?,
             Fork(iteration) => {
-                let (parent, old) = self.heap.env(self.frame.env.ok_or_else(invalid)?)?;
-                let mut vars = ValueVec::default();
-                self.fuel.consume(old.len() as u64)?;
-                vars.append_view(&mut self.bytes, old.values())?;
-                let parent = parent.unwrap_or(crate::arena::NO_SLOT);
-                self.frame.env = Some(self.alloc(Cell::Env { parent, vars })?);
+                let env = match *self.heap.get(self.frame.env.ok_or_else(invalid)?)? {
+                    Cell::Env1 {
+                        parent,
+                        value,
+                        label,
+                    } => {
+                        self.fuel.consume(1)?;
+                        Cell::Env1 {
+                            parent,
+                            value,
+                            label,
+                        }
+                    }
+                    Cell::Env {
+                        parent,
+                        vars: ref old,
+                    } => {
+                        self.fuel.consume(old.len() as u64)?;
+                        let mut vars = ValueVec::default();
+                        vars.append_view(&mut self.bytes, old.values())?;
+                        Cell::Env { parent, vars }
+                    }
+                    _ => return Err(invalid()),
+                };
+                self.frame.env = Some(self.alloc(env)?);
                 // A continue must restore the current iteration, not the initial one.
                 if iteration {
                     self.handlers.last_mut().ok_or_else(invalid)?.env = self.frame.env;
                 }
             }
             Declare(initialized) => {
-                let Cell::Env { vars, .. } =
-                    self.heap.get_mut(self.frame.env.ok_or_else(invalid)?)?
-                else {
-                    return Err(invalid());
-                };
+                let env = self.heap.get_mut(self.frame.env.ok_or_else(invalid)?)?;
                 let value = if initialized {
                     Value::UNDEFINED
                 } else {
                     Value::new(Kind::Uninitialized)
                 };
-                vars.push(&mut self.bytes, value)?;
+                if let Cell::Env { vars, .. } = env {
+                    vars.push(&mut self.bytes, value)?;
+                } else {
+                    env.env_write(&mut self.bytes, 0, value)?;
+                }
             }
             MissingBinding => return Err(exception("ReferenceError", "binding not found")),
             GetLocal(slot)
             | AddLocalI8(slot, ..)
+            | AddLocals(slot, _)
             | GetLocal2(slot, _)
             | LessLocalJump(slot, ..)
             | LessLocalConstJump(slot, ..)
@@ -493,10 +507,10 @@ impl Vm {
                 self.push(Self::initialized(value)?)?;
             }
             Read(hops, slot) => {
-                let (vars, i) = self
+                let value = self
                     .heap
-                    .resolve(&mut self.fuel, self.frame.env, hops, slot)?;
-                let value = vars.get(i).ok_or_else(invalid)?;
+                    .resolve(&mut self.fuel, self.frame.env, hops)?
+                    .env_read(slot)?;
                 self.push(Self::initialized(value)?)?;
             }
             SetLocal(slot, store) | Write(_, slot, store) => {
@@ -506,19 +520,25 @@ impl Vm {
                 } else {
                     self.top()?
                 };
-                let (target, i) = if let Write(hops, ..) = op {
-                    self.heap
-                        .resolve(&mut self.fuel, self.frame.env, hops, slot)?
+                let env = if let Write(hops, ..) = op {
+                    Some(self.heap.resolve(&mut self.fuel, self.frame.env, hops)?)
                 } else {
-                    (&mut self.stack, self.frame.base + usize::from(slot))
+                    None
                 };
+                let i = self.frame.base + usize::from(slot);
                 if !matches!(store, Store::Init) {
-                    Self::initialized(target.get(i).ok_or_else(invalid)?)?;
+                    Self::initialized(match &env {
+                        Some(env) => env.env_read(slot)?,
+                        None => self.stack.get(i).ok_or_else(invalid)?,
+                    })?;
                     if matches!(store, Store::Const) {
                         return Err(exception("TypeError", "assignment to constant variable"));
                     }
                 }
-                target.set(&mut self.bytes, i, value)?;
+                match env {
+                    Some(env) => env.env_write(&mut self.bytes, slot, value)?,
+                    None => self.stack.set(&mut self.bytes, i, value)?,
+                }
             }
             This => self.push(self.frame.receiver())?,
             Callee => self.push(self.frame.callee())?,
@@ -592,6 +612,10 @@ impl Vm {
             }
             Object => {
                 let v = self.object()?;
+                self.push(v)?;
+            }
+            ObjectCap(cap) => {
+                let v = self.object_with_cap(usize::from(cap))?;
                 self.push(v)?;
             }
             Append => {
@@ -749,7 +773,7 @@ impl Vm {
                 other => return Ok(other),
             },
             Await => self.pause()?,
-            Tick => return self.tick(chunk),
+            Tick(extra) => return self.tick(chunk, extra),
             Constructor(Some(i)) => {
                 let Some(crate::bytecode::Constant::Text(name)) = chunk.pool.get(i as usize) else {
                     return Err(invalid());

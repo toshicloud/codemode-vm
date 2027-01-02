@@ -157,7 +157,8 @@ impl Vm {
         let label = self.heap.label(input)?;
         let mut out = String::new();
         {
-            let raw = self.heap.text(input)?;
+            self.flatten_if_rope(input)?;
+            let raw = &*self.heap.text(input)?;
             self.fuel.consume_bytes(raw.len())?;
             let mut first = true;
             for c in raw.chars() {
@@ -215,7 +216,7 @@ impl Vm {
     }
 
     fn escaped_source(&mut self, source: Value) -> Exec<Value> {
-        let raw = self.heap.text(source)?;
+        let raw = &*self.heap.text(source)?;
         if raw.is_empty() {
             return Ok(Value::atom(Atom::EmptyPattern).tagged(source.label));
         }
@@ -256,7 +257,12 @@ impl Vm {
         let (source, flags, _) = fields(&self.heap, obj)?;
         let source = self.escaped_source(source)?;
         let mut out = String::new();
-        for part in ["/", self.heap.text(source)?, "/", self.heap.text(flags)?] {
+        for part in [
+            "/",
+            &*self.heap.text(source)?,
+            "/",
+            &*self.heap.text(flags)?,
+        ] {
             self.fuel.consume(part.len() as u64)?;
             self.bytes.grow_string(&mut out, part.len())?;
             out.push_str(part);
@@ -267,8 +273,8 @@ impl Vm {
 
     pub(super) fn compile_match(&mut self, source: Value, flags: Value) -> Exec<RegexFlags> {
         let label = source.label.join(flags.label);
-        let source = self.heap.text(source)?;
-        let raw = self.heap.text(flags)?;
+        let source = &*self.heap.text(source)?;
+        let raw = &*self.heap.text(flags)?;
         self.fuel.consume((source.len() + raw.len()) as u64)?;
         let parsed = RegexFlags::parse(raw).map_err(|e| syntax(source, raw, e, label))?;
         let entries = &mut self.match_cache.0;
@@ -375,8 +381,12 @@ impl Vm {
     }
 
     fn match_slice(&mut self, input: Value, range: Range<usize>) -> Exec<Value> {
-        let text = self.heap.text(input)?.get(range).ok_or_else(invalid)?;
+        let raw = self.heap.text(input)?;
+        let text = raw.get(range).ok_or_else(invalid)?;
         self.fuel.consume_bytes(text.len())?;
+        if let Some(v) = Value::inline_str(text) {
+            return Ok(v.tagged(input.label));
+        }
         let owned = self.bytes.copy(text)?;
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(owned))?)).tagged(input.label))
     }

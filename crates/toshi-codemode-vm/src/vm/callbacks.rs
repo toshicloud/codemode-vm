@@ -1,8 +1,8 @@
 //! Native algorithms that invoke JavaScript are small resumable frames.
 //! One tick can request one callback, consume its result, or return.
 //! This also permits nested native algorithms and async mapper functions.
-use super::*;
 use super::iterators::IterDriver;
+use super::*;
 
 #[derive(Debug)]
 pub(super) struct Driver {
@@ -302,9 +302,9 @@ impl Vm {
         self.stack.extend(&mut self.bytes, args)?;
         Ok(Flow::Normal)
     }
-    pub(super) fn tick(&mut self, chunk: &Chunk) -> Exec<Flow> {
+    pub(super) fn tick(&mut self, chunk: &Chunk, extra: u32) -> Exec<Flow> {
         let mut d = self.frame.driver.take().ok_or_else(invalid)?;
-        let flow = self.tick_driver(chunk, &mut d);
+        let flow = self.tick_driver(chunk, &mut d, extra);
         let invoke = d.waiting;
         // Restore ownership even on errors. Unwind releases the charge once.
         self.frame.driver = Some(d);
@@ -318,11 +318,18 @@ impl Vm {
                 .checked_sub(self.frame.base + 2)
                 .ok_or_else(invalid)?;
             let argc = u32::try_from(argc).map_err(|_| invalid())?;
-            self.invoke(chunk, false, Some(argc))?;
+            if self.stack.raw_only().is_some()
+                && self.fuel.dispatch_budget(2) == 2
+                && self.try_sync_call(chunk, argc, self.frame.pc).is_some()
+            {
+                self.fuel.consume(2)?;
+            } else {
+                self.invoke(chunk, false, Some(argc))?;
+            }
         }
         Ok(flow)
     }
-    fn tick_driver(&mut self, chunk: &Chunk, d: &mut Driver) -> Exec<Flow> {
+    fn tick_driver(&mut self, chunk: &Chunk, d: &mut Driver, extra: u32) -> Exec<Flow> {
         let answer = if d.waiting {
             d.waiting = false;
             Some(self.pop()?)
@@ -356,7 +363,7 @@ impl Vm {
             };
         }
         if matches!(d.name, Bi::ArraySort | Bi::ArrayToSorted) {
-            return self.sort_tick(d, answer);
+            return self.sort_tick(d, answer, extra);
         }
         if let Some(result) = answer {
             if d.name.family() == Family::Array {
@@ -517,9 +524,8 @@ impl Vm {
             _ => self.request_callback(d, &[d.current, i, d.source]),
         }
     }
-    // Each tick emits one element or starts one comparison. Both runs and
-    // both buffers remain rooted while the callback is executing.
-    fn sort_tick(&mut self, d: &mut Driver, answer: Option<Value>) -> Exec<Flow> {
+    // Both buffers remain rooted across comparisons and partial tail copies.
+    fn sort_tick(&mut self, d: &mut Driver, answer: Option<Value>, extra: u32) -> Exec<Flow> {
         let id = d.source.id().ok_or_else(invalid)?;
         let m = &mut d.merge;
         if m.width >= d.end {
@@ -529,7 +535,7 @@ impl Vm {
             for i in 0..self.heap.array(id)?.len() {
                 self.fuel.consume(1)?;
                 let value = self.heap.array(id)?.get(i).ok_or_else(invalid)?;
-                let items = self.heap.array_mut(dest)?;
+                let mut items = self.heap.array_mut(dest)?;
                 if i < items.len() {
                     items.set(&mut self.bytes, i, value.tagged(d.label))?;
                 } else {
@@ -541,34 +547,80 @@ impl Vm {
         }
         let mid = (m.start + m.width).min(d.end);
         let end = (mid + m.width).min(d.end);
-        let right = if let Some(v) = answer {
-            d.label = d.label.join(self.heap.label(v)?);
-            self.number(v)? > 0.
-        } else if m.left == mid {
-            true
-        } else if m.right >= end {
-            false
-        } else {
+        let dest = d.output.id().ok_or_else(invalid)?;
+        let start = self.fuel.consumed();
+        let mut prepaid = 1;
+        if let Some(v) = answer {
+            let order = if let Kind::Number(Num(n)) = v.kind {
+                d.label = d.label.join(v.label);
+                n
+            } else {
+                d.label = d.label.join(self.heap.label(v)?);
+                self.number(v)?
+            };
+            let cursor = if order > 0. {
+                &mut m.right
+            } else {
+                &mut m.left
+            };
+            let value = self.heap.array(id)?.get(*cursor).ok_or_else(invalid)?;
+            self.heap
+                .array_mut(dest)?
+                .set(&mut self.bytes, d.index, value)?;
+            *cursor += 1;
+            d.index += 1;
+            prepaid = 0;
+        } else if m.left < mid && m.right < end {
             let items = self.heap.array(id)?;
             // No decode/re-encode for the two merge operands on a trusted run.
             if let Some(pair) = items.trusted_pair(m.left, m.right) {
                 d.waiting = true;
-                self.stack.extend(&mut self.bytes, &[d.this, d.callback])?;
-                self.stack.extend_trusted(&mut self.bytes, &pair)?;
+                if d.callback.label == Label::TRUSTED_LOCAL
+                    && self.stack.capacity() - self.stack.len() >= 4
+                {
+                    // Sort always invokes with undefined this. Keep the two
+                    // original reservations on the growth path.
+                    let prefix = [
+                        RawValue::encode(Kind::Undefined),
+                        RawValue::encode(d.callback.kind),
+                    ];
+                    self.stack.extend_trusted(
+                        &mut self.bytes,
+                        &[prefix[0], prefix[1], pair[0], pair[1]],
+                    )?;
+                } else {
+                    self.stack.extend(&mut self.bytes, &[d.this, d.callback])?;
+                    self.stack.extend_trusted(&mut self.bytes, &pair)?;
+                }
                 return Ok(Flow::Normal);
             }
             let lhs = items.get(m.left).ok_or_else(invalid)?;
             let rhs = items.get(m.right).ok_or_else(invalid)?;
             return self.request_callback(d, &[lhs, rhs]);
-        };
-        let cursor = if right { &mut m.right } else { &mut m.left };
-        let value = self.heap.array(id)?.get(*cursor).ok_or_else(invalid)?;
-        *cursor += 1;
-        let dest = d.output.id().ok_or_else(invalid)?;
-        self.heap
-            .array_mut(dest)?
-            .set(&mut self.bytes, d.index, value)?;
-        d.index += 1;
+        }
+        if m.left == mid || m.right >= end {
+            // The dispatch charge covers one element only when we didn't
+            // just consume a comparison. Respect both slice and time checks.
+            let cursor = if m.left == mid {
+                &mut m.right
+            } else {
+                &mut m.left
+            };
+            let left = u64::from(extra).saturating_sub(self.fuel.consumed() - start);
+            let count = (end - d.index).min(prepaid + self.fuel.dispatch_budget(left) as usize);
+            if count != 0 {
+                self.fuel.consume((count - prepaid) as u64)?;
+                self.heap.copy_array_range(
+                    &mut self.bytes,
+                    id,
+                    *cursor..*cursor + count,
+                    dest,
+                    d.index,
+                )?;
+                *cursor += count;
+                d.index += count;
+            }
+        }
         if d.index == end {
             if end == d.end {
                 std::mem::swap(&mut d.source, &mut d.output);

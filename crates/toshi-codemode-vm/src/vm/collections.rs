@@ -1,6 +1,6 @@
 //! Ordered Map and Set storage, SameValueZero lookup and eager iteration.
-use super::*;
 use super::index::{Keys, THRESHOLD};
+use super::*;
 
 // Backing arrays are private: snapshots never expose mutable slots to JS.
 #[derive(Clone, Copy)]
@@ -142,7 +142,7 @@ impl Storage {
         let label = vm.heap.label(key)?.join(vm.heap.label(value)?);
         vm.heap.join_label(self.id, label)?;
         if let Some(i) = self.find(vm, key)? {
-            let items = vm.heap.array_mut(self.id)?;
+            let mut items = vm.heap.array_mut(self.id)?;
             let existing = items.get(i).ok_or_else(invalid)?;
             items.set(&mut vm.bytes, i, existing.tagged(key.label))?;
             if self.width == 2 {
@@ -153,10 +153,9 @@ impl Storage {
         if key.kind == Kind::Number(Num(0.)) {
             key.kind = Kind::Number(Num(0.)); // Canonicalize -0 without dropping its label.
         }
-        let Cell::Array(items) = vm.heap.get_mut(self.id)? else {
-            return Err(invalid());
-        };
-        items.extend(&mut vm.bytes, &[key, value][..self.width])?;
+        vm.heap
+            .array_mut(self.id)?
+            .extend(&mut vm.bytes, &[key, value][..self.width])?;
         Ok(())
     }
 }
@@ -314,7 +313,7 @@ impl Vm {
                                 pos,
                             )?;
                             {
-                                let items = self.heap.array_mut(data.id)?;
+                                let mut items = self.heap.array_mut(data.id)?;
                                 let hole = Value::new(Kind::Hole);
                                 for offset in 0..data.width {
                                     items.set(&mut self.bytes, i + offset, hole)?;

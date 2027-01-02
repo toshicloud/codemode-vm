@@ -78,11 +78,8 @@ impl Scan {
     }
 
     pub(super) fn index(&mut self, vm: &mut Vm, byte: usize) -> Exec<Value> {
-        let part = vm
-            .heap
-            .text(self.input)?
-            .get(self.counted..byte)
-            .ok_or_else(invalid)?;
+        let text = vm.heap.text(self.input)?;
+        let part = text.get(self.counted..byte).ok_or_else(invalid)?;
         vm.fuel.consume_bytes(part.len())?;
         self.units += utf16_len(part);
         self.counted = byte;
@@ -91,12 +88,12 @@ impl Scan {
 
     pub(super) fn next(&mut self, vm: &mut Vm) -> Exec<Option<RegexMatch>> {
         vm.fuel.consume(1)?;
-        let text = vm.heap.text(self.input)?;
+        let text = &*vm.heap.text(self.input)?;
         let cursor = self.cursor.take();
         let mut hit = match (cursor, self.literal) {
             (None, _) => None,
             (Some(start), Some(literal)) => {
-                let needle = vm.heap.text(literal)?;
+                let needle = &*vm.heap.text(literal)?;
                 let tail = text.get(start..).ok_or_else(invalid)?;
                 vm.fuel.consume_bytes(needle.len())?;
                 let found = tail.find(needle);
@@ -139,7 +136,7 @@ impl Scan {
                 Some(found) => {
                     // Leave the count at the match start, which callers ask for next.
                     self.index(vm, found.start)?;
-                    let text = vm.heap.text(self.input)?;
+                    let text = &*vm.heap.text(self.input)?;
                     let text = text.get(found.start..found.end).ok_or_else(invalid)?;
                     vm.fuel.consume_bytes(text.len())?;
                     self.units + utf16_len(text)

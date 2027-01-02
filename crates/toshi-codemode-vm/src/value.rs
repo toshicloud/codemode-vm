@@ -92,6 +92,34 @@ impl PromiseMethod {
 impl ConsoleLevel {
     pub(crate) const ALL: &[Self] = &[Self::Log, Self::Info, Self::Warn, Self::Error];
 }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct InlineStr {
+    bytes: [u8; 6],
+    len: u8,
+}
+
+impl InlineStr {
+    pub fn len(self) -> usize {
+        self.len as usize
+    }
+    pub fn push(&mut self, s: &str) {
+        let start = self.len as usize;
+        self.bytes[start..start + s.len()].copy_from_slice(s.as_bytes());
+        self.len += s.len() as u8;
+    }
+    pub fn value(self) -> Value {
+        if self.len == 0 {
+            Value::atom(Atom::Empty)
+        } else {
+            Value::new(Kind::Inline(self))
+        }
+    }
+    pub fn as_str(&self) -> &str {
+        // Only constructed from complete UTF-8 strings or their raw encoding.
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
 #[repr(Rust, packed(4))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Num(pub f64);
@@ -105,6 +133,7 @@ pub(crate) enum Kind {
     Bool(bool),
     Number(Num),
     Static(Atom),
+    Inline(InlineStr),
     Text(Id),
     Array(Id),
     Object(Id),
@@ -142,6 +171,17 @@ impl Value {
     pub const fn atom(atom: Atom) -> Self {
         Self::new(Kind::Static(atom))
     }
+    pub fn inline_str(s: &str) -> Option<Self> {
+        if s.is_empty() {
+            return Some(Self::atom(Atom::Empty));
+        }
+        let mut bytes = [0; 6];
+        bytes.get_mut(..s.len())?.copy_from_slice(s.as_bytes());
+        Some(Self::new(Kind::Inline(InlineStr {
+            bytes,
+            len: s.len() as u8,
+        })))
+    }
     pub fn number(n: f64) -> Self {
         Self::new(Kind::Number(Num(n)))
     }
@@ -173,7 +213,7 @@ impl Value {
         matches!(self.kind, Kind::Null | Kind::Undefined)
     }
     pub fn string(self) -> bool {
-        matches!(self.kind, Kind::Static(_) | Kind::Text(_))
+        matches!(self.kind, Kind::Static(_) | Kind::Inline(_) | Kind::Text(_))
     }
 }
 

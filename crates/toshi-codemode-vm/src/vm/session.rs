@@ -1,8 +1,8 @@
-//! Session globals live outside each run. Only serialized values and
+//! Session globals live outside each run. Only portable JSON values and
 //! standalone helper source survive load; never retain an old arena ID.
 use super::*;
-use crate::compiler::{CompileCache, CompileOptions, Program, compile_script};
 use crate::EffectClass;
+use crate::compiler::{CompileCache, CompileOptions, Program, compile_script};
 use std::sync::Arc;
 
 /// Return false to veto dispatch before a call enters the nursery.
@@ -78,9 +78,8 @@ impl BaseImage {
     }
     /// Replace the bounded compile cache capacity; a zero limit disables caching.
     pub fn with_compile_cache_capacity(mut self, max_entries: usize, max_bytes: usize) -> Self {
-        self.compile_cache = (max_entries > 0 && max_bytes > 0).then(|| {
-            Arc::new(CompileCache::new(max_entries, max_bytes))
-        });
+        self.compile_cache = (max_entries > 0 && max_bytes > 0)
+            .then(|| Arc::new(CompileCache::new(max_entries, max_bytes)));
         self
     }
     /// Disable the bounded compile cache for this image.
@@ -155,6 +154,9 @@ pub(super) struct Session {
     pub global_this: Option<Value>,
     pub registry: Option<Value>,
     pub saved: Vec<Stored>,
+    // Without a replay journal keep the exported JSON tree, not JSON text.
+    pub saved_values: Vec<StateEntry>,
+    pub next_values: Vec<StateEntry>,
     pub helpers: Vec<Stored>,
     pub next: Vec<Stored>,
     pub definitions: Vec<Stored>,
@@ -171,6 +173,7 @@ impl Session {
     pub fn begin(&mut self) {
         *self = Self {
             saved: std::mem::take(&mut self.saved),
+            saved_values: std::mem::take(&mut self.saved_values),
             helpers: std::mem::take(&mut self.helpers),
             policy: self.policy,
             call_policy: self.call_policy.clone(),
@@ -185,6 +188,7 @@ impl Session {
         self.suspended = matches!(result, Ok(StepResult::Suspended(_)));
         if matches!(result, Ok(StepResult::Completed(_))) {
             self.saved = std::mem::take(&mut self.next);
+            self.saved_values = std::mem::take(&mut self.next_values);
             for def in self.definitions.drain(..) {
                 if let Some(old) = self.helpers.iter_mut().find(|e| e.key == def.key) {
                     *old = def
@@ -210,6 +214,11 @@ impl Vm {
     pub fn has_read_secret(&self) -> bool {
         self.session.has_read_secret
     }
+
+    pub(super) fn record_replay(&self) -> bool {
+        self.config.record_snapshots && !self.persistent.active
+    }
+
     /// Last committed label for one key. Failed runs never update saved state.
     pub fn state_label(&self, key: &str) -> Option<Label> {
         self.session
@@ -217,6 +226,13 @@ impl Vm {
             .iter()
             .find(|s| s.key == key)
             .map(|s| s.label)
+            .or_else(|| {
+                self.session
+                    .saved_values
+                    .iter()
+                    .find(|s| s.key == key)
+                    .map(|s| s.label)
+            })
     }
     /// Seed or replace a property of `state` (also `codemode.state`) after
     /// loading the program and before its first step. Only success commits it.
@@ -252,7 +268,7 @@ impl Vm {
         input: JsonValue,
         label: Label,
     ) -> Exec {
-        if self.session.steps != 0 || self.program.is_none() {
+        if self.persistent.base.is_none() && (self.session.steps != 0 || self.program.is_none()) {
             return Err(exception(
                 "TypeError",
                 "host bindings require a fresh loaded program",
@@ -262,7 +278,8 @@ impl Vm {
         // value, and globalThis.state always references the same object.
         if !self.session.prepared {
             let mut program = self.program.take().ok_or_else(invalid)?;
-            self.prepare(&mut program)?;
+            self.prepare(&mut program)
+                .inspect_err(|_| self.persistent.poisoned = true)?;
             self.program = Some(program);
         }
         let target = match destination {
@@ -272,14 +289,21 @@ impl Vm {
         let key = self.text(name)?;
         let value = self.import_json(&input, label)?;
         // Keep the original inputs, not guest mutations, for suspended replay.
-        let entry = Stored {
-            key: self.bytes.copy(name)?,
-            text: self.json_text(value)?,
-            label,
+        let entry = if self.record_replay() {
+            let entry = Stored {
+                key: self.bytes.copy(name)?,
+                text: self.json_text(value)?,
+                label,
+            };
+            self.bytes.grow_vec(&mut self.session.bindings, 1)?;
+            Some(entry)
+        } else {
+            None
         };
-        self.bytes.grow_vec(&mut self.session.bindings, 1)?;
         self.set(target, key, value)?;
-        self.session.bindings.push((destination, entry));
+        if let Some(entry) = entry {
+            self.session.bindings.push((destination, entry));
+        }
         self.session.has_read_secret |= label.is_secret();
         Ok(())
     }
@@ -354,6 +378,11 @@ impl Vm {
         }
         self.session.prepared = true;
         self.resize_prop_ics(&program.chunk)?;
+        self.prepare_storage(true)?;
+        self.install_helpers(program)
+    }
+
+    pub(super) fn prepare_storage(&mut self, hydrate: bool) -> Exec {
         // load resets the run budget. Re-account retained session storage
         // before allocating a new realm, even on a restored VM.
         for list in [&self.session.saved, &self.session.helpers] {
@@ -364,23 +393,33 @@ impl Vm {
                 self.bytes.try_alloc(e.key.capacity() + e.text.capacity())?;
             }
         }
-        self.bytes
-            .try_alloc(self.bridge.effects.capacity() * size_of::<(String, EffectClass)>())?;
         self.fuel.consume(self.bridge.effects.len() as u64)?;
-        for (k, _) in &self.bridge.effects {
-            self.bytes.try_alloc(k.capacity())?;
+        if hydrate {
+            let saved = std::mem::take(&mut self.session.saved);
+            let result = self.hydrate(&saved);
+            self.session.saved = saved;
+            result?;
         }
-        let saved = std::mem::take(&mut self.session.saved);
-        let result = self.hydrate(&saved);
-        self.session.saved = saved;
-        result?;
+        if !self.session.saved_values.is_empty() {
+            self.bytes
+                .try_alloc(self.session.saved_values.capacity() * size_of::<StateEntry>())?;
+            let values = std::mem::take(&mut self.session.saved_values);
+            let result = self.prepare_values(&values, hydrate);
+            self.session.saved_values = values;
+            result?;
+        }
+        Ok(())
+    }
+    fn install_helpers(&mut self, program: &mut Program) -> Exec {
         for i in 0..self.session.helpers.len() {
             self.fuel.consume(1)?;
             let def = self.session.helpers.get(i).ok_or_else(invalid)?;
             let key = self.bytes.copy(&def.key)?;
             let src = self.bytes.copy(&def.text)?;
             let label = def.label;
-            let func = self.compile_helper(program.chunk_mut(), &src)?.tagged(label);
+            let func = self
+                .compile_helper(program.chunk_mut(), &src)?
+                .tagged(label);
             let reg = self.session_object()?;
             let k = self.text(&key)?;
             self.set(reg, k, func)?;
@@ -404,6 +443,22 @@ impl Vm {
         }
         Ok(())
     }
+    fn prepare_values(&mut self, values: &[StateEntry], hydrate: bool) -> Exec {
+        for item in values {
+            self.bytes.try_alloc(item.key.capacity())?;
+            self.charge_projection(&item.value, 0)?;
+            if !hydrate {
+                continue;
+            }
+            let state = self.ensure_state()?;
+            let key = self.text(&item.key)?;
+            let value = self.import_json(&item.value, item.label)?;
+            self.set(state, key, value)?;
+            self.session.has_read_secret |= item.label.is_secret();
+        }
+        Ok(())
+    }
+
     pub(super) fn export_state(&mut self) -> Exec<Vec<StateEntry>> {
         let mut entries = Vec::new();
         let Some(state) = self.session.state else {
@@ -428,19 +483,31 @@ impl Vm {
             }
             let (value, label) = self.json(v)?;
             let label = label.join(key.label);
-            let name = self.heap.text(key)?;
+            let name = &*self.heap.text(key)?;
             self.fuel.consume(name.len() as u64)?;
             let key = self.bytes.copy(name)?;
             let saved_key = self.bytes.copy(name)?;
-            let text = self.json_text(v)?;
-            self.bytes.push(
-                &mut self.session.next,
-                Stored {
-                    key: saved_key,
-                    text,
-                    label,
-                },
-            )?;
+            if self.config.record_snapshots {
+                let text = self.json_text(v)?;
+                self.bytes.push(
+                    &mut self.session.next,
+                    Stored {
+                        key: saved_key,
+                        text,
+                        label,
+                    },
+                )?;
+            } else {
+                self.charge_projection(&value, 0)?;
+                self.bytes.push(
+                    &mut self.session.next_values,
+                    StateEntry {
+                        key: saved_key,
+                        value: value.clone(),
+                        label,
+                    },
+                )?;
+            }
             self.bytes
                 .push(&mut entries, StateEntry { key, value, label })?;
         }
@@ -454,7 +521,7 @@ impl Vm {
             Value::UNDEFINED,
             Args::Heap(args.id().ok_or_else(invalid)?),
         )?;
-        self.bytes.copy(self.heap.text(s)?)
+        self.bytes.copy(&self.heap.text(s)?)
     }
     fn expression(&mut self, source: &str) -> Exec<Chunk> {
         self.fuel.consume(source.len() as u64 + 1)?;
@@ -516,7 +583,8 @@ impl Vm {
         if !key.string() {
             return Err(exception("TypeError", "expected helper name"));
         }
-        let name = self.heap.text(key)?;
+        self.flatten_if_rope(key)?;
+        let name = &*self.heap.text(key)?;
         if name.is_empty()
             || name == "define"
             || name == "state"
@@ -567,7 +635,8 @@ impl Vm {
         if source.label.is_untrusted() || source.label.is_secret() {
             return Err(exception("TypeError", "eval requires trusted local source"));
         }
-        let text = self.bytes.copy(self.heap.text(source)?)?;
+        self.flatten_if_rope(source)?;
+        let text = self.bytes.copy(self.heap.text(source)?.as_str())?;
         let expression = self.expression(&text);
         self.bytes.release(text.capacity());
         let pc = chunk.link(expression?, &mut self.bytes)?;

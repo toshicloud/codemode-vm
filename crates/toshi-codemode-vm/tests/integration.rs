@@ -542,6 +542,8 @@ mod es2025_builtins;
 mod objects;
 #[path = "integration/session.rs"]
 mod session;
+#[path = "integration/persistent_session.rs"]
+mod persistent_session;
 #[path = "integration/control.rs"]
 mod control;
 #[path = "integration/corpus_compile.rs"]

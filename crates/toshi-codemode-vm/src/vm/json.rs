@@ -330,8 +330,8 @@ impl Vm {
         for cell in Cursor::new(holder, UNDEF).cells() {
             self.append(stack, cell)?;
         }
-        let result = self
-            .text("")?
+        // The writer needs a mutable buffer across callback suspensions.
+        let result = Value::new(Kind::Text(self.alloc(Cell::Text(String::new()))?))
             .tagged(filter.label)
             .tagged(space.label)
             .tagged(replacer.label);

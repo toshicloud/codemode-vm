@@ -8,9 +8,9 @@ impl Vm {
         };
         let text = self.stringify(value)?;
         let label = obj.label.join(key.label).join(text.label);
-        let raw = self.heap.text(text)?;
+        let raw = &*self.heap.text(text)?;
         self.fuel.consume_bytes(raw.len())?;
-        let name = self.heap.text(key)?;
+        let name = &*self.heap.text(key)?;
         match name {
             "href" => {
                 let u = parse_abs(raw, &mut self.bytes, &mut self.fuel)?
@@ -39,10 +39,8 @@ impl Vm {
             }
             "pathname" => {
                 let slots = self.heap.array(id)?;
-                let scheme = self
-                    .heap
-                    .text(slots.get(U_PROTO).ok_or_else(invalid)?)?
-                    .trim_end_matches(':');
+                let protocol = self.heap.text(slots.get(U_PROTO).ok_or_else(invalid)?)?;
+                let scheme = protocol.trim_end_matches(':');
                 if slots
                     .get(U_AUTH)
                     .is_some_and(|s| s.kind == Kind::Bool(false))
@@ -75,9 +73,9 @@ impl Vm {
                     label = label.join(part.label);
                     self.fuel.consume_bytes(self.heap.text(part)?.len())?;
                 }
-                let protocol = self.heap.text(slot(U_PROTO)?)?;
-                let hostname = self.heap.text(slot(U_HOSTNAME)?)?;
-                let port = self.heap.text(slot(U_PORT)?)?;
+                let protocol = &*self.heap.text(slot(U_PROTO)?)?;
+                let hostname = &*self.heap.text(slot(U_HOSTNAME)?)?;
+                let port = &*self.heap.text(slot(U_PORT)?)?;
                 let scheme = protocol.trim_end_matches(':');
                 let mut new_scheme = scratch.copy(scheme)?;
                 let mut host = hostname;

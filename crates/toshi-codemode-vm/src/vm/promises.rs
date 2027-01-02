@@ -82,6 +82,16 @@ fn object_like(kind: Kind) -> bool {
 }
 
 impl Promise {
+    // Call IDs and waiter slots refer to the outgoing nursery and scheduler.
+    pub(crate) fn detach_turn(&mut self) {
+        self.host = None;
+        self.has_host = false;
+        self.waiter_slot = None;
+        self.waiters = Vec::new();
+        self.sources = Vec::new();
+        self.group = None;
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.sources.capacity() * size_of::<Id>() + self.waiters.capacity() * size_of::<Action>()
     }

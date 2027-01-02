@@ -11,6 +11,10 @@ enum Pending<'a> {
 
 impl Vm {
     pub(super) fn import_json(&mut self, input: &JsonValue, label: Label) -> Exec<Value> {
+        if let JsonValue::String(s) = input {
+            self.fuel.consume(1)?;
+            return Ok(self.text(s)?.tagged(label));
+        }
         let mut work = Vec::new();
         self.bytes.push(&mut work, Pending::Visit(input, 0))?;
         let mut value = Value::UNDEFINED;
@@ -115,6 +119,9 @@ impl ImportState<'_> {
     fn adopt_string(&mut self, s: String) -> Exec<Value> {
         let cap = s.capacity();
         self.vm.fuel.consume(s.len() as u64)?;
+        if let Some(value) = Value::inline_str(&s) {
+            return Ok(value.tagged(self.label));
+        }
         self.vm.bytes.try_alloc(cap)?;
         match self.vm.alloc(Cell::Text(s)) {
             Ok(id) => Ok(Value::new(Kind::Text(id)).tagged(self.label)),

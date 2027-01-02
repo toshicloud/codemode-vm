@@ -152,7 +152,7 @@ impl Vm {
                 } else {
                     0
                 };
-                let input = self.heap.text(text)?;
+                let input = &*self.heap.text(text)?;
                 self.fuel.consume(input.len() as u64)?;
                 let s = input.trim_start_matches(|c: char| {
                     c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')

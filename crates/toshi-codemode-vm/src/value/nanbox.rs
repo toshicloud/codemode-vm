@@ -40,22 +40,41 @@ impl RawValue {
         (self.0 >> SHIFT == Self::tag(66, 0).0 >> SHIFT).then_some(self.0 as Id)
     }
 
+    #[inline]
+    pub fn array(self) -> Option<Id> {
+        (self.0 >> SHIFT == Self::tag(65, 0).0 >> SHIFT).then_some(self.0 as Id)
+    }
+
+    #[inline]
+    pub fn function(self) -> Option<Id> {
+        (self.0 >> SHIFT == Self::tag(67, 0).0 >> SHIFT).then_some(self.0 as Id)
+    }
+
     const fn tag(tag: u64, payload: u32) -> Self {
         Self(NEG_QNAN_BASE | (tag << SHIFT) | payload as u64)
     }
 
     pub const UNINITIALIZED: Self = Self::tag(0, 0);
+    pub const HOLE: Self = Self::tag(1, 0);
 
     #[inline]
     pub fn encode(kind: Kind) -> Self {
         match kind {
             Kind::Number(Num(n)) => Self::number(n),
             Kind::Uninitialized => Self::tag(0, 0),
-            Kind::Hole => Self::tag(1, 0),
+            Kind::Hole => Self::HOLE,
             Kind::Undefined => Self::tag(2, 0),
             Kind::Null => Self::tag(3, 0),
             Kind::Bool(v) => Self::tag(4, v as u32),
             Kind::Static(v) => Self::tag(5, v as u32),
+            Kind::Inline(InlineStr {
+                bytes: [a, b, c, d, e, f],
+                len,
+            }) => {
+                // Six bytes overlap the low tag nibble, so reserve tags 32..=47.
+                let tag = if len == 6 { 32 } else { 23 + u64::from(len) };
+                Self(Self::tag(tag, 0).0 | u64::from_le_bytes([a, b, c, d, e, f, 0, 0]))
+            }
             Kind::Native(native) => Self::native(native),
             Kind::Text(v) => Self::tag(64, v),
             Kind::Array(v) => Self::tag(65, v),
@@ -136,6 +155,18 @@ impl RawValue {
             20 => Kind::Native(Native::PromiseMethod(PromiseMethod::ALL[id as usize])),
             21 => Kind::Native(Native::Log(ConsoleLevel::ALL[id as usize])),
             22 => Kind::Native(Native::Error(ErrorKind::ALL[id as usize])),
+            tag @ (24..=28 | 32..=47) => {
+                let [a, b, c, d, e, f, _, _] = self.0.to_le_bytes();
+                let (len, last) = if tag >= 32 {
+                    (6, f)
+                } else {
+                    (tag as u8 - 23, 0)
+                };
+                Kind::Inline(InlineStr {
+                    bytes: [a, b, c, d, e, last],
+                    len,
+                })
+            }
             64 => Kind::Text(id),
             65 => Kind::Array(id),
             66 => Kind::Object(id),
@@ -156,4 +187,23 @@ impl RawValue {
             _ => unreachable!("invalid internal value tag"),
         }
     }
+}
+
+#[test]
+fn inline_payload_does_not_overlap_reference_tags() {
+    for s in ["a", "ab", "abc", "abcd", "abcde", "abcdef", "ééé", "ab😀"] {
+        let v = Value::inline_str(s).unwrap();
+        let raw = RawValue::encode(v.kind);
+        let mut payload = [0; 8];
+        payload[..s.len()].copy_from_slice(s.as_bytes());
+        let tag = if s.len() == 6 {
+            2 << 48
+        } else {
+            (23 + s.len() as u64) << SHIFT
+        };
+        assert_eq!(raw.0, NEG_QNAN_BASE | tag | u64::from_le_bytes(payload));
+        assert_eq!(raw.kind(), v.kind);
+        assert!(raw.id().is_none());
+    }
+    assert!(Value::inline_str("1234567").is_none());
 }

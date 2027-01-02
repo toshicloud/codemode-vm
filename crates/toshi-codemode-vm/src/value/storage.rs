@@ -8,6 +8,7 @@ use std::ops::Range;
 #[derive(Debug, Default)]
 struct Aux<M> {
     labels: Vec<u8>,
+    live_labeled: usize,
     meta: M,
 }
 
@@ -33,10 +34,15 @@ fn label_at(labels: &[u8], i: usize) -> Label {
     Label::from_bits(bits)
 }
 
-fn put(labels: &mut [u8], i: usize, label: Label) {
-    let shift = 2 * (i % 4);
-    let b = &mut labels[i / 4];
-    *b = (*b & !(3 << shift)) | ((label.bits() & 3) << shift);
+impl<M> Aux<M> {
+    fn put(&mut self, i: usize, label: Label) {
+        let shift = 2 * (i % 4);
+        let b = &mut self.labels[i / 4];
+        let mask = 3 << shift;
+        self.live_labeled -= usize::from(*b & mask != 0);
+        self.live_labeled += usize::from(label != Label::TRUSTED_LOCAL);
+        *b = (*b & !mask) | (label.bits() << shift);
+    }
 }
 
 impl<T, M: Default> Dense<T, M> {
@@ -83,7 +89,19 @@ impl<T, M: Default> Dense<T, M> {
         if let Some(a) = &mut self.aux
             && !a.labels.is_empty()
         {
-            put(&mut a.labels, i, label);
+            a.put(i, label);
+        }
+    }
+
+    // Slots beyond the live range must stay zero, including the unused bits
+    // in the last byte. The raw dispatch loop can reuse them without a write.
+    fn clear_labels(&mut self, range: Range<usize>) {
+        if let Some(a) = &mut self.aux
+            && a.live_labeled != 0
+        {
+            for i in range {
+                a.put(i, Label::TRUSTED_LOCAL);
+            }
         }
     }
 
@@ -140,7 +158,7 @@ impl<T, M: Default> Dense<T, M> {
         }
         let mut copy = |i| {
             let v = label_at(&a.labels, src.start + i);
-            put(&mut a.labels, dest + i, v);
+            a.put(dest + i, v);
         };
         if src.start < dest {
             (0..src.len()).rev().for_each(copy);
@@ -157,27 +175,39 @@ impl ValueVec {
     // Only the unlabelled dispatch loop can bypass the parallel plane.
     #[inline(always)]
     pub fn raw_only(&self) -> Option<&[RawValue]> {
-        self.aux.is_none().then_some(self.raw.as_slice())
+        self.aux
+            .as_ref()
+            .is_none_or(|a| a.live_labeled == 0)
+            .then_some(&self.raw)
     }
     #[inline(always)]
     pub fn trusted_mut(&mut self) -> Option<&mut Vec<RawValue>> {
-        self.aux.is_none().then_some(&mut self.raw)
+        if let Some(a) = &mut self.aux {
+            if a.live_labeled != 0 {
+                return None;
+            }
+            // Raw pushes can outrun the plane. Keep its charged capacity,
+            // but reinitialize it lazily on the next labelled write.
+            a.labels.clear();
+        }
+        Some(&mut self.raw)
+    }
+    // Only the stack inside a batch entered through trusted_mut(). No
+    // instruction in that loop may grow capacity or introduce a label.
+    #[inline(always)]
+    pub fn raw_mut_unchecked_trusted(&mut self) -> &mut Vec<RawValue> {
+        debug_assert!(self.raw_only().is_some());
+        debug_assert!(self.aux.as_ref().is_none_or(|a| a.labels.is_empty()));
+        &mut self.raw
     }
     pub fn trusted_pair(&self, i: usize, j: usize) -> Option<[RawValue; 2]> {
-        if self.aux.is_some() {
-            return None;
-        }
-        Some([self.get_raw(i)?, self.get_raw(j)?])
+        let raw = self.raw_only()?;
+        Some([*raw.get(i)?, *raw.get(j)?])
     }
     pub fn extend_trusted(&mut self, bytes: &mut ByteBudget, values: &[RawValue]) -> Result<()> {
         let start = self.len();
         self.prepare(bytes, start + values.len(), 1, false)?;
         self.raw.extend_from_slice(values);
-        if self.aux.is_some() {
-            for i in start..self.len() {
-                self.put_label(i, Label::TRUSTED_LOCAL);
-            }
-        }
         Ok(())
     }
     pub fn get_raw(&self, i: usize) -> Option<RawValue> {
@@ -224,7 +254,13 @@ impl ValueVec {
         self.set_slow(bytes, i, raw, value.label)
     }
     #[cold]
-    fn set_slow(&mut self, bytes: &mut ByteBudget, i: usize, raw: RawValue, label: Label) -> Result<()> {
+    fn set_slow(
+        &mut self,
+        bytes: &mut ByteBudget,
+        i: usize,
+        raw: RawValue,
+        label: Label,
+    ) -> Result<()> {
         if i >= self.len() {
             return Err(invalid());
         }
@@ -278,7 +314,7 @@ impl ValueVec {
         let base = self.len();
         // A suspended frame can share a stack with a labelled caller.
         // Do not charge a plane when all of the copied operands are local.
-        let labeled = src.aux.is_some()
+        let labeled = src.raw_only().is_none()
             && (view.start..view.start + view.len).any(|i| src.label(i) != Label::TRUSTED_LOCAL);
         self.prepare(bytes, base + view.len, 1, labeled)?;
         self.raw
@@ -293,12 +329,17 @@ impl ValueVec {
     #[inline]
     pub fn pop(&mut self) -> Option<Value> {
         let raw = self.raw.pop()?;
+        let label = self.label(self.len());
+        if label != Label::TRUSTED_LOCAL {
+            self.put_label(self.len(), Label::TRUSTED_LOCAL);
+        }
         Some(Value {
             kind: raw.kind(),
-            label: self.label(self.len()),
+            label,
         })
     }
     pub fn truncate(&mut self, len: usize) {
+        self.clear_labels(len..self.len());
         self.raw.truncate(len);
     }
     pub fn clear(&mut self) {
@@ -349,11 +390,13 @@ impl ValueVec {
     }
     pub fn drain(&mut self, range: Range<usize>) {
         self.shift_labels(range.end..self.len(), range.start);
+        self.clear_labels(self.len() - range.len()..self.len());
         self.raw.drain(range);
     }
     pub fn remove(&mut self, i: usize) -> Value {
         let label = self.label(i);
         self.shift_labels(i + 1..self.len(), i);
+        self.clear_labels(self.len() - 1..self.len());
         Value {
             kind: self.raw.remove(i).kind(),
             label,
@@ -424,13 +467,19 @@ impl<'a> Values<'a> {
 }
 
 impl ObjectFields {
+    pub fn with_capacity(bytes: &mut ByteBudget, cap: usize) -> Result<Self> {
+        let mut fields = Self::default();
+        bytes.try_reserve_vec(&mut fields.raw, cap)?;
+        Ok(fields)
+    }
+
     pub fn new(bytes: &mut ByteBudget, tag: Option<ErrorTag>) -> Result<Self> {
         let mut fields = Self::default();
         if tag.is_some() {
             bytes.try_alloc(size_of::<Aux<Option<ErrorTag>>>())?;
             fields.aux = Some(Box::new(Aux {
-                labels: Vec::new(),
                 meta: tag,
+                ..Default::default()
             }));
         }
         Ok(fields)
@@ -540,6 +589,7 @@ impl ObjectFields {
     }
     pub fn remove(&mut self, i: usize) {
         self.shift_labels((i + 1) * 2..self.len() * 2, i * 2);
+        self.clear_labels((self.len() - 1) * 2..self.len() * 2);
         self.raw.remove(i);
     }
 }

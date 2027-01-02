@@ -100,7 +100,7 @@ impl Vm {
         let mut text = String::new();
         let mut prev = 0;
         while let Some(hit) = scan.next(self)? {
-            let raw = self.heap.text(input)?;
+            let raw = &*self.heap.text(input)?;
             let mut out = Output {
                 text,
                 bytes: &mut self.bytes,
@@ -112,7 +112,7 @@ impl Vm {
             } else {
                 None
             };
-            out.substitute(raw, &hit, self.heap.text(template)?, regex)?;
+            out.substitute(raw, &hit, &self.heap.text(template)?, regex)?;
             text = out.text;
             prev = hit.end;
             self.bytes.release(hit.charged_bytes());
@@ -192,7 +192,7 @@ impl Vm {
             };
             for part in [span, value] {
                 label = label.join(part.label);
-                let s = self.heap.text(part)?;
+                let s = &*self.heap.text(part)?;
                 self.fuel.consume(s.len() as u64)?;
                 self.bytes.grow_string(&mut text, s.len())?;
                 text.push_str(s);

@@ -159,10 +159,11 @@ impl Keys {
 
 impl Vm {
     fn key_hash(&mut self, key: Value) -> Exec<u64> {
+        self.flatten_if_rope(key)?;
         let seed = &self.key_seed;
         let hash = match key.kind {
-            Kind::Static(_) | Kind::Text(_) => {
-                let s = self.heap.text(key)?;
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                let s = &*self.heap.text(key)?;
                 self.fuel.consume(s.len() as u64)?;
                 seed.hash_one(s)
             }

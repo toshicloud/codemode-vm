@@ -38,7 +38,10 @@ fn parse_number(s: &str) -> f64 {
 }
 
 pub(super) fn to_int32(n: f64) -> i32 {
-    if !n.is_finite() || n == 0.0 {
+    if (i32::MIN as f64..=i32::MAX as f64).contains(&n) {
+        return n as i32;
+    }
+    if !n.is_finite() {
         return 0;
     }
     (n.trunc() % 4_294_967_296.0) as i64 as i32
@@ -68,7 +71,7 @@ impl Vm {
             Kind::Null | Kind::Undefined | Kind::Hole => false,
             Kind::Bool(b) => b,
             Kind::Number(Num(n)) => n != 0. && !n.is_nan(),
-            Kind::Text(_) | Kind::Static(_) => !self.heap.text(v)?.is_empty(),
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => self.text_len(v)? != 0,
             _ => true,
         })
     }
@@ -83,7 +86,7 @@ impl Vm {
             _ => {
                 let s = self.stringify(v)?;
                 label = label.join(s.label);
-                let text = self.heap.text(s)?;
+                let text = &*self.heap.text(s)?;
                 self.fuel.consume(text.len() as u64)?;
                 parse_number(text)
             }
@@ -94,7 +97,7 @@ impl Vm {
         Ok(self.number_labeled(v)?.0)
     }
     fn append_text(&mut self, out: &mut String, text: Value) -> Exec {
-        let s = self.heap.text(text)?;
+        let s = &*self.heap.text(text)?;
         self.fuel.consume(s.len() as u64)?;
         self.bytes.grow_string(out, s.len())?;
         out.push_str(s);
@@ -126,8 +129,8 @@ impl Vm {
             self.stringify_at(msg_val, depth + 1)?
         };
         let label = v.label.join(name.label).join(msg.label);
-        let name_s = self.heap.text(name)?;
-        let msg_s = self.heap.text(msg)?;
+        let name_s = &*self.heap.text(name)?;
+        let msg_s = &*self.heap.text(msg)?;
         self.fuel.consume((name_s.len() + msg_s.len() + 1) as u64)?;
         if name_s.is_empty() {
             return Ok(msg.tagged(label));
@@ -147,7 +150,10 @@ impl Vm {
     }
     pub(super) fn scalar_at(&mut self, v: Value, depth: usize) -> Exec<Value> {
         let s = match v.kind {
-            Kind::Text(_) | Kind::Static(_) => return Ok(v),
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                self.flatten_if_rope(v)?;
+                return Ok(v);
+            }
             Kind::Number(Num(n)) => {
                 return Ok(self
                     .text(zmij_ecma::Buffer::new().format(n))?
@@ -265,7 +271,7 @@ impl Vm {
                 Kind::Undefined | Kind::Hole => Atom::Undefined,
                 Kind::Bool(_) => Atom::TypeBoolean,
                 Kind::Number(_) => Atom::TypeNumber,
-                Kind::Text(_) | Kind::Static(_) => Atom::TypeString,
+                Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => Atom::TypeString,
                 Kind::Native(
                     Native::Builtin(Bi::Math | Bi::Json | Bi::Reflect)
                     | Native::Prototype(_)
@@ -302,10 +308,15 @@ impl Vm {
                 return Ok(self.number(a)? == self.number(b)?);
             }
         }
+        if let (Kind::Inline(x), Kind::Inline(y)) = (a.kind, b.kind) {
+            return Ok(x == y);
+        }
         if a.string() && b.string() {
+            self.flatten_if_rope(a)?;
+            self.flatten_if_rope(b)?;
             let (s, t) = (self.heap.text(a)?, self.heap.text(b)?);
             self.fuel.consume(s.len().min(t.len()) as u64)?;
-            Ok(s == t)
+            Ok(s.as_str() == t.as_str())
         } else {
             Ok(a.kind == b.kind)
         }
@@ -402,34 +413,15 @@ impl Vm {
                     b = self.stringify(b)?;
                 }
                 if op == B::Addition && (a.string() || b.string()) {
-                    let (s, t) = (self.stringify(a)?, self.stringify(b)?);
-                    let combined = s.label.join(t.label);
-                    let (s_len, t_len) = (self.heap.text(s)?.len(), self.heap.text(t)?.len());
-                    if t_len == 0 {
-                        return Ok(s.tagged(combined));
-                    }
-                    if s_len == 0 {
-                        return Ok(t.tagged(combined));
-                    }
-                    let total = s_len.checked_add(t_len).ok_or_else(|| VmError::OutOfMemory {
-                        requested: usize::MAX,
-                        used: self.bytes.used(),
-                        limit: self.bytes.limit(),
-                    })?;
-                    self.fuel.consume(total as u64)?;
-                    let mut out = String::new();
-                    self.bytes.try_reserve_string(&mut out, total)?;
-                    out.push_str(self.heap.text(s)?);
-                    out.push_str(self.heap.text(t)?);
-                    return Ok(
-                        Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(combined)
-                    );
+                    return self.concat(a, b);
                 }
                 if matches!(
                     op,
                     B::LessThan | B::LessEqualThan | B::GreaterThan | B::GreaterEqualThan
                 ) {
                     let order = if a.string() && b.string() {
+                        self.flatten_if_rope(a)?;
+                        self.flatten_if_rope(b)?;
                         let (s, t) = (self.heap.text(a)?, self.heap.text(b)?);
                         self.fuel.consume((s.len() + t.len()) as u64)?;
                         Some(s.encode_utf16().cmp(t.encode_utf16()))
@@ -455,6 +447,49 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn int32_truncates_and_wraps() {
+        for (n, expected) in [
+            (-0., 0),
+            (f64::NAN, 0),
+            (f64::INFINITY, 0),
+            (f64::NEG_INFINITY, 0),
+            (2_147_483_648., i32::MIN),
+            (-2_147_483_649., i32::MAX),
+            (3.9, 3),
+            (-3.9, -3),
+            (2_f64.powi(52), 0),
+        ] {
+            assert_eq!(to_int32(n), expected);
+        }
+    }
+
+    #[test]
+    fn numeric_concat_preserves_labels_and_formatting_cost() -> Exec {
+        let mut vm = Vm::new(VmConfig::default());
+        for (n, text, cost) in [(-0., "0", 1), (1e21, "1e+21", 5), (f64::NAN, "NaN", 3)] {
+            let num = Value::number(n).tagged(Label::SECRET);
+            for key in ["k", ""] {
+                let string = vm.text(key)?.tagged(Label::UNTRUSTED_EXTERNAL);
+                for (a, b, expected) in [
+                    (num, string, format!("{text}{key}")),
+                    (string, num, format!("{key}{text}")),
+                ] {
+                    let start = vm.fuel.consumed();
+                    let result = vm.binary(B::Addition, a, b)?;
+                    assert_eq!(vm.heap.text(result)?.as_str(), expected);
+                    assert_eq!(result.label, num.label.join(string.label));
+                    assert_eq!(
+                        vm.fuel.consumed() - start,
+                        if key.is_empty() { cost } else { cost * 2 + 1 }
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn numeric_operators_preserve_labels_and_js_edges() {
         for (op, x, y, expected) in [

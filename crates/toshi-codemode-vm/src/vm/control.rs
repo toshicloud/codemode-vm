@@ -20,7 +20,7 @@ pub(super) struct Frame {
 #[test]
 fn compact_frame() {
     eprintln!("Frame={}", size_of::<Frame>());
-    assert!(size_of::<Frame>() <= 112);
+    assert!(size_of::<Frame>() <= 104);
 }
 
 #[cfg(test)]
@@ -57,7 +57,7 @@ fn pinned_literals_survive_collection_with_no_repeat_growth() -> Exec {
         assert_eq!(vm.intern_text(0, "same")?.id(), value.id());
     }
     vm.collect()?;
-    assert_eq!(vm.heap.text(value)?, "same");
+    assert_eq!(vm.heap.text(value)?.as_str(), "same");
     assert_eq!(vm.bytes.used(), used);
     vm.load(crate::compile_script(
         "return 'other'",
@@ -88,7 +88,7 @@ fn constant_pressure_reclaims_garbage_before_mutation() -> Exec {
     vm.execute(&chunk, Op::Constant(0))?;
     let result = vm.pop()?;
     assert_eq!(vm.heap.text(result)?.len(), 700);
-    assert_eq!(vm.heap.text(keep)?, "root");
+    assert_eq!(vm.heap.text(keep)?.as_str(), "root");
     Ok(())
 }
 
@@ -103,7 +103,7 @@ fn only_captured_loop_bindings_allocate_environments() -> Exec {
             .chunk
             .code
             .iter()
-            .any(|op| matches!(op, Op::Capture | Op::Declare(_) | Op::Fork(_) | Op::Exit))
+            .any(|op| matches!(op, Op::Capture(_) | Op::Declare(_) | Op::Fork(_) | Op::Exit))
     );
 
     let mixed = compile("let get; for(let i=0,j=2;i<j;i++){ get=()=>i } return get()")?;
@@ -259,11 +259,8 @@ impl Vm {
     // Retry the budget check once, never the instruction itself.
     #[inline]
     pub(super) fn ensure_bytes(&mut self, chunk: &Chunk, op: Op) -> Exec {
-        let push = if self.stack.len() == self.stack.capacity() {
-            size_of::<RawValue>()
-        } else {
-            0
-        };
+        let slot = size_of::<RawValue>();
+        let push = usize::from(self.stack.len() == self.stack.capacity()) * slot;
         let needed = match op {
             Op::Constant(i)
             | Op::GetProp(crate::bytecode::PropSite { key: i, .. })
@@ -277,23 +274,27 @@ impl Vm {
                 };
                 let i = i as usize;
                 match chunk.pool.get(i) {
-                    Some(Constant::Text(s))
-                        if !matches!(self.text_constants.get(i), Some(Some(_))) =>
-                    {
+                    Some(Constant::Text(s)) if self.cached_text(i).is_none() => {
                         let entries = (i + 1).saturating_sub(self.text_constants.capacity());
-                        push + self.heap.slot_cost() + s.len() + entries * size_of::<Option<Id>>()
+                        push + entries * size_of::<RawValue>()
+                            + if s.len() <= 6 {
+                                0
+                            } else {
+                                self.heap.slot_cost() + s.len()
+                            }
                     }
                     _ => push,
                 }
             }
             Op::Array | Op::Rest(_) | Op::Object | Op::Closure(_) => push + self.heap.slot_cost(),
-            Op::Capture
+            Op::ObjectCap(n) => push + self.heap.slot_cost() + usize::from(n) * 2 * slot,
+            Op::Capture(_)
             | Op::Fork(_)
             | Op::Call
             | Op::CallN(_)
             | Op::Construct
             | Op::ConstructN(_)
-            | Op::Tick => self.heap.slot_cost(),
+            | Op::Tick(_) => self.heap.slot_cost(),
             Op::Enter | Op::Locals(_) => {
                 let count = if let Op::Locals(n) = op {
                     n
@@ -311,6 +312,7 @@ impl Vm {
             | Op::Argument(_)
             | Op::GetLocal(_)
             | Op::AddLocalI8(..)
+            | Op::AddLocals(..)
             | Op::GetLocal2(..)
             | Op::LessLocalJump(..)
             | Op::LessLocalConstJump(..)
@@ -326,24 +328,10 @@ impl Vm {
         Ok(())
     }
 
-    pub(super) fn intern_text(&mut self, i: usize, s: &str) -> Exec<Value> {
-        if let Some(&Some(id)) = self.text_constants.get(i) {
-            return Ok(Value::new(Kind::Text(id)));
-        }
-        if i >= self.text_constants.len() {
-            let count = i + 1 - self.text_constants.len();
-            self.bytes.grow_vec(&mut self.text_constants, count)?;
-            self.text_constants.resize(i + 1, None);
-        }
-        let value = self.text(s)?;
-        self.text_constants[i] = value.id();
-        Ok(value)
-    }
-
     pub(super) fn collect(&mut self) -> Exec {
         self.fuel.consume(self.text_constants.len() as u64)?;
-        for &id in &self.text_constants {
-            self.heap.mark(id)?;
+        for raw in &self.text_constants {
+            self.heap.mark(raw.id())?;
         }
         self.fuel
             .consume((self.stack.len() + self.handlers.len() + self.frames.len() + 1) as u64)?;
@@ -689,7 +677,8 @@ impl Vm {
         if let Some(key) = method_key
             && key.string()
         {
-            let raw = self.heap.text(key)?;
+            self.flatten_if_rope(key)?;
+            let raw = &*self.heap.text(key)?;
             let name = &raw[..raw.floor_char_boundary(64)];
             self.fuel.consume(name.len() as u64)?;
             let label = callee.label.join(receiver.label).join(key.label);
@@ -727,7 +716,7 @@ fn receiver_kind_name(receiver: Kind) -> Option<&'static str> {
     Some(match receiver {
         Kind::Object(_) => "object",
         Kind::Array(_) => "array",
-        Kind::Static(_) | Kind::Text(_) => "string",
+        Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => "string",
         Kind::Number(_) => "number",
         Kind::Bool(_) => "boolean",
         Kind::Promise(_) => "promise",
@@ -747,7 +736,7 @@ fn non_callable_kind_name(callee: Kind) -> &'static str {
         Kind::Null => "null",
         Kind::Bool(_) => "boolean",
         Kind::Number(_) => "number",
-        Kind::Static(_) | Kind::Text(_) => "string",
+        Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => "string",
         Kind::Array(_) => "array",
         Kind::Object(_) => "object",
         Kind::Promise(_) => "promise",
@@ -767,7 +756,9 @@ fn not_a_function_message(callee: Kind, receiver: Kind) -> &'static str {
         Kind::Undefined | Kind::Hole | Kind::Uninitialized => match receiver {
             Kind::Object(_) => "undefined is not a function (on object)",
             Kind::Array(_) => "undefined is not a function (on array)",
-            Kind::Static(_) | Kind::Text(_) => "undefined is not a function (on string)",
+            Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => {
+                "undefined is not a function (on string)"
+            }
             Kind::Number(_) => "undefined is not a function (on number)",
             Kind::Bool(_) => "undefined is not a function (on boolean)",
             Kind::Promise(_) => "undefined is not a function (on promise)",
@@ -783,7 +774,7 @@ fn not_a_function_message(callee: Kind, receiver: Kind) -> &'static str {
         Kind::Null => "null is not a function",
         Kind::Bool(_) => "boolean is not a function",
         Kind::Number(_) => "number is not a function",
-        Kind::Static(_) | Kind::Text(_) => "string is not a function",
+        Kind::Static(_) | Kind::Inline(_) | Kind::Text(_) => "string is not a function",
         Kind::Array(_) => "array is not a function",
         Kind::Object(_) => "object is not a function",
         Kind::Promise(_) => "promise is not a function",

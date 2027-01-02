@@ -12,9 +12,9 @@ struct Input {
 }
 
 impl Input {
-    fn rest<'a>(&self, vm: &'a Vm) -> Exec<&'a str> {
+    fn rest<'a>(&'a self, vm: &'a Vm) -> Exec<&'a str> {
         vm.heap
-            .text(self.text)?
+            .borrow_text(&self.text)?
             .get(self.offset..)
             .ok_or_else(syntax)
     }
@@ -67,7 +67,7 @@ impl Input {
         }
         let s = vm
             .heap
-            .text(self.text)?
+            .borrow_text(&self.text)?
             .get(start..self.offset)
             .ok_or_else(syntax)?;
         Ok(Value::number(s.parse().map_err(|_| syntax())?))
@@ -78,20 +78,22 @@ impl Input {
             return Err(syntax());
         }
         let mut out = String::new();
-        if let Err(e) = self.decode(vm, &mut out) {
+        let mut short = InlineStr::default();
+        if let Err(e) = self.decode(vm, &mut short, &mut out) {
             vm.bytes.release(out.capacity());
             return Err(e);
         }
-        Ok(Value::new(Kind::Text(vm.alloc(Cell::Text(out))?)).tagged(self.text.label))
+        let value = if out.is_empty() {
+            short.value()
+        } else {
+            vm.store_text(out)?
+        };
+        Ok(value.tagged(self.text.label))
     }
 
-    fn decode(&mut self, vm: &mut Vm, out: &mut String) -> Exec {
-        let mut chars = vm
-            .heap
-            .text(self.text)?
-            .get(self.offset..)
-            .ok_or_else(syntax)?
-            .chars();
+    fn decode(&mut self, vm: &mut Vm, short: &mut InlineStr, out: &mut String) -> Exec {
+        let source = vm.heap.text(self.text)?;
+        let mut chars = source.get(self.offset..).ok_or_else(syntax)?.chars();
         let initial = chars.as_str().len();
         while let Some(c) = chars.next() {
             let c = match c {
@@ -112,7 +114,16 @@ impl Input {
                 },
                 c => c,
             };
-            vm.bytes.grow_string(out, c.len_utf8())?;
+            if out.is_empty() {
+                if short.len() + c.len_utf8() <= 6 {
+                    short.push(c.encode_utf8(&mut [0; 4]));
+                    continue;
+                }
+                vm.bytes.grow_string(out, short.len() + c.len_utf8())?;
+                out.push_str(short.as_str());
+            } else {
+                vm.bytes.grow_string(out, c.len_utf8())?;
+            }
             out.push(c);
         }
         Err(syntax())
