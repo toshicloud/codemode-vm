@@ -33,6 +33,12 @@ pub(super) enum Action {
         err: Value,
         finally: bool,
     },
+    Thenable {
+        out: Id,
+        value: Value,
+        then: Value,
+        token: u32,
+    },
     Member {
         out: Id,
         index: usize,
@@ -93,6 +99,13 @@ impl Tasks {
                     heap.mark(Some(out))?;
                     heap.mark(ok.id())?;
                     heap.mark(err.id())?;
+                }
+                Action::Thenable {
+                    out, value, then, ..
+                } => {
+                    heap.mark(Some(out))?;
+                    heap.mark(value.id())?;
+                    heap.mark(then.id())?;
                 }
                 _ => {}
             }
@@ -295,6 +308,12 @@ impl Vm {
                     self.resolve(out, reply)?;
                 }
             }
+            Action::Thenable {
+                out,
+                value,
+                then,
+                token,
+            } => self.run_thenable(chunk, out, value, then, token)?,
             Action::Forward(out, prior) => self.resolve(
                 out,
                 if reply.rejected {

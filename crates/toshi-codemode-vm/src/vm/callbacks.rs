@@ -29,6 +29,16 @@ struct Merge {
 }
 
 impl Driver {
+    fn adjust_collection(&mut self, id: Id, removed: Option<usize>) {
+        if !matches!(self.name, "Map.forEach" | "Set.forEach") || self.source.id() != Some(id) {
+            return;
+        }
+        match removed {
+            Some(index) if index < self.index => self.index -= 1,
+            Some(_) => {}
+            None => self.index = 0,
+        }
+    }
     pub(super) fn trace(&self, heap: &mut Arena) -> Exec {
         for v in [
             self.source,
@@ -121,7 +131,7 @@ impl Vm {
                 if (method == "Map.forEach") != matches!(receiver.kind, Kind::Map(_)) {
                     return Err(exception("TypeError", "incompatible collection receiver"));
                 }
-                d.source = Value::new(Kind::Array(self.collection_callbacks(receiver)?));
+                d.source = receiver;
             }
             "URLSearchParams.forEach" => {
                 d.source = Value::new(Kind::Array(self.url_search_params_callbacks(receiver)?));
@@ -184,7 +194,9 @@ impl Vm {
             }
             _ => {}
         }
-        if !method.starts_with("JSON.") {
+        if !method.starts_with("JSON.")
+            && !matches!(method, "Map.forEach" | "Set.forEach")
+        {
             let Kind::Array(src) = d.source.kind else {
                 return Err(exception("TypeError", "expected array"));
             };
@@ -209,6 +221,23 @@ impl Vm {
             ..Default::default()
         };
         Ok(true)
+    }
+    pub(super) fn collection_mutated(&mut self, id: Id, removed: Option<usize>) {
+        for frame in &mut self.frames {
+            if let Some(d) = frame.driver.as_mut() {
+                d.adjust_collection(id, removed);
+            }
+        }
+        if let Some(d) = self.frame.driver.as_mut() {
+            d.adjust_collection(id, removed);
+        }
+    }
+    fn collection_for_each_tick(&mut self, d: &mut Driver) -> Exec<Flow> {
+        let Some(args) = self.collection_callback_args(d.source, d.index)? else {
+            return Ok(Flow::Return(d.output.tagged(d.label)));
+        };
+        d.index += 1;
+        self.request_callback(d, args)
     }
     fn request_callback(&mut self, d: &mut Driver, args: Value) -> Exec<Flow> {
         d.waiting = true;
@@ -307,6 +336,9 @@ impl Vm {
                 }
                 _ => {}
             }
+        }
+        if matches!(d.name, "Map.forEach" | "Set.forEach") {
+            return self.collection_for_each_tick(d);
         }
         if d.index >= d.end {
             let result = match d.name {

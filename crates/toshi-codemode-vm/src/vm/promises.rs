@@ -14,6 +14,9 @@ pub(crate) struct Promise {
     pub(super) result: Option<Reply>,
     pub(super) observed: bool,
     resolving: bool,
+    // Active resolver-pair token and provenance for thenable assimilation.
+    token: u32,
+    pair_label: Label,
     pub(super) host: Option<CallId>,
     // A chain or aggregate keeps links to its dependencies until settlement
     // so shutdown can distinguish awaited calls from floating mutations.
@@ -26,6 +29,28 @@ pub(super) struct Group {
     values: Value,
     remaining: usize,
     method: &'static str,
+}
+
+fn callable(v: Value) -> bool {
+    matches!(v.kind, Kind::Function(_) | Kind::Native(_))
+}
+fn object_like(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Array(_)
+            | Kind::Object(_)
+            | Kind::Function(_)
+            | Kind::Promise(_)
+            | Kind::Host(_)
+            | Kind::Map(_)
+            | Kind::Set(_)
+            | Kind::RegExp(_)
+            | Kind::Date(_)
+            | Kind::Url(_)
+            | Kind::UrlSearchParams(_)
+            | Kind::Uint8Array(_)
+            | Kind::Native(_)
+    )
 }
 
 impl Promise {
@@ -164,11 +189,20 @@ impl Vm {
         }
     }
     // Resolving with another pending promise also consumes the resolver pair.
-    pub(super) fn resolve_once(&mut self, id: Id, reply: Reply) -> Exec {
-        if self.state_of(id)?.resolving {
+    // A token distinguishes nested thenable jobs that adopt the same promise.
+    pub(super) fn resolve_once(&mut self, id: Id, token: u32, reply: Reply) -> Exec {
+        let state = self.state_of(id)?;
+        if state.resolving || state.token != token {
             return Ok(());
         }
+        let label = state.pair_label;
         self.state_mut(id)?.resolving = true;
+        let value = reply.value.tagged(label);
+        let reply = if reply.rejected {
+            Reply::err(value)
+        } else {
+            Reply::ok(value)
+        };
         self.resolve(id, reply)
     }
 
@@ -176,22 +210,82 @@ impl Vm {
         if self.state_of(id)?.result.is_some() {
             return Ok(());
         }
-        if !reply.rejected
-            && let Kind::Promise(source) = reply.value.kind
-        {
-            if source != id {
-                self.link(id, source)?;
-                return self.subscribe(source, Action::Forward(id, None));
+        if !reply.rejected {
+            match reply.value.kind {
+                Kind::Promise(source) => {
+                    if source == id {
+                        let label = self.state_of(id)?.pair_label.join(reply.value.label);
+                        let err = self.make_error(
+                            None,
+                            "TypeError",
+                            Value::new(Kind::Static("promise cannot resolve to itself")),
+                        )?;
+                        reply = Reply::err(err.tagged(label));
+                    } else {
+                        self.link(id, source)?;
+                        return self.subscribe(source, Action::Forward(id, None));
+                    }
+                }
+                kind if object_like(kind) => {
+                    match self.get(reply.value, Value::new(Kind::Static("then"))) {
+                        Ok(then) => {
+                            if callable(then) {
+                                let label = self
+                                    .state_of(id)?
+                                    .pair_label
+                                    .join(self.heap.label(reply.value)?)
+                                    .join(self.heap.label(then)?);
+                                let token = self.begin_thenable(id, label)?;
+                                let action = Action::Thenable {
+                                    out: id,
+                                    value: reply.value,
+                                    then,
+                                    token,
+                                };
+                                return self.enqueue(
+                                    Reaction { source: id, action },
+                                    Reply::ok(Value::UNDEFINED),
+                                );
+                            }
+                        }
+                        Err(VmError::Exception {
+                            kind,
+                            message,
+                            label,
+                        }) => {
+                            reply = Reply::err(self.exception_reason(kind, message, label)?);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => {}
             }
-            let err = self.make_error(
-                None,
-                "TypeError",
-                Value::new(Kind::Static("promise cannot resolve to itself")),
-            )?;
-            reply = Reply::err(err);
         }
         self.prepare_settlement(id, reply)?;
         self.commit_settlement(id, reply)
+    }
+    fn begin_thenable(&mut self, id: Id, label: Label) -> Exec<u32> {
+        let state = self.state_mut(id)?;
+        state.token = state.token.wrapping_add(1);
+        state.resolving = false;
+        state.pair_label = label;
+        Ok(state.token)
+    }
+    fn exception_reason(
+        &mut self,
+        kind: &'static str,
+        message: std::borrow::Cow<'static, str>,
+        label: Label,
+    ) -> Exec<Value> {
+        let msg = match message {
+            std::borrow::Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
+            std::borrow::Cow::Owned(s) => {
+                self.fuel.consume(s.len() as u64)?;
+                self.bytes.try_alloc(s.capacity())?;
+                Value::new(Kind::Text(self.alloc(Cell::Text(s))?)).tagged(label)
+            }
+        };
+        self.make_error(None, kind, msg).map(|v| v.tagged(label))
     }
 
     // Pay for every queue update before publishing the result. A host call
@@ -249,6 +343,51 @@ impl Vm {
         self.resolve(id, Reply::ok(v))?;
         Ok(id)
     }
+    pub(super) fn run_thenable(
+        &mut self,
+        chunk: &Chunk,
+        out: Id,
+        value: Value,
+        then: Value,
+        token: u32,
+    ) -> Exec {
+        let label = self.state_of(out)?.pair_label;
+        self.frame = Frame {
+            executor: Some((out, token)),
+            base: self.stack.len(),
+            ..Default::default()
+        };
+        self.heap.tasks.idle = false;
+        let args = self.array()?;
+        self.append(
+            args,
+            Value::new(Kind::Native(Native::PromiseResolve(out, token))).tagged(label),
+        )?;
+        self.append(
+            args,
+            Value::new(Kind::Native(Native::PromiseReject(out, token))).tagged(label),
+        )?;
+        self.push(value)?;
+        self.push(then)?;
+        self.push(args)?;
+        if let Err(e) = self.call(chunk) {
+            if let VmError::Exception {
+                kind,
+                message,
+                label,
+            } = e
+            {
+                let reason = self.exception_value(chunk, kind, message, label)?;
+                self.stack.truncate(self.frame.base);
+                self.frame = Frame::default();
+                self.heap.tasks.idle = true;
+                self.resolve_once(out, token, Reply::err(reason))?;
+            } else {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn promise_call(
         &mut self,
         chunk: &Chunk,
@@ -267,8 +406,16 @@ impl Vm {
             "withResolvers" => {
                 let obj = self.object()?;
                 self.set(obj, Value::new(Kind::Static("promise")), Value::new(Kind::Promise(out)))?;
-                self.set(obj, Value::new(Kind::Static("resolve")), Value::new(Kind::Native(Native::PromiseResolve(out))))?;
-                self.set(obj, Value::new(Kind::Static("reject")), Value::new(Kind::Native(Native::PromiseReject(out))))?;
+                self.set(
+                    obj,
+                    Value::new(Kind::Static("resolve")),
+                    Value::new(Kind::Native(Native::PromiseResolve(out, 0))),
+                )?;
+                self.set(
+                    obj,
+                    Value::new(Kind::Static("reject")),
+                    Value::new(Kind::Native(Native::PromiseReject(out, 0))),
+                )?;
                 return Ok(obj);
             }
             "reject" => self.resolve(out, Reply::err(first))?,

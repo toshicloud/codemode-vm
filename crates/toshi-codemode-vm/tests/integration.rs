@@ -522,6 +522,8 @@ mod arrays;
 mod callbacks;
 #[path = "integration/collections.rs"]
 mod collections;
+#[path = "integration/thenables_and_collections.rs"]
+mod thenables_and_collections;
 #[path = "integration/ifc.rs"]
 mod ifc;
 #[path = "integration/json.rs"]
