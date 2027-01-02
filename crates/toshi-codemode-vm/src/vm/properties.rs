@@ -463,12 +463,9 @@ impl Vm {
                 if let Some(i) = index(name) {
                     let byte = self.coerce_uint8(value)?;
                     let provenance = self.heap.label(value)?.join(key.label).join(obj.label);
-                    let Cell::Bytes { data, label } = self.heap.get_mut(id)? else {
-                        return Err(invalid());
-                    };
-                    if let Some(slot) = data.get_mut(i) {
+                    if let Some(slot) = self.typed_array_bytes_mut(id)?.get_mut(i) {
                         *slot = byte;
-                        *label = label.join(provenance);
+                        self.heap.join_label(id, provenance)?;
                     }
                 }
                 Ok(())

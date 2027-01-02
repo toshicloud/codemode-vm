@@ -64,6 +64,11 @@ pub(crate) enum Cell {
         data: Vec<u8>,
         label: Label,
     },
+    // Absolute range into a Bytes cell, never into another view.
+    ByteView {
+        root: Id,
+        range: std::ops::Range<usize>,
+    },
     Shared(std::sync::Arc<str>),
     Host(std::sync::Arc<dyn crate::HostObject>),
     Promise(Box<crate::vm::promises::Promise>),
@@ -111,6 +116,7 @@ impl Cell {
     // Return a pair of edges at a time so tracing never borrows across mark().
     fn edges(&self, index: usize) -> Option<[Option<Id>; 2]> {
         match self {
+            Self::ByteView { root, .. } if index == 0 => Some([Some(*root), None]),
             Self::Promise(p) => p.edges(index),
             Self::Match(m) if index == 0 => Some([m.index.id(), m.input.id()]),
             Self::Match(m) if index == 1 => Some([m.groups.id(), None]),
@@ -224,8 +230,16 @@ impl Arena {
             .ok_or_else(invalid)?
             .null_prototype)
     }
+    // Writes through any byte view update the backing buffer's provenance.
+    fn label_slot(&self, id: Id) -> Result<usize> {
+        Ok(match self.get(id)? {
+            Cell::ByteView { root, .. } => *root as usize,
+            _ => id as usize,
+        })
+    }
     pub fn join_label(&mut self, id: Id, label: Label) -> Result<()> {
-        let slot = self.slots.get_mut(id as usize).ok_or_else(invalid)?;
+        let index = self.label_slot(id)?;
+        let slot = self.slots.get_mut(index).ok_or_else(invalid)?;
         let current = match &mut slot.cell {
             Cell::Bytes { label, .. } => label,
             _ => &mut slot.aggregate,
@@ -237,7 +251,7 @@ impl Arena {
         let Some(id) = value.id() else {
             return Ok(value.label);
         };
-        let slot = self.slots.get(id as usize).ok_or_else(invalid)?;
+        let slot = self.slots.get(self.label_slot(id)?).ok_or_else(invalid)?;
         let stored = match &slot.cell {
             Cell::Bytes { label, .. } => *label,
             _ => slot.aggregate,
