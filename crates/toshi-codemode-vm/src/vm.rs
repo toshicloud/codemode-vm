@@ -25,6 +25,7 @@ mod date;
 mod encoding;
 mod import;
 pub(crate) mod index;
+pub(crate) mod iterators;
 mod json;
 mod matching;
 mod numeric;
@@ -74,6 +75,10 @@ pub struct VmConfig {
     pub rng_seed: u64,
     pub clock_ms: Option<fn() -> f64>,
     pub compile: CompileOptions,
+    /// Maximum compiled programs retained by a [`BaseImage`] compile cache (0 disables).
+    pub compile_cache_entries: usize,
+    /// Maximum cached source bytes retained by a [`BaseImage`] compile cache (0 disables).
+    pub compile_cache_bytes: usize,
     /// Retain the reply journal needed to snapshot suspended runs (effective when the `snapshots` feature is enabled).
     pub record_snapshots: bool,
     /// Enable isolated indirect `eval()` for trusted local expressions
@@ -95,6 +100,8 @@ impl Default for VmConfig {
             rng_seed: 0x544f_5348_495f_564d,
             clock_ms: None,
             compile: CompileOptions::default(),
+            compile_cache_entries: crate::compiler::DEFAULT_COMPILE_CACHE_ENTRIES,
+            compile_cache_bytes: crate::compiler::DEFAULT_COMPILE_CACHE_BYTES,
             record_snapshots: true,
             allow_eval: false,
         }
@@ -301,8 +308,8 @@ impl Vm {
             let slice = self
                 .fuel
                 .check_time()
-                .and_then(|_| self.prepare(&mut program.chunk))
-                .and_then(|_| self.run_slice(&mut program.chunk))
+                .and_then(|_| self.prepare(&mut program))
+                .and_then(|_| self.run_slice(&mut program))
                 .and_then(|step| self.fuel.check_time().map(|()| step));
             self.fuel.end_slice();
             match slice {
@@ -321,7 +328,7 @@ impl Vm {
         result
     }
 
-    fn run_slice(&mut self, chunk: &mut Chunk) -> Exec<StepResult> {
+    fn run_slice(&mut self, program: &mut Program) -> Exec<StepResult> {
         self.fuel.check_time()?;
         let start = self.fuel.consumed();
         loop {
@@ -331,15 +338,15 @@ impl Vm {
             }
             #[cfg(feature = "indirect-eval")]
             if let Some(source) = self.session.eval.take() {
-                match self.indirect(chunk, source) {
+                match self.indirect(program.chunk_mut(), source) {
                     Ok(()) => continue,
                     Err(VmError::Exception {
                         kind,
                         message,
                         label,
                     }) => {
-                        let v = self.exception_value(chunk, kind, message, label)?;
-                        if let Some(r) = self.unwind(chunk, Flow::Throw(v))? {
+                        let v = self.exception_value(&program.chunk, kind, message, label)?;
+                        if let Some(r) = self.unwind(&program.chunk, Flow::Throw(v))? {
                             return Ok(r);
                         }
                         continue;
@@ -348,7 +355,7 @@ impl Vm {
                 }
             }
             if self.heap.tasks.idle {
-                if let Some(result) = self.schedule(chunk)? {
+                if let Some(result) = self.schedule(&program.chunk)? {
                     return Ok(result);
                 }
                 if self.fuel.consumed() - start >= SLICE {
@@ -369,25 +376,25 @@ impl Vm {
             let op = if self.frame.driver.is_some() {
                 Op::Tick
             } else {
-                let op = *chunk.code.get(self.frame.pc as usize).ok_or_else(invalid)?;
+                let op = *program.chunk.code.get(self.frame.pc as usize).ok_or_else(invalid)?;
                 self.frame.pc = self.frame.pc.checked_add(1).ok_or_else(invalid)?;
                 op
             };
-            self.ensure_bytes(chunk, op)?;
-            let flow = match self.execute(chunk, op) {
+            self.ensure_bytes(&program.chunk, op)?;
+            let flow = match self.execute(&program.chunk, op) {
                 Ok(flow) => flow,
                 Err(VmError::Exception {
                     kind,
                     message,
                     label,
                 }) => {
-                    let value = self.exception_value(chunk, kind, message, label)?;
+                    let value = self.exception_value(&program.chunk, kind, message, label)?;
                     Flow::Throw(value)
                 }
                 Err(e) => return Err(e),
             };
             if !matches!(flow, Flow::Normal)
-                && let Some(result) = self.unwind(chunk, flow)?
+                && let Some(result) = self.unwind(&program.chunk, flow)?
             {
                 return Ok(result);
             }
@@ -667,6 +674,11 @@ impl Vm {
             }
             Spread => {
                 let v = self.pop()?;
+                if matches!(v.kind, Kind::Iterator(_)) {
+                    let target = self.pop()?;
+                    self.start_iter_spread(v, target)?;
+                    return Ok(Flow::Normal);
+                }
                 let id = self.iterable(v)?;
                 self.extend(self.top()?, id, 0)?;
             }
@@ -684,6 +696,10 @@ impl Vm {
             }
             Iterable => {
                 let v = self.pop()?;
+                if matches!(v.kind, Kind::Iterator(_)) {
+                    self.start_iter_iterable(v)?;
+                    return Ok(Flow::Normal);
+                }
                 let id = self.iterable(v)?;
                 self.push(Value::new(Kind::Array(id)).tagged(v.label))?;
             }

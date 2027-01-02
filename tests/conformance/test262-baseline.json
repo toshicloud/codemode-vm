@@ -1,11 +1,11 @@
 {
-  "failed": 10162,
+  "failed": 10762,
   "failure_kinds": {
     "missing_harness": 633,
-    "unsupported_construct": 662,
-    "vm_semantic_gap": 8867
+    "unsupported_construct": 1056,
+    "vm_semantic_gap": 9073
   },
-  "passed": 5874,
+  "passed": 5897,
   "passed_tests": [
     "built-ins/Array/15.4.5-1.js",
     "built-ins/Array/S15.4.1_A1.3_T1.js",
@@ -763,6 +763,29 @@
     "built-ins/Error/prototype/toString/15.11.4.4-9-1.js",
     "built-ins/Error/prototype/toString/S15.11.4.4_A2.js",
     "built-ins/Error/prototype/toString/tostring-message-throws-toprimitive.js",
+    "built-ins/Iterator/concat/is-function.js",
+    "built-ins/Iterator/concat/many-arguments.js",
+    "built-ins/Iterator/concat/single-argument.js",
+    "built-ins/Iterator/concat/zero-arguments.js",
+    "built-ins/Iterator/constructor.js",
+    "built-ins/Iterator/from/is-function.js",
+    "built-ins/Iterator/prototype/every/this-non-callable-next.js",
+    "built-ins/Iterator/prototype/find/this-non-callable-next.js",
+    "built-ins/Iterator/prototype/forEach/this-non-callable-next.js",
+    "built-ins/Iterator/prototype/includes/basic-match-and-miss.js",
+    "built-ins/Iterator/prototype/includes/samevaluezero-nan.js",
+    "built-ins/Iterator/prototype/includes/samevaluezero-zeroes.js",
+    "built-ins/Iterator/prototype/includes/skipped-elements-default.js",
+    "built-ins/Iterator/prototype/includes/skipped-elements-positive-integral.js",
+    "built-ins/Iterator/prototype/includes/skipped-elements-zero-and-negative-zero.js",
+    "built-ins/Iterator/prototype/includes/this-non-callable-next.js",
+    "built-ins/Iterator/prototype/join/contents-nullish.js",
+    "built-ins/Iterator/prototype/join/results-empty-separator.js",
+    "built-ins/Iterator/prototype/join/results-no-separator.js",
+    "built-ins/Iterator/prototype/join/results-nonempty-separator.js",
+    "built-ins/Iterator/prototype/reduce/this-non-callable-next.js",
+    "built-ins/Iterator/prototype/some/this-non-callable-next.js",
+    "built-ins/Iterator/prototype/toArray/this-non-callable-next.js",
     "built-ins/JSON/15.12-0-1.js",
     "built-ins/JSON/15.12-0-2.js",
     "built-ins/JSON/15.12-0-3.js",
@@ -5886,6 +5909,7 @@
     "built-ins/Array": 644,
     "built-ins/Date": 101,
     "built-ins/Error": 11,
+    "built-ins/Iterator": 23,
     "built-ins/JSON": 68,
     "built-ins/Map": 60,
     "built-ins/Math": 152,
@@ -5976,6 +6000,6 @@
     "language/statements/variable": 101,
     "language/statements/while": 25
   },
-  "selected": 16036,
-  "skipped": 3960
+  "selected": 16659,
+  "skipped": 4060
 }

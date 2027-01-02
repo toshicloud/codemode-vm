@@ -34,7 +34,10 @@ mod value;
 pub mod vm;
 
 pub use budget::{ByteBudget, FuelBudget};
-pub use compiler::{CompileOptions, Program, compile_script};
+pub use compiler::{
+    CompileOptions, DEFAULT_COMPILE_CACHE_BYTES, DEFAULT_COMPILE_CACHE_ENTRIES, Program,
+    compile_script,
+};
 pub use error::{CompileError, RuntimeError, VmError};
 pub use host::{
     BlobHandle, DiffResult, FileView, HostObject, Label, LabeledValue, SearchHit, SearchHits, Value,

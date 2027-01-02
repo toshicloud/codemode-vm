@@ -335,6 +335,15 @@ impl Vm {
     }
 
     pub(super) fn array_from(&mut self, src: Value) -> Exec<Value> {
+        if matches!(src.kind, Kind::Iterator(_)) {
+            return match self.drain_iterator_sync(src)? {
+                Some(arr) => Ok(arr.tagged(src.label)),
+                None => Err(exception(
+                    "TypeError",
+                    "iterator requires callback support here",
+                )),
+            };
+        }
         if matches!(src.kind, Kind::Map(_) | Kind::Set(_)) {
             return Ok(Value::new(Kind::Array(self.collection_items(src)?)).tagged(src.label));
         }

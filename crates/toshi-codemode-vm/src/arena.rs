@@ -59,6 +59,7 @@ pub(crate) enum Cell {
     Shared(std::sync::Arc<str>),
     Host(std::sync::Arc<dyn crate::HostObject>),
     Promise(Box<crate::vm::promises::Promise>),
+    Iterator(Box<crate::vm::iterators::IteratorData>),
     Array(Vec<Value>),
     Match(Box<MatchData>),
     Object(Vec<(Value, Value)>, Option<Box<ErrorTag>>),
@@ -96,6 +97,7 @@ impl Cell {
             Self::Text(s) => s.capacity(),
             Self::Bytes { data, .. } => data.capacity(),
             Self::Promise(p) => size_of::<crate::vm::promises::Promise>() + p.bytes(),
+            Self::Iterator(it) => size_of::<crate::vm::iterators::IteratorData>() + it.bytes(),
             _ => 0,
         }
     }
@@ -103,6 +105,7 @@ impl Cell {
     fn edges(&self, index: usize) -> Option<[Option<Id>; 2]> {
         match self {
             Self::Promise(p) => p.edges(index),
+            Self::Iterator(it) => it.edges(index),
             Self::Match(m) if index == 0 => Some([m.index.id(), m.input.id()]),
             Self::Match(m) if index == 1 => Some([m.groups.id(), None]),
             Self::Match(m) => Some([m.items.get(index - 2)?.id(), None]),

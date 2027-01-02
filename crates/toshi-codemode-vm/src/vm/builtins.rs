@@ -103,6 +103,9 @@ impl Vm {
                 self.typed_array_get(obj, key)
             }
             Kind::RegExp(_) => self.matching_get(obj, key),
+            Kind::Native(Native::Builtin("Iterator")) | Kind::Iterator(_) => {
+                self.iterators_get(obj, key)
+            }
             Kind::Native(Native::String) => self.strings_get(obj, key),
             Kind::Text(_) | Kind::Static(_) => {
                 if let Some(v) = self.strings_get(obj, key)? {
@@ -154,6 +157,7 @@ impl Vm {
                 }
             }
             Some("Array") => self.arrays_call(method, receiver, args),
+            Some("Iterator") => self.iterators_call(method, receiver, args),
             Some("Map" | "Set") => self.collections_call(method, receiver, args),
             Some("Date") => self.date_call(method, receiver, args),
             Some("URL" | "URLSearchParams") => self.url_call(method, receiver, args),

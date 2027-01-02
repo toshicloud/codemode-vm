@@ -30,6 +30,7 @@ impl Vm {
             Kind::Url(_) => "[object URL]",
             Kind::UrlSearchParams(_) => "[object URLSearchParams]",
             Kind::Uint8Array(_) => "[object Uint8Array]",
+            Kind::Iterator(_) => "[object Iterator]",
             Kind::Native(Native::Builtin("Math")) => "[object Math]",
             Kind::Native(Native::Builtin("JSON")) => "[object JSON]",
             Kind::Native(Native::Builtin("Reflect")) => "[object Reflect]",

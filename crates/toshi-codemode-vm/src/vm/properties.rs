@@ -27,6 +27,7 @@ pub(super) const GLOBAL_NAMES: &[&str] = &[
     "RegExp",
     "Map",
     "Set",
+    "Iterator",
     "Date",
     "URL",
     "URLSearchParams",
@@ -79,6 +80,7 @@ impl Vm {
             "RegExp" => Builtin("RegExp"),
             "Map" => Builtin("Map"),
             "Set" => Builtin("Set"),
+            "Iterator" => Builtin("Iterator"),
             "Date" => Builtin("Date"),
             "URL" => Builtin("URL"),
             "URLSearchParams" => Builtin("URLSearchParams"),
@@ -162,6 +164,15 @@ impl Vm {
         Ok(())
     }
     pub(super) fn iterable(&mut self, v: Value) -> Exec<Id> {
+        if matches!(v.kind, Kind::Iterator(_)) {
+            let Some(arr) = self.drain_iterator_sync(v)? else {
+                return Err(exception(
+                    "TypeError",
+                    "iterator requires callback support here",
+                ));
+            };
+            return arr.id().ok_or_else(invalid);
+        }
         if matches!(v.kind, Kind::Host(_)) {
             return self.host_iterable(v);
         }
@@ -242,6 +253,7 @@ impl Vm {
             Kind::Host(_)
             | Kind::RegExp(_)
             | Kind::Promise(_)
+            | Kind::Iterator(_)
             | Kind::Set(_)
             | Kind::Map(_)
             | Kind::Date(_)
@@ -660,7 +672,15 @@ impl Vm {
             #[cfg(feature = "indirect-eval")]
             Native::Eval => Err(exception("TypeError", "invalid eval context")),
             Native::Builtin(name) => self.builtin_call(name, receiver, args),
-            Native::PromiseMethod(method) => self.promise_call(chunk, method, receiver, args),
+            Native::PromiseMethod(method) => {
+                if matches!(method, "all" | "allSettled" | "race" | "any")
+                    && matches!(first.kind, Kind::Iterator(_))
+                {
+                    self.start_iter_promise_aggregate(method, first)?;
+                    return Ok(Value::UNDEFINED);
+                }
+                self.promise_call(chunk, method, receiver, args)
+            }
             Native::PromiseResolve(id, token) => {
                 self.resolve_once(id, token, Reply::ok(first))?;
                 Ok(Value::UNDEFINED)

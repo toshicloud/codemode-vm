@@ -50,6 +50,7 @@ pub(crate) enum Kind {
     Url(Id),
     UrlSearchParams(Id),
     Uint8Array(Id),
+    Iterator(Id),
     Native(Native),
 }
 
@@ -77,6 +78,7 @@ impl Value {
     pub fn id(self) -> Option<Id> {
         match self.kind {
             Kind::Host(i)
+            | Kind::Iterator(i)
             | Kind::Map(i)
             | Kind::Set(i)
             | Kind::RegExp(i)

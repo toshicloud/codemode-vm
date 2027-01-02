@@ -142,6 +142,20 @@ fn end_to_end(c: &mut Criterion) {
     c.bench_function("compile_and_spawn", |b| {
         b.iter(|| performance::compile_and_spawn(&image, black_box(performance::AGENT_SCRIPT)))
     });
+    c.bench_function("compile_cached_and_spawn", |b| {
+        b.iter(|| {
+            let program = image
+                .compile_cached(black_box(performance::AGENT_SCRIPT))
+                .expect("fixed script");
+            let mut vm = image.spawn();
+            vm.load(program);
+            let StepResult::Completed(out) = vm.step().expect("fixed script") else {
+                panic!("fixture must complete in one default slice");
+            };
+            assert_eq!(out.value, 42);
+            out
+        })
+    });
 }
 
 criterion_group!(benches, runtime, file_view, workloads, end_to_end);

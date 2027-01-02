@@ -2,23 +2,53 @@
 //! One tick can request one callback, consume its result, or return.
 //! This also permits nested native algorithms and async mapper functions.
 use super::*;
+use super::iterators::IterDriver;
 
 #[derive(Debug)]
 pub(super) struct Driver {
-    name: &'static str,
-    source: Value,
-    output: Value,
-    callback: Value,
-    this: Value,
-    index: usize,
+    pub(super) name: &'static str,
+    pub(super) source: Value,
+    pub(super) output: Value,
+    pub(super) callback: Value,
+    pub(super) this: Value,
+    pub(super) index: usize,
     end: usize,
-    current: Value,
+    pub(super) current: Value,
     // Preserve the decisions made by earlier callbacks, including a final
     // miss or an empty filtered result, across suspension and short circuits.
-    label: Label,
-    waiting: bool,
-    plan: Value,
+    pub(super) label: Label,
+    pub(super) waiting: bool,
+    pub(super) plan: Value,
     merge: Merge,
+    pub(super) iter: Option<IterDriver>,
+}
+
+impl Driver {
+    pub(super) fn for_iterator(
+        name: &'static str,
+        source: Value,
+        output: Value,
+        callback: Value,
+        this: Value,
+        label: Label,
+        iter: IterDriver,
+    ) -> Self {
+        Self {
+            name,
+            source,
+            output,
+            callback,
+            this,
+            index: 0,
+            end: 0,
+            current: Value::UNDEFINED,
+            label,
+            waiting: false,
+            plan: Value::UNDEFINED,
+            merge: Merge::default(),
+            iter: Some(iter),
+        }
+    }
 }
 #[derive(Debug, Default)]
 struct Merge {
@@ -50,6 +80,9 @@ impl Driver {
         ] {
             heap.mark(v.id())?;
         }
+        if let Some(iter) = &self.iter {
+            iter.trace(heap)?;
+        }
         Ok(())
     }
 }
@@ -74,6 +107,9 @@ impl Vm {
             argument(values, 2),
         );
         let argc = values.len();
+        if self.start_iterator_driver(method, receiver, a, b, c, argc)? {
+            return Ok(true);
+        }
         let second = match method {
             "String.replace" | "String.replaceAll" | "JSON.parse" | "JSON.stringify"
                 if callable(b) =>
@@ -117,6 +153,7 @@ impl Vm {
             waiting: false,
             plan: Value::UNDEFINED,
             merge: Merge::default(),
+            iter: None,
         };
         match method {
             "JSON.parse" | "JSON.stringify" => {
@@ -279,7 +316,7 @@ impl Vm {
     }
     pub(super) fn tick(&mut self, chunk: &Chunk) -> Exec<Flow> {
         let mut d = self.frame.driver.take().ok_or_else(invalid)?;
-        let flow = self.tick_driver(&mut d);
+        let flow = self.tick_driver(chunk, &mut d);
         let invoke = d.waiting;
         // Restore ownership even on errors. Unwind releases the charge once.
         self.frame.driver = Some(d);
@@ -289,13 +326,16 @@ impl Vm {
         }
         Ok(flow)
     }
-    fn tick_driver(&mut self, d: &mut Driver) -> Exec<Flow> {
+    fn tick_driver(&mut self, chunk: &Chunk, d: &mut Driver) -> Exec<Flow> {
         let answer = if d.waiting {
             d.waiting = false;
             Some(self.pop()?)
         } else {
             None
         };
+        if d.iter.is_some() {
+            return self.tick_iter_driver(chunk, d, answer);
+        }
         if d.name == "Map.getOrInsertComputed" {
             if let Some(result) = answer {
                 let label = d.label.join(self.heap.label(result)?);

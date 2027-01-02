@@ -556,3 +556,5 @@ mod diagnostics;
 mod diagnostics_and_ifc;
 #[path = "integration/policy.rs"]
 mod policy;
+#[path = "integration/iterators_and_cache.rs"]
+mod iterators_and_cache;
