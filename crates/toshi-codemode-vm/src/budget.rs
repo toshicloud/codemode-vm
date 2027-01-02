@@ -165,10 +165,18 @@ impl ByteBudget {
             .try_reserve_exact(extra)
             .map_err(|_| self.allocation_failed(bytes))
     }
+    #[inline(always)]
     pub(crate) fn push<T>(&mut self, values: &mut Vec<T>, value: T) -> Result<(), VmError> {
-        if values.len() == values.capacity() {
-            self.grow_vec(values, 1)?;
+        if values.len() < values.capacity() {
+            values.push(value);
+            return Ok(());
         }
+        self.grow_and_push(values, value)
+    }
+
+    #[cold]
+    fn grow_and_push<T>(&mut self, values: &mut Vec<T>, value: T) -> Result<(), VmError> {
+        self.grow_vec(values, 1)?;
         values.push(value);
         Ok(())
     }
@@ -270,6 +278,17 @@ impl FuelBudget {
     #[must_use]
     pub const fn remaining(&self) -> u64 {
         self.limit.saturating_sub(self.consumed)
+    }
+
+    // Leave the instruction that triggers a time check to consume(1): the
+    // clock must be checked *before* that instruction, even on exhaustion.
+    #[inline]
+    pub(crate) fn dispatch_budget(&self, slice_left: u64) -> u64 {
+        slice_left.min(self.remaining()).min(
+            self.next_check
+                .saturating_sub(self.consumed)
+                .saturating_sub(1),
+        )
     }
 
     /// Consumes `cost` fuel units, returning [`VmError::FuelExhausted`] when depleted.

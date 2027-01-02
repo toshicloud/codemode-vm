@@ -337,6 +337,7 @@ impl Vm {
         result
     }
 
+    #[inline(always)]
     fn push(&mut self, v: Value) -> Exec {
         self.bytes.push(&mut self.stack, v)
     }
@@ -386,6 +387,16 @@ impl Vm {
             ));
         }
         Ok(value)
+    }
+
+    #[inline]
+    fn branch(&self, test: Test, value: Value) -> Exec<bool> {
+        Ok(match test {
+            Test::Truthy => self.truthy(value)?,
+            Test::Falsy => !self.truthy(value)?,
+            Test::Present => !value.nullish(),
+            Test::Defined => value.kind != Kind::Undefined,
+        })
     }
 
     #[inline(always)]
@@ -466,7 +477,12 @@ impl Vm {
                 self.bytes.push(vars, value)?;
             }
             MissingBinding => return Err(exception("ReferenceError", "binding not found")),
-            GetLocal(slot) => {
+            GetLocal(slot)
+            | AddLocalI8(slot, ..)
+            | GetLocal2(slot, _)
+            | LessLocalJump(slot, ..)
+            | LessLocalConstJump(slot, ..)
+            | GetPropLocal(slot, _) => {
                 let value = *self
                     .stack
                     .get(self.frame.base + usize::from(slot))
@@ -685,12 +701,7 @@ impl Vm {
             Jump(to) => self.frame.pc = to,
             Branch(test, to) => {
                 let v = self.pop()?;
-                if match test {
-                    Test::Truthy => self.truthy(v)?,
-                    Test::Falsy => !self.truthy(v)?,
-                    Test::Present => !v.nullish(),
-                    Test::Defined => v.kind != Kind::Undefined,
-                } {
+                if self.branch(test, v)? {
                     self.frame.pc = to
                 }
             }

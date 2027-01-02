@@ -293,6 +293,11 @@ impl Vm {
             | Op::Read(..)
             | Op::Argument(_)
             | Op::GetLocal(_)
+            | Op::AddLocalI8(..)
+            | Op::GetLocal2(..)
+            | Op::LessLocalJump(..)
+            | Op::LessLocalConstJump(..)
+            | Op::GetPropLocal(..)
             | Op::SaveOldProp
             | Op::Dup => push,
             _ => return Ok(()),

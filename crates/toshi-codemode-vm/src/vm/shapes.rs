@@ -149,17 +149,32 @@ impl Vm {
     }
 
     #[inline]
+    pub(super) fn cached_slot(&self, site: PropSite, obj: Value) -> Option<(Id, usize)> {
+        let Kind::Object(id) = obj.kind else {
+            return None;
+        };
+        let ic = self.prop_ics[site.ic as usize];
+        let Cell::Object(_, _, shape) = self.heap.get(id).ok()? else {
+            return None;
+        };
+        (ic.shape != 0 && ic.shape == *shape).then_some((id, ic.slot as usize))
+    }
+
+    #[inline]
+    pub(super) fn cached_get(&self, site: PropSite, obj: Value) -> Option<Value> {
+        let (id, slot) = self.cached_slot(site, obj)?;
+        let Cell::Object(fields, _, _) = self.heap.get(id).ok()? else {
+            return None;
+        };
+        let &(key, value) = fields.get(slot)?;
+        Some(value.tagged(key.label).tagged(obj.label))
+    }
+
+    #[inline]
     pub(super) fn get_prop(&mut self, chunk: &Chunk, site: PropSite, obj: Value) -> Exec<Value> {
-        if let Kind::Object(id) = obj.kind {
-            let ic = self.prop_ics[site.ic as usize];
-            if let Cell::Object(fields, _, shape) = self.heap.get(id)?
-                && ic.shape != 0
-                && ic.shape == *shape
-            {
-                self.fuel.consume(1)?;
-                let &(key, value) = fields.get(ic.slot as usize).ok_or_else(invalid)?;
-                return Ok(value.tagged(key.label).tagged(obj.label));
-            }
+        if let Some(value) = self.cached_get(site, obj) {
+            self.fuel.consume(1)?;
+            return Ok(value);
         } else if matches!(
             obj.kind,
             Kind::Array(_) | Kind::Text(_) | Kind::Static(_) | Kind::Map(_) | Kind::Set(_)
@@ -193,18 +208,20 @@ impl Vm {
         obj: Value,
         value: Value,
     ) -> Exec {
-        if let Kind::Object(id) = obj.kind {
-            let ic = self.prop_ics[site.ic as usize];
-            if ic.shape != 0
-                && let Cell::Object(fields, _, shape) = self.heap.get_mut(id)?
-                && ic.shape == *shape
-            {
-                self.fuel.consume(1)?;
-                fields.get_mut(ic.slot as usize).ok_or_else(invalid)?.1 = value;
-                return self.heap.join_label(id, value.label);
-            }
+        if let Some(slot) = self.cached_slot(site, obj) {
+            self.fuel.consume(1)?;
+            return self.write_slot(slot, value);
         }
         self.set_prop_miss(chunk, site, obj, value)
+    }
+
+    #[inline]
+    pub(super) fn write_slot(&mut self, (id, slot): (Id, usize), value: Value) -> Exec {
+        let Cell::Object(fields, _, _) = self.heap.get_mut(id)? else {
+            return Err(invalid());
+        };
+        fields.get_mut(slot).ok_or_else(invalid)?.1 = value;
+        self.heap.join_label(id, value.label)
     }
 
     #[cold]
