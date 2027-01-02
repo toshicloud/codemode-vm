@@ -91,7 +91,7 @@ pub(super) fn keys(vm: &mut Vm, holder: Value, filter: Value) -> Exec<Value> {
     }
     keys.sort_unstable_by_key(|&(index, i, _)| (index, i));
     let id = vm.alloc(Cell::Array(ValueVec::default()))?;
-    let ordered = vm.heap.array_mut(id)?;
+    let mut ordered = vm.heap.array_mut(id)?;
     for &(_, _, key) in &keys {
         ordered.push(&mut vm.bytes, key)?;
     }

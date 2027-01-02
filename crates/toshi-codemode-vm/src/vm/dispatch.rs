@@ -1,15 +1,18 @@
 //! Slice dispatch and scheduling. Eval can link code between instructions.
 use super::*;
 
+impl Frame {
+    #[inline]
+    fn special(&self) -> bool {
+        self.executor.is_some() | self.callback.is_some() | self.driver.is_some()
+    }
+}
+
 impl Vm {
-    // Sample only at batch entry. Nothing in fast_op can change the active
-    // frame, schedule work, grow a buffer, allocate cells or call metered code.
+    // A batch can switch frames, but never into a special frame.
     #[inline]
     fn special_mode(&self) -> bool {
-        let special = self.heap.tasks.idle
-            | self.frame.executor.is_some()
-            | self.frame.callback.is_some()
-            | self.frame.driver.is_some();
+        let special = self.heap.tasks.idle | self.frame.special();
         #[cfg(feature = "indirect-eval")]
         let special = special | self.session.eval.is_some();
         special
@@ -19,6 +22,49 @@ impl Vm {
     fn local(&self, slot: u16) -> Option<RawValue> {
         let v = self.stack.get_raw(self.frame.base + usize::from(slot))?;
         (v != RawValue::UNINITIALIZED).then_some(v)
+    }
+
+    // Caller checks stack trust and budgets the two invoke charges. No
+    // mutation until we know this is a direct, synchronous stack call.
+    #[inline(never)]
+    pub(super) fn try_sync_call(&mut self, chunk: &Chunk, argc: u32, resume: u32) -> Option<u32> {
+        if self.frames.len() == self.frames.capacity()
+            || self.frames.len() >= self.config.max_call_depth
+            || !self.method_keys.is_empty()
+        {
+            return None;
+        }
+        let base = self.stack.len();
+        let start = base.checked_sub(argc as usize + 2)?;
+        let callee = self.stack.raw()[start + 1];
+        let Cell::Closure {
+            template,
+            env,
+            receiver,
+        } = *self.heap.get(callee.function()?).ok()?
+        else {
+            return None;
+        };
+        let f = chunk.functions.get(template as usize)?;
+        if f.asynchronous || (f.arrow && receiver.label != Label::TRUSTED_LOCAL) {
+            return None;
+        }
+        let frame = Frame {
+            pc: f.entry,
+            env,
+            args: Args::Stack(argc),
+            receiver: if f.arrow {
+                RawValue::encode(receiver.kind)
+            } else {
+                self.stack.raw()[start]
+            },
+            callee,
+            base,
+            ..Frame::default()
+        };
+        self.frame.pc = resume;
+        self.frames.push(std::mem::replace(&mut self.frame, frame));
+        Some(f.entry)
     }
 
     // None leaves the instruction untouched for ordinary dispatch, including
@@ -42,14 +88,14 @@ impl Vm {
             Locals(n) if room >= usize::from(n) && step_budget > u64::from(n) => {
                 cost += u64::from(n);
                 self.stack
-                    .batch_mut()
+                    .raw_mut_unchecked_trusted()
                     .resize(len + usize::from(n), RawValue::UNINITIALIZED);
             }
             ClearLocals(first, n) if step_budget > u64::from(n) => {
                 cost += u64::from(n);
                 let start = self.frame.base + usize::from(first);
                 self.stack
-                    .batch_mut()
+                    .raw_mut_unchecked_trusted()
                     .get_mut(start..start + usize::from(n))?
                     .fill(RawValue::UNINITIALIZED);
             }
@@ -60,7 +106,7 @@ impl Vm {
                 if step_budget < cost || room < 2 + usize::from(postfix) {
                     return None;
                 }
-                let raw = self.stack.batch_mut();
+                let raw = self.stack.raw_mut_unchecked_trusted();
                 let target = raw.get_mut(self.frame.base + usize::from(slot))?;
                 let old = *target;
                 let new = RawValue::number(number(old)? + f64::from(delta));
@@ -69,6 +115,34 @@ impl Vm {
                     raw.push(if postfix { old } else { new });
                 }
                 next = pc + steps;
+                // Consecutive discarded updates need no stack traffic. Stop
+                // before the first coercion, growth or instruction boundary.
+                while discard
+                    && let Some(&AddLocalI8(slot, delta, form, true)) =
+                        chunk.code.get(next as usize)
+                {
+                    let steps = form.steps(true);
+                    if cost + u64::from(steps) > step_budget
+                        || room < 2 + usize::from(matches!(form, Update::Postfix))
+                    {
+                        break;
+                    }
+                    let Some(target) = raw.get_mut(self.frame.base + usize::from(slot)) else {
+                        break;
+                    };
+                    let Some(x) = number(*target) else { break };
+                    *target = RawValue::number(x + f64::from(delta));
+                    next += steps;
+                    cost += u64::from(steps);
+                }
+            }
+            AddLocals(a, b) if step_budget >= 5 && room >= 2 => {
+                let x = number(self.local(a)?)?;
+                let y = number(self.local(b)?)?;
+                self.stack.raw_mut_unchecked_trusted()[self.frame.base + usize::from(a)] =
+                    RawValue::number(x + y);
+                next = pc + 5;
+                cost = 5;
             }
             LessLocalJump(slot, _, to) | LessLocalConstJump(slot, _, to)
                 if step_budget >= 4 && room >= 2 =>
@@ -89,14 +163,14 @@ impl Vm {
             }
             GetLocal2(a, b) if step_budget >= 2 && room >= 2 => {
                 let (a, b) = (self.local(a)?, self.local(b)?);
-                let raw = self.stack.batch_mut();
+                let raw = self.stack.raw_mut_unchecked_trusted();
                 raw.push(a);
                 raw.push(b);
                 next += 1;
                 cost = 2;
             }
             Get | Set => {
-                let raw = self.stack.batch_mut();
+                let raw = self.stack.raw_mut_unchecked_trusted();
                 let base = len.checked_sub(if matches!(op, Get) { 2 } else { 3 })?;
                 let id = raw[base].array()?;
                 let (i, extra) = arrays::numeric_index(number(raw[base + 1])?)?;
@@ -104,10 +178,10 @@ impl Vm {
                 if step_budget < cost {
                     return None;
                 }
-                let Cell::Array(items) = self.heap.get_mut(id).ok()? else {
-                    return None;
-                };
                 raw[base] = if matches!(op, Get) {
+                    let Cell::Array(items) = self.heap.get(id).ok()? else {
+                        return None;
+                    };
                     let value = *items.raw_only()?.get(i)?;
                     if value == RawValue::HOLE {
                         return None;
@@ -115,20 +189,20 @@ impl Vm {
                     value
                 } else {
                     let value = raw[base + 2];
-                    *items.trusted_mut()?.get_mut(i)? = value;
+                    self.heap.set_array_raw(id, i, value)?;
                     value
                 };
                 raw.truncate(base + 1);
             }
             GetPropLocal(slot, site) if step_budget >= 3 && room > 0 => {
                 let v = self.cached_raw(site, self.local(slot)?)?;
-                self.stack.batch_mut().push(v);
+                self.stack.raw_mut_unchecked_trusted().push(v);
                 next += 1;
                 cost = 3;
             }
             GetProp(site) if step_budget >= 2 => {
                 let v = self.cached_raw(site, *self.stack.raw().last()?)?;
-                *self.stack.batch_mut().last_mut()? = v;
+                *self.stack.raw_mut_unchecked_trusted().last_mut()? = v;
                 cost = 2;
             }
             GetMethodProp(site) if step_budget >= 2 && room > 0 => {
@@ -136,14 +210,14 @@ impl Vm {
                 if !matches!(v.kind(), Kind::Function(_) | Kind::Native(_)) {
                     return None;
                 }
-                self.stack.batch_mut().push(v);
+                self.stack.raw_mut_unchecked_trusted().push(v);
                 cost = 2;
             }
             SetProp(site) | DefineProp(site) if step_budget >= 2 && len >= 2 => {
                 let raw = self.stack.raw();
                 let value = raw[len - 1];
                 self.write_raw(site, raw[len - 2], value)?;
-                let raw = self.stack.batch_mut();
+                let raw = self.stack.raw_mut_unchecked_trusted();
                 if matches!(op, SetProp(_)) {
                     raw[len - 2] = value;
                 }
@@ -151,7 +225,7 @@ impl Vm {
                 cost = 2;
             }
             SetLocal(slot, store) => {
-                let raw = self.stack.batch_mut();
+                let raw = self.stack.raw_mut_unchecked_trusted();
                 let v = *raw.last()?;
                 let target = raw.get_mut(self.frame.base + usize::from(slot))?;
                 match store {
@@ -166,14 +240,21 @@ impl Vm {
             Read(hops, slot) if room > 0 && step_budget > u64::from(hops) => {
                 let mut id = self.frame.env?;
                 for _ in 0..hops {
-                    id = self.heap.env(id).ok()?.0?;
+                    id = self.heap.env_parent(id).ok()??;
                 }
-                let (_, vars) = self.heap.env(id).ok()?;
-                let v = *vars.raw_only()?.get(usize::from(slot))?;
+                let v = match self.heap.get(id).ok()? {
+                    Cell::Env1 { value, label, .. }
+                        if slot == 0 && *label == Label::TRUSTED_LOCAL =>
+                    {
+                        *value
+                    }
+                    Cell::Env { vars, .. } => *vars.raw_only()?.get(usize::from(slot))?,
+                    _ => return None,
+                };
                 if v == RawValue::UNINITIALIZED {
                     return None;
                 }
-                self.stack.batch_mut().push(v);
+                self.stack.raw_mut_unchecked_trusted().push(v);
                 cost += u64::from(hops);
             }
             Write(hops, slot, store) if step_budget > u64::from(hops) => {
@@ -182,14 +263,19 @@ impl Vm {
                 }
                 let mut id = self.frame.env?;
                 for _ in 0..hops {
-                    id = self.heap.env(id).ok()?.0?;
+                    id = self.heap.env_parent(id).ok()??;
                 }
-                let raw = self.stack.batch_mut();
+                let raw = self.stack.raw_mut_unchecked_trusted();
                 let v = *raw.last()?;
-                let Cell::Env { vars, .. } = self.heap.get_mut(id).ok()? else {
-                    return None;
+                let target = match self.heap.get_mut(id).ok()? {
+                    Cell::Env1 { value, label, .. }
+                        if slot == 0 && *label == Label::TRUSTED_LOCAL =>
+                    {
+                        value
+                    }
+                    Cell::Env { vars, .. } => vars.trusted_mut()?.get_mut(usize::from(slot))?,
+                    _ => return None,
                 };
-                let target = vars.trusted_mut()?.get_mut(usize::from(slot))?;
                 match store {
                     Store::Init => {
                         *target = v;
@@ -201,15 +287,42 @@ impl Vm {
                 cost += u64::from(hops);
             }
             Binary(op) if len >= 2 => {
-                let raw = self.stack.batch_mut();
+                let raw = self.stack.raw_mut_unchecked_trusted();
                 let x = number(raw[len - 2])?;
                 let y = number(raw[len - 1])?;
                 raw[len - 2] = RawValue::encode(Self::numeric_kind(op, x, y)?);
                 raw.pop();
             }
             Unary(op) => {
-                let v = self.stack.batch_mut().last_mut()?;
+                let v = self.stack.raw_mut_unchecked_trusted().last_mut()?;
                 *v = trusted(Self::numeric_unary(op, Value::new(v.kind()))?)?;
+            }
+            // Dispatch plus invoke entry and its first resolution step.
+            CallN(argc) if step_budget >= 3 && self.bytes.remaining() >= self.heap.slot_cost() => {
+                next = self.try_sync_call(chunk, argc.into(), next)?;
+                cost = 3;
+            }
+            // Dispatch plus one unwind step. Never resume a driver in this batch.
+            Return
+                if step_budget >= 2
+                    && matches!(self.frame.args, Args::Stack(_))
+                    && self.frame.output.is_none()
+                    && !self.frame.special()
+                    && self.method_keys.is_empty()
+                    && self
+                        .handlers
+                        .last()
+                        .is_none_or(|h| h.depth < self.frames.len())
+                    && !self.frames.last()?.special() =>
+            {
+                let raw = self.stack.raw_mut_unchecked_trusted();
+                let result = *raw.last()?;
+                let start = self.frame.start();
+                raw[start] = result;
+                raw.truncate(start + 1);
+                self.frame = self.frames.pop()?;
+                next = self.frame.pc;
+                cost = 2;
             }
             Jump(to) => next = to,
             Branch(test, to) => {
@@ -217,10 +330,10 @@ impl Vm {
                 if self.branch(test, v).ok()? {
                     next = to;
                 }
-                self.stack.batch_mut().pop();
+                self.stack.raw_mut_unchecked_trusted().pop();
             }
             Pop => {
-                self.stack.batch_mut().pop()?;
+                self.stack.raw_mut_unchecked_trusted().pop()?;
             }
             Swap if len >= 2 => self.stack.swap(len - 1, len - 2),
             _ if room == 0 => return None,
@@ -251,7 +364,7 @@ impl Vm {
                     },
                     _ => return None,
                 };
-                self.stack.batch_mut().push(value);
+                self.stack.raw_mut_unchecked_trusted().push(value);
             }
         }
         self.frame.pc = next;
@@ -335,7 +448,14 @@ impl Vm {
                     continue;
                 }
                 debug_assert!(self.frame.driver.is_some());
-                Op::Tick
+                // The first tick has already been charged. A collection can
+                // consume the rest of the slice, so don't batch across one.
+                let extra = if due || self.bytes.remaining() < self.heap.slot_cost() {
+                    0
+                } else {
+                    slice_left.saturating_sub(1)
+                };
+                Op::Tick(extra as u32)
             } else {
                 let op = *program
                     .chunk
@@ -407,6 +527,39 @@ mod tests {
         vm.stack.set(&mut vm.bytes, 7, Value::UNDEFINED)?;
         assert!(vm.stack.trusted_mut().is_some());
         assert_eq!(vm.bytes.used(), vm.stack.bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_array_traces_first_object_after_slow_and_raw_set() -> Exec {
+        for fast in [false, true] {
+            let mut vm = Vm::new(VmConfig::default());
+            let arr = vm.array()?;
+            vm.push(arr)?;
+            for i in 0..64 {
+                vm.append(arr, Value::number(i as f64))?;
+            }
+            vm.collect()?;
+            let obj = vm.object()?;
+            let key = Value::number(7.);
+            let chunk = Chunk {
+                code: vec![Op::Set],
+                ..Default::default()
+            };
+            vm.push(arr)?;
+            vm.push(key)?;
+            vm.push(obj)?;
+            if fast {
+                assert_eq!(vm.fast_op(&chunk, 3), Some(3));
+            } else {
+                vm.execute(&chunk, Op::Set)?;
+            }
+            vm.pop()?;
+            assert_eq!(vm.stack.len(), 1);
+            vm.collect()?;
+            assert_eq!(vm.get(arr, key)?.id(), obj.id());
+            assert!(matches!(vm.heap.get(obj.id().unwrap())?, Cell::Object(..)));
+        }
         Ok(())
     }
 
@@ -547,11 +700,11 @@ mod tests {
                  row.x+=2; sum+=row.x;
                  sum+=3; sum-=1; ++sum; sum--;
              }
-             return [sum++, --sum, sum+=1, sum];",
+             return [sum++, --sum, sum+=1, sum, sum+n];",
             &Default::default(),
         )?;
         let mut plain = program.clone();
-        let mut seen = [false; 5];
+        let mut seen = [false; 6];
         for op in &mut plain.chunk_mut().code {
             let (index, slot) = match *op {
                 Op::AddLocalI8(slot, ..) => (0, slot),
@@ -559,6 +712,7 @@ mod tests {
                 Op::LessLocalJump(slot, ..) => (2, slot),
                 Op::LessLocalConstJump(slot, ..) => (3, slot),
                 Op::GetPropLocal(slot, _) => (4, slot),
+                Op::AddLocals(slot, _) => (5, slot),
                 _ => continue,
             };
             seen[index] = true;

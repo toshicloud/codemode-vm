@@ -4,6 +4,54 @@ use crate::EffectClass;
 use crate::compile_script;
 use serde_json::json;
 
+#[test]
+fn captured_loop_initializer_and_lexical_receiver_survive_calls() -> Exec {
+    let source = r#"
+        const fns = [];
+        for (let i=0, init=()=>i; i<3; i++) {
+            i += 1;
+            fns.push(init, ()=>i);
+        }
+        let count = 0;
+        function read(f) { try { return f(); } finally { count++; } }
+        function make() { return () => this; }
+        const obj = { n: 9, f() { return this.n; } };
+        const arrow = make.call(secret);
+        const values = fns.map(read);
+        return [values, count, obj.f(), arrow()];
+    "#;
+    let mut vm = Vm::new(VmConfig::default());
+    vm.load(compile_script(source, &Default::default())?);
+    vm.set_global_json("secret", json!(42), Label::SECRET)?;
+    let StepResult::Completed(out) = drive(&mut vm)? else {
+        panic!("expected completion")
+    };
+    assert_eq!(out.value, json!([[0, 1, 0, 3], 4, 9, 42]));
+    assert_eq!(out.label, Label::SECRET);
+    Ok(())
+}
+
+#[test]
+fn single_capture_keeps_object_and_label_across_collection() -> Exec {
+    let mut vm = Vm::new(VmConfig::default());
+    let chunk = Chunk::default();
+    vm.execute(&chunk, Op::Capture(true))?;
+    vm.execute(&chunk, Op::Declare(false))?;
+    let value = vm.object()?.tagged(Label::SECRET);
+    vm.push(value)?;
+    vm.execute(&chunk, Op::Write(0, 0, Store::Init))?;
+    vm.collect()?;
+    vm.execute(&chunk, Op::Read(0, 0))?;
+    let result = vm.pop()?;
+    assert_eq!(result.label, Label::SECRET);
+    assert_eq!(result.id(), value.id());
+    assert!(matches!(
+        vm.heap.get(result.id().unwrap())?,
+        Cell::Object(..)
+    ));
+    Ok(())
+}
+
 fn label(i: usize) -> Label {
     [
         Label::TRUSTED_LOCAL,

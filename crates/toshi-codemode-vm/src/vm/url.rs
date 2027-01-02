@@ -613,7 +613,7 @@ impl Vm {
                     let slot = Value::new(Kind::Text(self.alloc(Cell::Text(part))?)).tagged(label);
                     self.heap.array_mut(uid)?.push(&mut self.bytes, slot)?;
                 }
-                let slots = self.heap.array_mut(uid)?;
+                let mut slots = self.heap.array_mut(uid)?;
                 slots.push(&mut self.bytes, Value::new(Kind::UrlSearchParams(pid)).tagged(label))?;
                 slots.push(&mut self.bytes, Value::new(Kind::Bool(u.has_auth)))?;
                 Ok(uval)

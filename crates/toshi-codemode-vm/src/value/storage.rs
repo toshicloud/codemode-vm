@@ -195,7 +195,8 @@ impl ValueVec {
     // Only the stack inside a batch entered through trusted_mut(). No
     // instruction in that loop may grow capacity or introduce a label.
     #[inline(always)]
-    pub fn batch_mut(&mut self) -> &mut Vec<RawValue> {
+    pub fn raw_mut_unchecked_trusted(&mut self) -> &mut Vec<RawValue> {
+        debug_assert!(self.raw_only().is_some());
         debug_assert!(self.aux.as_ref().is_none_or(|a| a.labels.is_empty()));
         &mut self.raw
     }

@@ -45,6 +45,11 @@ impl RawValue {
         (self.0 >> SHIFT == Self::tag(65, 0).0 >> SHIFT).then_some(self.0 as Id)
     }
 
+    #[inline]
+    pub fn function(self) -> Option<Id> {
+        (self.0 >> SHIFT == Self::tag(67, 0).0 >> SHIFT).then_some(self.0 as Id)
+    }
+
     const fn tag(tag: u64, payload: u32) -> Self {
         Self(NEG_QNAN_BASE | (tag << SHIFT) | payload as u64)
     }

@@ -64,6 +64,13 @@ fn fuse_locals(chunk: &mut Chunk) {
         };
         let slot = *slot;
         chunk.code[pc] = match tail {
+            [
+                GetLocal(rhs),
+                Binary(BinaryOperator::Addition),
+                SetLocal(dest, Store::Assign),
+                Pop,
+                ..,
+            ] if *dest == slot => AddLocals(slot, *rhs),
             [GetLocal(rhs), Binary(LessThan), Branch(Test::Falsy, to), ..] => {
                 LessLocalJump(slot, *rhs, *to)
             }
@@ -343,6 +350,7 @@ impl Compiler<'_> {
     ) -> Result<Scope> {
         let start = self.locals.next;
         let mut captures = 0u16;
+        let mut capture_pc = 0;
         if let Some(scope) = scope {
             for id in self.scopes.iter_bindings_in(scope) {
                 let flags = self.scopes.symbol_flags(id);
@@ -356,7 +364,8 @@ impl Compiler<'_> {
                     });
                 let binding = if self.captured(id, scope) {
                     if captures == 0 {
-                        self.emit(Op::Capture)?;
+                        capture_pc = self.chunk.code.len();
+                        self.emit(Op::Capture(false))?;
                         self.env_depth += 1;
                     }
                     self.emit(Op::Declare(initialized))?;
@@ -380,6 +389,9 @@ impl Compiler<'_> {
                 };
                 self.bindings[id.index()] = binding;
             }
+        }
+        if captures == 1 {
+            self.chunk.code[capture_pc] = Op::Capture(true);
         }
         self.locals.peak = self.locals.peak.max(self.locals.next);
         Ok(Scope {

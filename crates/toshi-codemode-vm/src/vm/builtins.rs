@@ -412,10 +412,7 @@ impl Vm {
                         continue;
                     };
                     let value = self.clone_value(v, memo, work)?;
-                    let Cell::Array(items) = self.heap.get_mut(dest)? else {
-                        return Err(invalid());
-                    };
-                    items.push(&mut self.bytes, value)?;
+                    self.heap.array_mut(dest)?.push(&mut self.bytes, value)?;
                 }
                 Cell::Object(fields, _) => {
                     let Some((k, v)) = fields.get(index) else {

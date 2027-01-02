@@ -86,12 +86,13 @@ pub(crate) enum Op {
     // Each replaces only the first GetLocal; the original tail remains
     // executable when the VM has to single-step through a boundary.
     AddLocalI8(u16, i8, Update, bool),
+    AddLocals(u16, u16),
     GetLocal2(u16, u16),
     LessLocalJump(u16, u16, u32),
     LessLocalConstJump(u16, u32, u32),
     GetPropLocal(u16, PropSite),
     SetLocal(u16, Store),
-    Capture,
+    Capture(bool),
     Exit,
     /// Copy the current lexical environment; update the loop's continue root when active.
     Fork(bool),
@@ -157,7 +158,7 @@ pub(crate) enum Op {
     Await,
     Construct,
     ConstructN(u16),
-    Tick,
+    Tick(u32),
     Constructor(Option<u32>),
 }
 

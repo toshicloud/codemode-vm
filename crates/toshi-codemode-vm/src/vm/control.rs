@@ -20,7 +20,7 @@ pub(super) struct Frame {
 #[test]
 fn compact_frame() {
     eprintln!("Frame={}", size_of::<Frame>());
-    assert!(size_of::<Frame>() <= 112);
+    assert!(size_of::<Frame>() <= 104);
 }
 
 #[cfg(test)]
@@ -103,7 +103,7 @@ fn only_captured_loop_bindings_allocate_environments() -> Exec {
             .chunk
             .code
             .iter()
-            .any(|op| matches!(op, Op::Capture | Op::Declare(_) | Op::Fork(_) | Op::Exit))
+            .any(|op| matches!(op, Op::Capture(_) | Op::Declare(_) | Op::Fork(_) | Op::Exit))
     );
 
     let mixed = compile("let get; for(let i=0,j=2;i<j;i++){ get=()=>i } return get()")?;
@@ -285,13 +285,13 @@ impl Vm {
             }
             Op::Array | Op::Rest(_) | Op::Object | Op::Closure(_) => push + self.heap.slot_cost(),
             Op::ObjectCap(n) => push + self.heap.slot_cost() + usize::from(n) * 2 * slot,
-            Op::Capture
+            Op::Capture(_)
             | Op::Fork(_)
             | Op::Call
             | Op::CallN(_)
             | Op::Construct
             | Op::ConstructN(_)
-            | Op::Tick => self.heap.slot_cost(),
+            | Op::Tick(_) => self.heap.slot_cost(),
             Op::Enter | Op::Locals(_) => {
                 let count = if let Op::Locals(n) = op {
                     n
@@ -309,6 +309,7 @@ impl Vm {
             | Op::Argument(_)
             | Op::GetLocal(_)
             | Op::AddLocalI8(..)
+            | Op::AddLocals(..)
             | Op::GetLocal2(..)
             | Op::LessLocalJump(..)
             | Op::LessLocalConstJump(..)

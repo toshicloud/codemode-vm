@@ -39,7 +39,7 @@ impl Vm {
         key: Label,
         value: Value,
     ) -> Exec {
-        let items = self.heap.array_mut(id)?;
+        let mut items = self.heap.array_mut(id)?;
         if length > items.len() {
             let count = length - items.len();
             let label = if pos.is_some() {
@@ -185,14 +185,14 @@ impl Vm {
                 out
             }
             Bi::ArrayPop | Bi::ArrayShift => {
-                let items = self.array_items_mut(id)?;
+                let mut items = self.heap.array_mut(id)?;
                 if method == Bi::ArrayPop {
                     read_item(items.pop().unwrap_or(Value::UNDEFINED))
                 } else if items.is_empty() {
                     Value::UNDEFINED
                 } else {
                     self.fuel.consume(len as u64)?;
-                    read_item(self.array_items_mut(id)?.remove(0))
+                    read_item(self.heap.array_mut(id)?.remove(0))
                 }
             }
             Bi::ArrayUnshift => {
@@ -201,7 +201,7 @@ impl Vm {
             }
             Bi::ArrayReverse => {
                 self.fuel.consume(len as u64)?;
-                self.array_items_mut(id)?.reverse();
+                self.heap.array_mut(id)?.reverse();
                 receiver
             }
             Bi::ArrayToReversed => {
@@ -270,8 +270,7 @@ impl Vm {
                 let count = end.saturating_sub(from).min(len.saturating_sub(to));
                 self.fuel.consume(count as u64)?;
                 if count > 0 && from != to {
-                    self.array_items_mut(id)?
-                        .copy_within(from..from + count, to);
+                    self.heap.array_mut(id)?.copy_within(from..from + count, to);
                 }
                 receiver.tagged(a.label.join(b.label).join(c.label))
             }
@@ -318,10 +317,6 @@ impl Vm {
         Ok(result.tagged(receiver.label))
     }
 
-    fn array_items_mut(&mut self, id: Id) -> Exec<&mut ValueVec> {
-        self.heap.array_mut(id)
-    }
-
     fn array_bound(&mut self, v: Value, len: usize, default: usize) -> Exec<usize> {
         if v.kind == Kind::Undefined {
             return Ok(default);
@@ -354,9 +349,9 @@ impl Vm {
         }
         let len = self.heap.array(id)?.len();
         self.fuel.consume((len - start) as u64)?;
-        self.array_items_mut(id)?.drain(start..start + count);
+        self.heap.array_mut(id)?.drain(start..start + count);
         args.append_to(self, arr, self.stack.len(), skip)?;
-        self.array_items_mut(id)?.rotate_tail(start, insert);
+        self.heap.array_mut(id)?.rotate_tail(start, insert);
         Ok(())
     }
 
@@ -684,7 +679,7 @@ impl Vm {
             width *= 2;
         }
         self.fuel.consume(len as u64)?;
-        let items = self.heap.array_mut(id)?;
+        let mut items = self.heap.array_mut(id)?;
         for (i, (v, _)) in entries.iter().enumerate() {
             items.set(&mut self.bytes, i, *v)?;
         }

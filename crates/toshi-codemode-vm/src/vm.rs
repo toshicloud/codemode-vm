@@ -445,41 +445,59 @@ impl Vm {
                     Value::UNDEFINED,
                 )?;
             }
-            Capture => {
-                self.frame.env = Some(self.alloc(Cell::Env {
-                    parent: self.frame.env.unwrap_or(crate::arena::NO_SLOT),
-                    vars: ValueVec::default(),
-                })?)
+            Capture(single) => {
+                let env = Cell::environment(self.frame.env, single);
+                self.frame.env = Some(self.alloc(env)?);
             }
-            Exit => self.frame.env = self.heap.env(self.frame.env.ok_or_else(invalid)?)?.0,
+            Exit => self.frame.env = self.heap.env_parent(self.frame.env.ok_or_else(invalid)?)?,
             Fork(iteration) => {
-                let (parent, old) = self.heap.env(self.frame.env.ok_or_else(invalid)?)?;
-                let mut vars = ValueVec::default();
-                self.fuel.consume(old.len() as u64)?;
-                vars.append_view(&mut self.bytes, old.values())?;
-                let parent = parent.unwrap_or(crate::arena::NO_SLOT);
-                self.frame.env = Some(self.alloc(Cell::Env { parent, vars })?);
+                let env = match *self.heap.get(self.frame.env.ok_or_else(invalid)?)? {
+                    Cell::Env1 {
+                        parent,
+                        value,
+                        label,
+                    } => {
+                        self.fuel.consume(1)?;
+                        Cell::Env1 {
+                            parent,
+                            value,
+                            label,
+                        }
+                    }
+                    Cell::Env {
+                        parent,
+                        vars: ref old,
+                    } => {
+                        self.fuel.consume(old.len() as u64)?;
+                        let mut vars = ValueVec::default();
+                        vars.append_view(&mut self.bytes, old.values())?;
+                        Cell::Env { parent, vars }
+                    }
+                    _ => return Err(invalid()),
+                };
+                self.frame.env = Some(self.alloc(env)?);
                 // A continue must restore the current iteration, not the initial one.
                 if iteration {
                     self.handlers.last_mut().ok_or_else(invalid)?.env = self.frame.env;
                 }
             }
             Declare(initialized) => {
-                let Cell::Env { vars, .. } =
-                    self.heap.get_mut(self.frame.env.ok_or_else(invalid)?)?
-                else {
-                    return Err(invalid());
-                };
+                let env = self.heap.get_mut(self.frame.env.ok_or_else(invalid)?)?;
                 let value = if initialized {
                     Value::UNDEFINED
                 } else {
                     Value::new(Kind::Uninitialized)
                 };
-                vars.push(&mut self.bytes, value)?;
+                if let Cell::Env { vars, .. } = env {
+                    vars.push(&mut self.bytes, value)?;
+                } else {
+                    env.env_write(&mut self.bytes, 0, value)?;
+                }
             }
             MissingBinding => return Err(exception("ReferenceError", "binding not found")),
             GetLocal(slot)
             | AddLocalI8(slot, ..)
+            | AddLocals(slot, _)
             | GetLocal2(slot, _)
             | LessLocalJump(slot, ..)
             | LessLocalConstJump(slot, ..)
@@ -491,10 +509,10 @@ impl Vm {
                 self.push(Self::initialized(value)?)?;
             }
             Read(hops, slot) => {
-                let (vars, i) = self
+                let value = self
                     .heap
-                    .resolve(&mut self.fuel, self.frame.env, hops, slot)?;
-                let value = vars.get(i).ok_or_else(invalid)?;
+                    .resolve(&mut self.fuel, self.frame.env, hops)?
+                    .env_read(slot)?;
                 self.push(Self::initialized(value)?)?;
             }
             SetLocal(slot, store) | Write(_, slot, store) => {
@@ -504,19 +522,25 @@ impl Vm {
                 } else {
                     self.top()?
                 };
-                let (target, i) = if let Write(hops, ..) = op {
-                    self.heap
-                        .resolve(&mut self.fuel, self.frame.env, hops, slot)?
+                let env = if let Write(hops, ..) = op {
+                    Some(self.heap.resolve(&mut self.fuel, self.frame.env, hops)?)
                 } else {
-                    (&mut self.stack, self.frame.base + usize::from(slot))
+                    None
                 };
+                let i = self.frame.base + usize::from(slot);
                 if !matches!(store, Store::Init) {
-                    Self::initialized(target.get(i).ok_or_else(invalid)?)?;
+                    Self::initialized(match &env {
+                        Some(env) => env.env_read(slot)?,
+                        None => self.stack.get(i).ok_or_else(invalid)?,
+                    })?;
                     if matches!(store, Store::Const) {
                         return Err(exception("TypeError", "assignment to constant variable"));
                     }
                 }
-                target.set(&mut self.bytes, i, value)?;
+                match env {
+                    Some(env) => env.env_write(&mut self.bytes, slot, value)?,
+                    None => self.stack.set(&mut self.bytes, i, value)?,
+                }
             }
             This => self.push(self.frame.receiver())?,
             Callee => self.push(self.frame.callee())?,
@@ -751,7 +775,7 @@ impl Vm {
                 other => return Ok(other),
             },
             Await => self.pause()?,
-            Tick => return self.tick(chunk),
+            Tick(extra) => return self.tick(chunk, extra),
             Constructor(Some(i)) => {
                 let Some(crate::bytecode::Constant::Text(name)) = chunk.pool.get(i as usize) else {
                     return Err(invalid());

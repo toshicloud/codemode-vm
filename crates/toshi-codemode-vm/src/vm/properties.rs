@@ -150,7 +150,7 @@ impl Vm {
             return Err(exception("TypeError", "expected array"));
         };
         let label = self.heap.label(v)?;
-        let items = self.heap.array_mut(id)?;
+        let mut items = self.heap.array_mut(id)?;
         items.push(&mut self.bytes, v)?;
         self.heap.join_label(id, label)
     }
@@ -555,7 +555,7 @@ impl Vm {
                     if is_template {
                         return Err(exception("TypeError", "cannot delete property"));
                     }
-                    let items = self.heap.array_mut(id)?;
+                    let mut items = self.heap.array_mut(id)?;
                     if i < items.len() {
                         items.set(&mut self.bytes, i, Value::new(Kind::Hole))?;
                     }

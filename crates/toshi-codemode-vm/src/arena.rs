@@ -1,8 +1,11 @@
 //! Non-moving arena. Slots double as the free list and the GC's gray worklist.
+mod arrays;
 mod side_table;
+#[cfg(test)]
+mod tests;
 use side_table::SideTable;
 
-use crate::value::{Id, Kind, ObjectFields, Value, ValueVec};
+use crate::value::{Id, Kind, ObjectFields, RawValue, Value, ValueVec};
 use crate::{ByteBudget, FuelBudget, VmError};
 
 use std::borrow::Cow;
@@ -78,6 +81,11 @@ pub(crate) enum Cell {
         env: Option<Id>,
         receiver: Value,
     },
+    Env1 {
+        parent: Option<Id>,
+        value: RawValue,
+        label: Label,
+    },
     Env {
         parent: Id,
         vars: ValueVec,
@@ -90,69 +98,44 @@ pub(crate) enum Cell {
     Free,
 }
 
-#[cfg(test)]
-#[test]
-fn compact_layout() {
-    eprintln!(
-        "Value={} Kind={} Native={} Cell={} Slot={} Op={}",
-        size_of::<Value>(),
-        size_of::<Kind>(),
-        size_of::<crate::value::Native>(),
-        size_of::<Cell>(),
-        size_of::<Slot>(),
-        size_of::<crate::bytecode::Op>()
-    );
-    assert_eq!(size_of::<crate::value::RawValue>(), 8);
-    assert_eq!(size_of::<ValueVec>(), 32);
-    assert!(size_of::<crate::bytecode::Op>() <= 12);
-    assert!(size_of::<Cell>() <= 40);
-    assert!(size_of::<Slot>() <= 48);
-}
-
-#[cfg(test)]
-#[test]
-fn side_table_backward_shift_and_arena_tail_shrink() {
-    let mut table: SideTable<u32> = SideTable::default();
-    let mut bytes = ByteBudget::new(1024 * 1024);
-    for id in 0..64u32 {
-        table.insert_budgeted(&mut bytes, id, id * 10).unwrap();
-    }
-    for id in (0..64u32).step_by(2) {
-        assert_eq!(table.remove(id), Some(id * 10));
-    }
-    for id in 0..64u32 {
-        assert_eq!(
-            table.get(id).copied(),
-            if id % 2 == 1 { Some(id * 10) } else { None }
-        );
-    }
-    for id in (1..64u32).step_by(2) {
-        assert_eq!(table.remove(id), Some(id * 10));
-    }
-    assert!(table.is_empty());
-    table.shrink_if_sparse(Some(&mut bytes));
-    assert_eq!(bytes.used(), 0);
-
-    let mut arena = Arena::default();
-    let mut fuel = FuelBudget::new(100_000);
-    let root = arena
-        .alloc(&mut bytes, Cell::Array(ValueVec::default()))
-        .unwrap();
-    for _ in 0..120 {
-        let _dead = arena
-            .alloc(&mut bytes, Cell::Array(ValueVec::default()))
-            .unwrap();
-    }
-    let peak_cap = arena.slots.capacity();
-    let peak_used = bytes.used();
-    arena.mark(Some(root)).unwrap();
-    arena.sweep(&mut bytes, &mut fuel).unwrap();
-    assert_eq!(arena.slots.len(), 1);
-    assert!(arena.slots.capacity() < peak_cap);
-    assert!(bytes.used() < peak_used);
-}
-
 impl Cell {
+    pub fn environment(parent: Option<Id>, single: bool) -> Self {
+        if single {
+            Self::Env1 {
+                parent,
+                value: RawValue::UNINITIALIZED,
+                label: Label::TRUSTED_LOCAL,
+            }
+        } else {
+            Self::Env {
+                parent: parent.unwrap_or(NO_SLOT),
+                vars: ValueVec::default(),
+            }
+        }
+    }
+
+    pub fn env_read(&self, slot: u16) -> Result<Value> {
+        match self {
+            Self::Env1 { value, label, .. } if slot == 0 => {
+                Ok(Value::new(value.kind()).tagged(*label))
+            }
+            Self::Env { vars, .. } => vars.get(slot.into()).ok_or_else(invalid),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub fn env_write(&mut self, bytes: &mut ByteBudget, slot: u16, v: Value) -> Result<()> {
+        match self {
+            Self::Env1 { value, label, .. } if slot == 0 => {
+                *value = RawValue::encode(v.kind);
+                *label = v.label;
+                Ok(())
+            }
+            Self::Env { vars, .. } => vars.set(bytes, slot.into(), v),
+            _ => Err(invalid()),
+        }
+    }
+
     fn bytes(&self) -> usize {
         match self {
             Self::Bound(_) => size_of::<BoundData>(),
@@ -184,6 +167,7 @@ impl Cell {
                 let (k, v) = v.get_raw(index)?;
                 Some([k.id(), v.id()])
             }
+            Self::Env1 { parent, value, .. } if index == 0 => Some([*parent, value.id()]),
             Self::Env { parent, .. } if index == 0 => Some([decode_next(*parent), None]),
             Self::Env { vars, .. } => Some([vars.get_raw(index - 1)?.id(), None]),
             Self::Bound(b) if index == 0 => Some([b.target.id(), b.receiver.id()]),
@@ -200,6 +184,7 @@ const FLAG_MARKED: u8 = 1 << 0;
 const FLAG_NULL_PROTO: u8 = 1 << 1;
 const FLAG_HAS_INDEX: u8 = 1 << 2;
 const FLAG_HAS_TEXT_META: u8 = 1 << 3;
+const FLAG_MAY_HAVE_IDS: u8 = 1 << 4;
 
 #[cold]
 fn clear_text_meta(
@@ -337,11 +322,12 @@ impl Arena {
 
     fn insert(&mut self, bytes: &mut ByteBudget, cell: Cell) -> Result<Id> {
         self.sync_text_meta_budget(bytes)?;
+        let has_ids = matches!(&cell, Cell::Array(v) if v.raw().iter().any(|v| v.id().is_some()));
         let slot = Slot {
             cell,
             next: NO_SLOT,
             aggregate: Label::TRUSTED_LOCAL,
-            flags: 0,
+            flags: if has_ids { FLAG_MAY_HAVE_IDS } else { 0 },
         };
         if let Some(id) = self.free {
             let vacant = self.slots.get_mut(id as usize).ok_or_else(invalid)?;
@@ -408,6 +394,11 @@ impl Arena {
     #[inline]
     pub fn get_mut(&mut self, id: Id) -> Result<&mut Cell> {
         let slot = self.slots.get_mut(id as usize).ok_or_else(invalid)?;
+        // Unrestricted access (e.g. internal records) can introduce arbitrary
+        // references. Normal array mutations use the precise write barrier.
+        if matches!(slot.cell, Cell::Array(_)) {
+            slot.flags |= FLAG_MAY_HAVE_IDS;
+        }
         // The caller may change the text these describe.
         if slot.has(FLAG_HAS_TEXT_META) {
             slot.set(FLAG_HAS_TEXT_META, false);
@@ -456,20 +447,6 @@ impl Arena {
             _ => slot.aggregate,
         };
         Ok(value.label.join(stored))
-    }
-    pub fn array_mut(&mut self, id: Id) -> Result<&mut ValueVec> {
-        match self.get_mut(id)? {
-            Cell::Match(m) => Ok(&mut m.items),
-            Cell::Array(items) => Ok(items),
-            _ => Err(invalid()),
-        }
-    }
-    pub fn array(&self, id: Id) -> Result<&ValueVec> {
-        match self.get(id)? {
-            Cell::Match(m) => Ok(&m.items),
-            Cell::Array(items) => Ok(items),
-            _ => Err(invalid()),
-        }
     }
     pub fn text(&self, value: Value) -> Result<&str> {
         match value.kind {
@@ -587,28 +564,27 @@ impl Arena {
         let rest = self.text(value)?.get(byte..).ok_or_else(invalid)?;
         Ok(rest.chars().next().map(|c| (c, split)))
     }
-    pub fn env(&self, id: Id) -> Result<(Option<Id>, &ValueVec)> {
+    #[inline]
+    pub fn env_parent(&self, id: Id) -> Result<Option<Id>> {
         match self.get(id)? {
-            Cell::Env { parent, vars } => Ok((decode_next(*parent), vars)),
+            Cell::Env1 { parent, .. } => Ok(*parent),
+            Cell::Env { parent, .. } => Ok(decode_next(*parent)),
             _ => Err(invalid()),
         }
     }
+
     pub fn resolve(
         &mut self,
         fuel: &mut FuelBudget,
         env: Option<Id>,
         hops: u16,
-        slot: u16,
-    ) -> Result<(&mut ValueVec, usize)> {
+    ) -> Result<&mut Cell> {
         let mut id = env.ok_or_else(invalid)?;
         fuel.consume(u64::from(hops))?;
         for _ in 0..hops {
-            id = self.env(id)?.0.ok_or_else(invalid)?;
+            id = self.env_parent(id)?.ok_or_else(invalid)?;
         }
-        let Cell::Env { vars, .. } = self.get_mut(id)? else {
-            return Err(invalid());
-        };
-        Ok((vars, usize::from(slot)))
+        self.get_mut(id)
     }
 
     pub fn slot_cost(&self) -> usize {
@@ -654,7 +630,15 @@ impl Arena {
     }
     pub fn sweep(&mut self, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Result<()> {
         while let Some(id) = self.gray {
-            self.gray = decode_next(self.slots.get(id as usize).ok_or_else(invalid)?.next);
+            let slot = self.slots.get(id as usize).ok_or_else(invalid)?;
+            self.gray = decode_next(slot.next);
+            if !slot.has(FLAG_MAY_HAVE_IDS)
+                && let Cell::Array(items) = &slot.cell
+            {
+                // Preserve the per-element tracing charge without visiting the buffer.
+                fuel.consume(items.len() as u64)?;
+                continue;
+            }
             let mut i = 0;
             while let Some(edges) = self.get(id)?.edges(i) {
                 fuel.consume(1)?;
