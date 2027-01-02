@@ -282,12 +282,23 @@ impl Vm {
                 self.make_date(tv, v.label)?
             }
             Kind::Uint8Array(id) => {
-                let len = self.typed_array_bytes(id)?.len();
-                self.fuel.consume_bytes(len)?;
-                let mut data = Vec::new();
-                self.bytes.try_reserve_vec(&mut data, len)?;
-                data.extend_from_slice(self.typed_array_bytes(id)?);
-                self.make_uint8_array(data, self.heap.label(v)?)?
+                if let Cell::ByteView { root, range } = self.heap.get(id)? {
+                    // Views always target a Bytes cell: one bounded call reuses
+                    // the clone graph's memo, even if a view precedes its owner.
+                    let range = range.clone();
+                    let owner = Value::new(Kind::Uint8Array(*root));
+                    let copy = self.clone_value(owner, memo, work)?;
+                    let root = copy.id().ok_or_else(invalid)?;
+                    let view = self.alloc(Cell::ByteView { root, range })?;
+                    Value::new(Kind::Uint8Array(view)).tagged(self.heap.label(v)?)
+                } else {
+                    let len = self.typed_array_bytes(id)?.len();
+                    self.fuel.consume_bytes(len)?;
+                    let mut data = Vec::new();
+                    self.bytes.try_reserve_vec(&mut data, len)?;
+                    data.extend_from_slice(self.typed_array_bytes(id)?);
+                    self.make_uint8_array(data, self.heap.label(v)?)?
+                }
             }
             Kind::RegExp(_) => {
                 let (source, flags, _) = matching::fields(&self.heap, v)?;

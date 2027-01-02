@@ -358,6 +358,23 @@ fn uint8array_nested_views_bound_reads_writes_and_empty_offsets() {
 }
 
 #[test]
+fn structured_clone_preserves_subarray_aliases_only_within_the_copy() {
+    let out = run(
+        r#"
+        const a = new Uint8Array([0, 1, 2]);
+        const v = a.subarray(1);
+        const [view, other, copy, again] = structuredClone([v, a.subarray(2), a, v]);
+        view[0] = 42;
+        copy[2] = 99;
+        return [view.byteOffset, copy[1], other[0], a[1], a[2], view === again];
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(out, json!([1, 42, 99, 1, 2, true]));
+}
+
+#[test]
 fn uint8array_overlapping_set_uses_absolute_view_ranges() {
     let out = run(
         r#"
