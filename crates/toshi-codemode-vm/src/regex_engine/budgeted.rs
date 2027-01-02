@@ -87,6 +87,7 @@ impl RegexEngine {
                 compiled_pattern,
                 flags,
                 self.size_limit,
+                &mut pending,
                 fuel,
             )?),
             Err(err) => return Err(VmError::Regex(err.to_string())),

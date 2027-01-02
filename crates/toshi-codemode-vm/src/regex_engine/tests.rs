@@ -4,6 +4,54 @@ use super::*;
 use crate::budget::{ByteBudget, FuelBudget};
 
 #[test]
+fn js_boundaries_and_identity_escapes_use_js_character_rules() -> Result<(), VmError> {
+    let engine = RegexEngine::default();
+    for flags in ["", "u"] {
+        let word = engine.compile(r"\b\w+\b", flags)?;
+        assert_eq!(word.source(), r"\b\w+\b");
+        assert!(word.is_match("éabcé"));
+        assert!(!word.is_match("é中"));
+        assert!(engine.compile(r"x\b", flags)?.is_match("xé"));
+        assert!(!engine.compile(r"x\B", flags)?.is_match("xé"));
+        assert!(engine.compile(r"[\b]", flags)?.is_match("\x08"));
+    }
+    for (pattern, text) in [(r"\<div\>", "<div>"), (r"\A\z", "Az"), (r"[\B]", "B")] {
+        assert!(engine.compile(pattern, "")?.is_match(text));
+        assert!(engine.compile(pattern, "u").is_err());
+    }
+    assert!(engine.compile(r"\\A", "")?.is_match(r"\A"));
+    Ok(())
+}
+
+#[cfg(feature = "lookaround-regex")]
+#[test]
+fn js_word_boundaries_compose_with_lookaround() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::default());
+    let re =
+        RegexEngine::default().compile_budgeted(r"\bfoo\b(?=é)", "gu", &mut bytes, &mut fuel)?;
+    assert_eq!(re.search_at("éfooé", 0, &mut bytes, &mut fuel)?, Some(2..5));
+    Ok(())
+}
+
+#[cfg(feature = "lookaround-regex")]
+#[test]
+fn user_lookaround_limits_count_each_boundary_once() -> Result<(), VmError> {
+    let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::default());
+    let branches = ('a'..='p')
+        .map(|c| format!(r"\b{c}\b"))
+        .collect::<Vec<_>>()
+        .join("|");
+    let source = format!(r"(?=.)(?:{branches})");
+    let re = RegexEngine::default().compile_budgeted(&source, "", &mut bytes, &mut fuel)?;
+    assert_eq!(re.search_at("éaé", 0, &mut bytes, &mut fuel)?, Some(2..3));
+    assert_eq!(re.search_at("a1 p", 0, &mut bytes, &mut fuel)?, Some(3..4));
+    let literal =
+        RegexEngine::default().compile_budgeted(r"(?=\\)\\b\B!", "", &mut bytes, &mut fuel)?;
+    assert_eq!(literal.search_at(r"\b!", 0, &mut bytes, &mut fuel)?, None);
+    Ok(())
+}
+
+#[test]
 fn captures_keep_absolute_offsets_and_missing_groups() -> Result<(), VmError> {
     let (mut bytes, mut fuel) = (ByteBudget::default(), FuelBudget::default());
     let re =

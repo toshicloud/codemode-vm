@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use super::RegexFlags;
-use crate::budget::FuelBudget;
+use crate::budget::{ByteBudget, FuelBudget};
 use crate::error::VmError;
 use crate::host::Label;
 use fancy_regex::{Expr, Regex, RegexBuilder};
@@ -75,10 +75,53 @@ fn validate(
     Ok(found)
 }
 
+// The lookaround engine can't switch off Unicode for just an assertion.
+// Lower boundaries after validating the source so generated branches don't
+// consume the author's nesting and leaf limits. Class escapes were already
+// normalized; skip escaped backslashes so a literal "\\b" stays literal.
+fn lower_boundaries<'a>(
+    pattern: &'a str,
+    bytes: &mut ByteBudget,
+    delegates: &mut usize,
+    fuel: &mut FuelBudget,
+) -> Result<Cow<'a, str>, VmError> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut chars = pattern.char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        if ch != '\\' {
+            continue;
+        }
+        let replacement = match chars.next() {
+            Some((_, 'b')) => {
+                r"(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))"
+            }
+            Some((_, 'B')) => {
+                r"(?:(?<![A-Za-z0-9_])(?![A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_]))"
+            }
+            _ => continue,
+        };
+        // One assertion becomes four leaves in the compiled program.
+        *delegates += 3;
+        fuel.consume(replacement.len() as u64)?;
+        bytes.grow_string(&mut out, pos - copied + replacement.len())?;
+        out.push_str(&pattern[copied..pos]);
+        out.push_str(replacement);
+        copied = pos + 2;
+    }
+    if copied == 0 {
+        return Ok(Cow::Borrowed(pattern));
+    }
+    bytes.grow_string(&mut out, pattern.len() - copied)?;
+    out.push_str(&pattern[copied..]);
+    Ok(Cow::Owned(out))
+}
+
 pub(super) fn compile(
     pattern: &str,
     flags: RegexFlags,
     limit: usize,
+    bytes: &mut ByteBudget,
     fuel: &mut FuelBudget,
 ) -> Result<Regex, VmError> {
     let syntax = |err: fancy_regex::Error| VmError::Regex(err.to_string());
@@ -87,8 +130,9 @@ pub(super) fn compile(
     if !validate(&tree.expr, 0, 1024, &mut delegates, fuel)? {
         return Err(VmError::Regex("expected a lookaround expression".into()));
     }
+    let pattern = lower_boundaries(pattern, bytes, &mut delegates, fuel)?;
     let per_delegate = limit / delegates.max(1);
-    RegexBuilder::new(pattern)
+    let result = RegexBuilder::new(&pattern)
         .case_insensitive(flags.ignore_case)
         .multi_line(flags.multiline)
         .dot_matches_new_line(flags.dot_all)
@@ -97,5 +141,9 @@ pub(super) fn compile(
         .max_prog_size((limit / 128).min(4096))
         .backtrack_limit(BACKTRACK_LIMIT)
         .build()
-        .map_err(syntax)
+        .map_err(syntax);
+    if let Cow::Owned(buf) = pattern {
+        bytes.release(buf.capacity());
+    }
+    result
 }
