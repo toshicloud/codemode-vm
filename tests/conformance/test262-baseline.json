@@ -1,11 +1,11 @@
 {
-  "failed": 10758,
+  "failed": 10751,
   "failure_kinds": {
     "missing_harness": 638,
     "unsupported_construct": 1056,
-    "vm_semantic_gap": 9064
+    "vm_semantic_gap": 9057
   },
-  "passed": 5901,
+  "passed": 5908,
   "passed_tests": [
     "built-ins/Array/15.4.5-1.js",
     "built-ins/Array/S15.4.1_A1.3_T1.js",
@@ -753,6 +753,7 @@
     "built-ins/Date/prototype/valueOf/S9.4_A3_T1.js",
     "built-ins/Date/prototype/valueOf/S9.4_A3_T2.js",
     "built-ins/Date/year-zero.js",
+    "built-ins/Error/error-message-tostring-toprimitive.js",
     "built-ins/Error/isError/fake-errors.js",
     "built-ins/Error/isError/primitives.js",
     "built-ins/Error/prototype/S15.11.4_A3.js",
@@ -2163,7 +2164,13 @@
     "built-ins/String/prototype/codePointAt/returns-undefined-on-position-less-than-zero.js",
     "built-ins/String/prototype/codePointAt/this-is-null-throws.js",
     "built-ins/String/prototype/codePointAt/this-is-undefined-throws.js",
+    "built-ins/String/prototype/concat/S15.5.4.6_A1_T4.js",
+    "built-ins/String/prototype/concat/S15.5.4.6_A1_T5.js",
+    "built-ins/String/prototype/concat/S15.5.4.6_A1_T7.js",
+    "built-ins/String/prototype/concat/S15.5.4.6_A1_T8.js",
+    "built-ins/String/prototype/concat/S15.5.4.6_A6.js",
     "built-ins/String/prototype/concat/S15.5.4.6_A7.js",
+    "built-ins/String/prototype/concat/this-value-not-obj-coercible.js",
     "built-ins/String/prototype/endsWith/String.prototype.endsWith_Fail.js",
     "built-ins/String/prototype/endsWith/String.prototype.endsWith_Fail_2.js",
     "built-ins/String/prototype/endsWith/String.prototype.endsWith_Success.js",
@@ -5912,7 +5919,7 @@
   "per_dir_passed": {
     "built-ins/Array": 645,
     "built-ins/Date": 101,
-    "built-ins/Error": 11,
+    "built-ins/Error": 12,
     "built-ins/Iterator": 23,
     "built-ins/JSON": 68,
     "built-ins/Map": 60,
@@ -5922,7 +5929,7 @@
     "built-ins/Promise": 129,
     "built-ins/RegExp": 280,
     "built-ins/Set": 167,
-    "built-ins/String": 333,
+    "built-ins/String": 339,
     "language/expressions/addition": 15,
     "language/expressions/array": 21,
     "language/expressions/arrow-function": 220,
