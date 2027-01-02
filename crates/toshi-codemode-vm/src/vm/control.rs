@@ -9,7 +9,7 @@ pub(super) struct Frame {
     pub executor: Option<(Id, u32)>,
     pub callback: Option<(Id, Option<Reply>)>,
     pub env: Option<Id>,
-    pub args: Option<Id>,
+    pub args: Args,
     pub receiver: Value,
     pub callee: Value,
     pub(super) base: usize,
@@ -170,7 +170,7 @@ impl Default for Frame {
             executor: None,
             callback: None,
             env: None,
-            args: None,
+            args: Args::Empty,
             receiver: Value::UNDEFINED,
             callee: Value::UNDEFINED,
             base: 0,
@@ -197,6 +197,18 @@ pub(super) struct Handler {
     pub pending: Flow,
 }
 impl Frame {
+    pub(super) fn start(&self) -> usize {
+        match self.args {
+            Args::Stack(n) => self.base - n as usize - 2,
+            _ => self.base,
+        }
+    }
+
+    pub(super) fn argument(&self, vm: &Vm, i: u32) -> Exec<Value> {
+        let values = self.args.values_at(vm, self.base)?;
+        Ok(values.get(i as usize).copied().unwrap_or(Value::UNDEFINED))
+    }
+
     pub(super) fn trace(&self, heap: &mut Arena) -> Exec {
         heap.mark(self.env)?;
         if let Some(d) = &self.driver {
@@ -204,7 +216,9 @@ impl Frame {
         }
         heap.mark(self.callee.id())?;
         heap.mark(self.receiver.id())?;
-        heap.mark(self.args)?;
+        if let Args::Heap(id) = self.args {
+            heap.mark(Some(id))?;
+        }
         heap.mark(self.output)?;
         heap.mark(self.executor.map(|(id, _)| id))?;
         if let Some((id, prior)) = self.callback {
@@ -247,8 +261,14 @@ impl Vm {
                     _ => push,
                 }
             }
-            Op::Array | Op::Object | Op::Closure(_) => push + slot,
-            Op::Capture | Op::Fork(_) | Op::Call | Op::Construct | Op::Tick => slot,
+            Op::Array | Op::Rest(_) | Op::Object | Op::Closure(_) => push + slot,
+            Op::Capture
+            | Op::Fork(_)
+            | Op::Call
+            | Op::CallN(_)
+            | Op::Construct
+            | Op::ConstructN(_)
+            | Op::Tick => slot,
             Op::Enter | Op::Locals(_) => {
                 let count = if let Op::Locals(n) = op {
                     n
@@ -263,6 +283,7 @@ impl Vm {
             | Op::Boolean(_)
             | Op::Hole
             | Op::Read(..)
+            | Op::Argument(_)
             | Op::GetLocal(_)
             | Op::Dup => push,
             _ => 0,
@@ -366,16 +387,33 @@ impl Vm {
         found
     }
 
-    pub(super) fn call(&mut self, chunk: &Chunk) -> Exec {
-        self.invoke(chunk, false)
+    pub(super) fn rest(&mut self, i: u32) -> Exec<Value> {
+        self.frame
+            .args
+            .materialize(self, self.frame.base, i as usize)
     }
-    pub(super) fn invoke(&mut self, chunk: &Chunk, construct: bool) -> Exec {
+
+    pub(super) fn invoke(&mut self, chunk: &Chunk, mut construct: bool, argc: Option<u32>) -> Exec {
         self.fuel.consume(1)?;
-        let mut args = self.pop()?.id().ok_or_else(invalid)?;
-        let mut callee = self.pop()?;
-        let mut method_key = self.take_method_key(self.frames.len(), self.stack.len());
-        let mut receiver = self.pop()?;
-        let mut construct = construct;
+        let mut args = match argc {
+            Some(n) => Args::Stack(n),
+            None => Args::Heap(self.pop()?.id().ok_or_else(invalid)?),
+        };
+        let base = self
+            .stack
+            .len()
+            .checked_sub(argc.unwrap_or(0) as usize + 2)
+            .ok_or_else(invalid)?;
+        let mut receiver = self.stack[base];
+        let mut callee = self.stack[base + 1];
+        let mut method_key = if self.method_keys.is_empty() {
+            None
+        } else {
+            self.take_method_key(self.frames.len(), base + 1)
+        };
+        if argc.is_none() {
+            self.stack.truncate(base);
+        }
         let mut depth = self.frames.len();
         loop {
             self.fuel.consume(1)?;
@@ -387,34 +425,27 @@ impl Vm {
             depth += 1;
             match callee.kind {
                 Kind::Native(Native::Promise) if construct => {
-                    let executor = self
-                        .heap
-                        .array(args)?
-                        .first()
-                        .copied()
-                        .unwrap_or(Value::UNDEFINED);
+                    let executor = args.first(self)?;
                     if !matches!(executor.kind, Kind::Function(_) | Kind::Native(_)) {
                         return Err(exception("TypeError", "Promise executor must be callable"));
                     }
                     // A synthetic caller ignores the executor's return and
                     // handles its throw without unwinding the surrounding JS.
                     let out = self.promise()?;
-                    let argv = self.array()?;
-                    for n in [
-                        Native::PromiseResolve(out, 0),
-                        Native::PromiseReject(out, 0),
-                    ] {
-                        self.append(argv, Value::new(Kind::Native(n)))?;
-                    }
+                    self.stack.truncate(base);
                     self.save_frame()?;
                     self.frame = Frame {
                         executor: Some((out, 0)),
-                        base: self.stack.len(),
+                        base,
                         ..Frame::default()
                     };
                     callee = executor;
                     receiver = Value::UNDEFINED;
-                    args = argv.id().ok_or_else(invalid)?;
+                    self.push(receiver)?;
+                    self.push(callee)?;
+                    self.push(Value::new(Kind::Native(Native::PromiseResolve(out, 0))))?;
+                    self.push(Value::new(Kind::Native(Native::PromiseReject(out, 0))))?;
+                    args = Args::Stack(2);
                     construct = false;
                 }
                 Kind::Function(id) if let Cell::Bound(bound) = self.heap.get(id)? => {
@@ -425,8 +456,9 @@ impl Vm {
                     } = **bound;
                     let argv = self.array()?;
                     self.extend(argv, prefix, 0)?;
-                    self.extend(argv, args, 0)?;
-                    args = argv.id().ok_or_else(invalid)?;
+                    args.append_to(self, argv, self.stack.len(), 0)?;
+                    self.stack.truncate(base);
+                    args = Args::Heap(argv.id().ok_or_else(invalid)?);
                     callee = target;
                     receiver = this;
                     method_key = None;
@@ -436,17 +468,15 @@ impl Vm {
                 )) => {
                     callee = receiver;
                     method_key = None;
-                    receiver = self
-                        .heap
-                        .array(args)?
-                        .first()
-                        .copied()
-                        .unwrap_or(Value::UNDEFINED);
+                    receiver = args.first(self)?;
+                    if name == "Function.call" {
+                        args = Args::Stack(args.forward(self, base, receiver, callee)?);
+                        continue;
+                    }
                     let argv = self.array()?;
                     if name == "Function.apply" {
-                        let list = self
-                            .heap
-                            .array(args)?
+                        let list = args
+                            .values(self)?
                             .get(1)
                             .copied()
                             .unwrap_or(Value::UNDEFINED);
@@ -466,16 +496,18 @@ impl Vm {
                             }
                         }
                     } else {
-                        self.extend(argv, args, 1)?;
+                        args.append_to(self, argv, self.stack.len(), 1)?;
                     }
-                    args = argv.id().ok_or_else(invalid)?;
+                    self.stack.truncate(base);
+                    let id = argv.id().ok_or_else(invalid)?;
+                    args = Args::Heap(id);
                     if name == "Function.bind" {
                         use crate::arena::BoundData;
                         self.bytes.try_alloc(size_of::<BoundData>())?;
                         let bound = self.alloc(Cell::Bound(Box::new(BoundData {
                             target: callee,
                             receiver,
-                            args,
+                            args: id,
                         })))?;
                         let label = callee
                             .label
@@ -498,84 +530,25 @@ impl Vm {
                     return Err(invalid());
                 };
                 let f = chunk.functions.get(template as usize).ok_or_else(invalid)?;
-                let frame = Frame {
+                let output = if f.asynchronous {
+                    Some(self.promise()?)
+                } else {
+                    None
+                };
+                self.save_frame()?;
+                self.frame = Frame {
                     pc: f.entry,
-                    driver: None,
-                    output: if f.asynchronous {
-                        Some(self.promise()?)
-                    } else {
-                        None
-                    },
-                    callback: None,
-                    executor: None,
+                    output,
                     env,
-                    args: Some(args),
+                    args,
                     callee,
                     base: self.stack.len(),
                     receiver: if f.arrow { lexical } else { receiver },
+                    ..Frame::default()
                 };
-                self.save_frame()?;
-                self.frame = frame;
                 Ok(())
             }
-            Kind::Native(Native::Define) => {
-                let value = self.define(chunk, args)?;
-                self.push(value)
-            }
-            #[cfg(feature = "indirect-eval")]
-            Kind::Native(Native::Eval) => {
-                if !self.config.allow_eval {
-                    return Err(exception("ReferenceError", "eval is not defined"));
-                }
-                let v = self
-                    .heap
-                    .array(args)?
-                    .first()
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
-                if v.string() {
-                    self.session.eval = Some(v);
-                    Ok(())
-                } else {
-                    self.push(v)
-                }
-            }
-            Kind::Native(n) => {
-                if matches!(n, Native::PromiseMethod("try")) {
-                    if receiver.kind != Kind::Native(Native::Promise) {
-                        return Err(exception(
-                            "TypeError",
-                            "Promise.try requires Promise constructor receiver",
-                        ));
-                    }
-                    return self.promise_try(chunk, args);
-                }
-                if let Native::Builtin(name) = n {
-                    if !construct && name == "Date" {
-                        let v = self.date_call_as_function()?;
-                        return self.push(v);
-                    }
-                    if !construct
-                        && matches!(
-                            name,
-                            "Map"
-                                | "Set"
-                                | "URL"
-                                | "URLSearchParams"
-                                | "Uint8Array"
-                                | "TextEncoder"
-                                | "TextDecoder"
-                        )
-                    {
-                        return Err(exception("TypeError", "constructor requires new"));
-                    }
-                    if self.start_callback(name, receiver, args)? {
-                        return Ok(());
-                    }
-                }
-                let v = self.native(chunk, n, receiver, args)?;
-                self.push(v)
-            }
+            Kind::Native(n) => self.invoke_native(chunk, n, receiver, args, construct, base),
             other => Err(self.not_a_function_error(callee, other, receiver, method_key)?),
         }
     }
@@ -628,7 +601,7 @@ impl Vm {
                 if reply.rejected {
                     self.resolve_once(out, token, reply)?;
                 }
-                self.stack.truncate(self.frame.base);
+                self.stack.truncate(self.frame.start());
                 self.prune_method_keys(self.frames.len(), self.stack.len());
                 self.restore_caller(Value::new(Kind::Promise(out)))?;
                 return Ok(None);
@@ -644,7 +617,7 @@ impl Vm {
             match flow {
                 Flow::Return(v) => {
                     if let Some(caller) = self.frames.pop() {
-                        self.stack.truncate(self.frame.base);
+                        self.stack.truncate(self.frame.start());
                         self.frame = caller;
                         self.prune_method_keys(self.frames.len(), self.stack.len());
                         self.push(v)?;
@@ -663,7 +636,7 @@ impl Vm {
                     {
                         return self.failure(chunk, v).map(Some);
                     }
-                    self.stack.truncate(self.frame.base);
+                    self.stack.truncate(self.frame.start());
                     self.frame = self.frames.pop().ok_or_else(invalid)?;
                     self.prune_method_keys(self.frames.len(), self.stack.len());
                 }

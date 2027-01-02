@@ -99,6 +99,8 @@ pub(crate) enum Op {
     Iterable,
     RequireObject,
     Call,
+    /// Receiver and callee followed by this many stack arguments.
+    CallN(u16),
     Return,
     Throw,
     Jump(u32),
@@ -116,9 +118,12 @@ pub(crate) enum Op {
     Resume,
     Await,
     Construct,
+    ConstructN(u16),
     Tick,
     Constructor(Option<u32>),
 }
+
+const _: () = assert!(size_of::<Op>() <= 12);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Chunk {

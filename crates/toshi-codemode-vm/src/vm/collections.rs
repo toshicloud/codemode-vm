@@ -169,9 +169,9 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let args = self.heap.array(args)?;
+        let args = args.values(self)?;
         let key = args.first().copied().unwrap_or(Value::UNDEFINED);
         let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         if matches!(method, "Map" | "Set") {
@@ -315,7 +315,7 @@ impl Vm {
         &mut self,
         obj: Value,
         index: usize,
-    ) -> Exec<Option<Value>> {
+    ) -> Exec<Option<[Value; 3]>> {
         let data = Storage::of(obj)?;
         if index >= data.len(self)? {
             return Ok(None);
@@ -325,11 +325,7 @@ impl Vm {
         let label = obj.label.join(data.entry_label(self, slot)?);
         let key = data.slot(self, slot)?.tagged(label);
         let value = data.slot(self, slot + data.width - 1)?.tagged(label);
-        let args = self.array()?;
-        self.append(args, value)?;
-        self.append(args, key)?;
-        self.append(args, obj)?;
-        Ok(Some(args))
+        Ok(Some([value, key, obj]))
     }
 
     fn collection_view(&mut self, obj: Value, view: View) -> Exec<Value> {

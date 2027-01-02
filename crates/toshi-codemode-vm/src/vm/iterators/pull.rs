@@ -180,7 +180,7 @@ impl Vm {
                             let (callback, counter) = self.helper_call(id)?;
                             self.stack_set_item(stack, *depth, v)?;
                             self.stack_set_stage(stack, *depth, PullStage::MapAwaitCb)?;
-                            let args = self.callback_argv(&[v, Value::number(counter as f64)])?;
+                            let args = Some([v, Value::number(counter as f64)]);
                             return Ok(Poll::Call { callback, this: Value::UNDEFINED, args });
                         }
                     },
@@ -194,7 +194,7 @@ impl Vm {
                             let (callback, counter) = self.helper_call(id)?;
                             self.stack_set_item(stack, *depth, v)?;
                             self.stack_set_stage(stack, *depth, PullStage::FilterAwaitCb)?;
-                            let args = self.callback_argv(&[v, Value::number(counter as f64)])?;
+                            let args = Some([v, Value::number(counter as f64)]);
                             return Ok(Poll::Call { callback, this: Value::UNDEFINED, args });
                         }
                     },
@@ -265,7 +265,7 @@ impl Vm {
                             let (callback, counter) = self.helper_call(id)?;
                             self.stack_set_item(stack, *depth, v)?;
                             self.stack_set_stage(stack, *depth, PullStage::FlatMapAwaitCb)?;
-                            let args = self.callback_argv(&[v, Value::number(counter as f64)])?;
+                            let args = Some([v, Value::number(counter as f64)]);
                             return Ok(Poll::Call { callback, this: Value::UNDEFINED, args });
                         }
                     },
@@ -507,11 +507,10 @@ impl Vm {
                 }
                 Begin::Cursor(target, next) => {
                     self.stack_set_stage(stack, *depth, PullStage::CursorAwaitNext)?;
-                    let args = self.array()?;
                     return Ok(Poll::Call {
                         callback: next,
                         this: target,
-                        args,
+                        args: None,
                     });
                 }
                 Begin::Descend(child, stage) => {

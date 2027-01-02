@@ -101,9 +101,9 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let values = self.heap.array(args)?;
+        let values = args.values(self)?;
         let a = values.first().copied().unwrap_or(Value::UNDEFINED);
         let b = values.get(1).copied().unwrap_or(Value::UNDEFINED);
         match method {
@@ -189,7 +189,7 @@ impl Vm {
                 let mut label = Label::TRUSTED_LOCAL;
                 for i in 0..len {
                     self.fuel.consume(1)?;
-                    let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     let (n, item_label) = self.number_labeled(item)?;
                     label = label.join(item_label);
                     // total_cmp orders -0 below +0. NaN wins in either direction.
@@ -264,7 +264,7 @@ impl Vm {
         }
     }
 
-    fn math_hypot(&mut self, args: Id, len: usize) -> Exec<Value> {
+    fn math_hypot(&mut self, args: Args, len: usize) -> Exec<Value> {
         // ECMA-262 §21.3.2.18: coerce every argument left-to-right before deciding
         // the result; any ±∞ dominates NaN, empty or all ±0 yields +0, and dynamic
         // max-rescaling with Neumaier compensation avoids overflow, underflow, and
@@ -277,7 +277,7 @@ impl Vm {
         let mut comp = 0.0_f64;
         for i in 0..len {
             self.fuel.consume(1)?;
-            let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+            let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
             let (n, item_label) = self.number_labeled(item)?;
             label = label.join(item_label);
             if n.is_infinite() {
@@ -597,7 +597,7 @@ mod tests {
         let id = args.id().ok_or_else(invalid)?;
         let bytes_before = vm.bytes.used();
         let fuel_before = vm.fuel.consumed();
-        let out = vm.math_hypot(id, 64)?;
+        let out = vm.math_hypot(Args::Heap(id), 64)?;
         assert_eq!(vm.bytes.used(), bytes_before);
         assert!(vm.fuel.consumed() >= fuel_before + 64);
         assert_eq!(out.kind, Kind::Number(8.0));
@@ -612,7 +612,7 @@ mod tests {
             tight.append(big, Value::number(3.0))?;
         }
         let err = tight
-            .math_hypot(big.id().ok_or_else(invalid)?, 32)
+            .math_hypot(Args::Heap(big.id().ok_or_else(invalid)?), 32)
             .expect_err("must exhaust fuel");
         assert!(matches!(err, VmError::FuelExhausted { .. }));
         Ok(())

@@ -9,7 +9,7 @@ use write::Writer;
 
 const EMPTY: Value = Value::new(Kind::Static(""));
 const UNDEF: Value = Value::UNDEFINED;
-type Progress = Result<Value, (Value, Value)>;
+type Progress = Result<Value, (Value, [Value; 2])>;
 
 fn omitted(v: Value) -> bool {
     match v.kind {
@@ -116,11 +116,8 @@ impl Cursor {
         Ok(true)
     }
 
-    fn request(self, vm: &mut Vm) -> Exec<Progress> {
-        let args = vm.array()?;
-        vm.append(args, self.key)?;
-        vm.append(args, self.value)?;
-        Ok(Err((self.holder, args)))
+    fn request(self) -> Progress {
+        Err((self.holder, [self.key, self.value]))
     }
 
     fn revive(self, vm: &mut Vm, answer: Value) -> Exec {
@@ -205,10 +202,10 @@ impl Walk {
                         self.descend(vm, cursor.value, depth)?;
                         continue;
                     }
-                    return cursor.request(vm);
+                    return Ok(cursor.request());
                 }
                 if self.callbacks {
-                    return cursor.request(vm);
+                    return Ok(cursor.request());
                 }
             } else {
                 if depth == 0 {
@@ -219,7 +216,7 @@ impl Walk {
                 };
                 stack.truncate(stack.len().checked_sub(WIDTH).ok_or_else(invalid)?);
                 if self.reviving {
-                    return Cursor::read(stack)?.request(vm);
+                    return Ok(Cursor::read(stack)?.request());
                 }
                 if cursor.emitted {
                     self.writer.indent(vm, depth - 1)?;
@@ -299,22 +296,22 @@ impl Vm {
         &mut self,
         method: &'static str,
         _receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
         if method == "JSON.parse" {
-            let input = self.heap.array(args)?.first().copied().unwrap_or(UNDEF);
+            let input = args.values(self)?.first().copied().unwrap_or(UNDEF);
             return parse::parse(self, input);
         }
         let state = self.json_init(method, args, false)?;
         self.json_next(state, None)?.map_err(|_| invalid())
     }
 
-    pub(super) fn json_start(&mut self, method: &'static str, args: Id) -> Exec<Value> {
+    pub(super) fn json_start(&mut self, method: &'static str, args: Args) -> Exec<Value> {
         self.json_init(method, args, true)
     }
 
-    fn json_init(&mut self, method: &'static str, args: Id, callbacks: bool) -> Exec<Value> {
-        let args = self.heap.array(args)?;
+    fn json_init(&mut self, method: &'static str, args: Args, callbacks: bool) -> Exec<Value> {
+        let args = args.values(self)?;
         let input = args.first().copied().unwrap_or(UNDEF);
         let replacer = args.get(1).copied().unwrap_or(UNDEF);
         let space = args.get(2).copied().unwrap_or(UNDEF);

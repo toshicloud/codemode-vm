@@ -143,7 +143,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn log(&mut self, level: ConsoleLevel, args: Id) -> Exec {
+    pub(super) fn log(&mut self, level: ConsoleLevel, args: Args) -> Exec {
         let mut message = String::new();
         let mut label = Label::TRUSTED_LOCAL;
         let remaining = self
@@ -153,9 +153,9 @@ impl Vm {
         if remaining == 0 {
             return Ok(());
         }
-        for i in 0..self.heap.array(args)?.len() {
+        for i in 0..args.values(self)?.len() {
             self.fuel.consume(1)?;
-            let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+            let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
             let mut seen = Vec::new();
             let mut node_budget = MAX_CONSOLE_ERROR_NODES;
             let room = remaining.saturating_sub(message.len());

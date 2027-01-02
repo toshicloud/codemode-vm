@@ -64,14 +64,14 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let values = self.heap.array(args)?;
+        let values = args.values(self)?;
         let argc = values.len();
         let arg = |i: usize| values.get(i).copied().unwrap_or(Value::UNDEFINED);
         let (a, b, c) = (arg(0), arg(1), arg(2));
         match method {
-            "Array.of" => return Ok(Value::new(Kind::Array(args))),
+            "Array.of" => return args.into_array(self),
             "Array.isArray" => {
                 return Ok(Value::new(Kind::Bool(matches!(a.kind, Kind::Array(_)))).tagged(a.label));
             }
@@ -145,7 +145,7 @@ impl Vm {
                 self.array_copy(out, id, 0..len)?;
                 self.fuel.consume(argc as u64)?;
                 for i in 0..argc {
-                    let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     if let Kind::Array(src) = v.kind {
                         self.array_copy(out, src, 0..self.heap.array(src)?.len())?;
                     } else {
@@ -204,7 +204,7 @@ impl Vm {
                     self.append(out, read_item(item))?;
                 }
                 for i in 2..argc {
-                    let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     self.append(out, item)?;
                 }
                 for i in (start + count)..len {
@@ -312,20 +312,20 @@ impl Vm {
     fn array_replace(
         &mut self,
         arr: Value,
-        args: Id,
+        args: Args,
         skip: usize,
         start: usize,
         count: usize,
     ) -> Exec {
         let id = arr.id().ok_or_else(invalid)?;
-        let insert = self.heap.array(args)?.len().saturating_sub(skip);
+        let insert = args.values(self)?.len().saturating_sub(skip);
         if count == 0 && insert == 0 {
             return Ok(());
         }
         let len = self.heap.array(id)?.len();
         self.fuel.consume((len - start) as u64)?;
         self.array_items_mut(id)?.drain(start..start + count);
-        self.extend(arr, args, skip)?;
+        args.append_to(self, arr, self.stack.len(), skip)?;
         let tail = self
             .array_items_mut(id)?
             .get_mut(start..)

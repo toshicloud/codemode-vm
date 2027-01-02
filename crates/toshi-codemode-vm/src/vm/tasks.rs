@@ -207,9 +207,9 @@ impl Vm {
         let output = frame.output;
         let mut operands = Vec::new();
         let mut handlers = Vec::new();
-        let base = frame.base;
-        frame.base = 0;
-        // The frame segment includes flat locals before the operand stack.
+        let base = frame.start();
+        // Keep the argument prefix, locals and operands together on resume.
+        frame.base -= base;
         let segment = self.stack.get(base..).ok_or_else(invalid)?;
         self.fuel.consume(segment.len() as u64)?;
         self.bytes.grow_vec(&mut operands, segment.len())?;
@@ -253,11 +253,11 @@ impl Vm {
     }
     pub(super) fn finish_async(&mut self, out: Id, reply: Reply) -> Exec {
         self.resolve(out, reply)?;
-        self.stack.truncate(self.frame.base);
+        self.stack.truncate(self.frame.start());
         self.restore_caller(Value::new(Kind::Promise(out)))
     }
     pub(super) fn finish_callback(&mut self, out: Id, prior: Option<Reply>, reply: Reply) -> Exec {
-        self.stack.truncate(self.frame.base);
+        self.stack.truncate(self.frame.start());
         self.frame = Frame::default();
         if !reply.rejected
             && let Some(original) = prior
@@ -279,7 +279,7 @@ impl Vm {
     }
     pub(super) fn finish_root(&mut self, reply: Reply) -> Exec {
         // A pending reaction can resume a different frame at base zero.
-        self.stack.truncate(self.frame.base);
+        self.stack.truncate(self.frame.start());
         self.heap.tasks.idle = true;
         if !reply.rejected {
             if let Kind::Promise(source) = reply.value.kind {
@@ -359,14 +359,12 @@ impl Vm {
                         ..Default::default()
                     };
                     self.heap.tasks.idle = false;
-                    let args = self.array()?;
-                    if !finally {
-                        self.append(args, reply.value)?;
-                    }
                     self.push(Value::UNDEFINED)?;
                     self.push(f)?;
-                    self.push(args)?;
-                    if let Err(e) = self.call(chunk) {
+                    if !finally {
+                        self.push(reply.value)?;
+                    }
+                    if let Err(e) = self.invoke(chunk, false, Some(u32::from(!finally))) {
                         if let VmError::Exception {
                             kind,
                             message,
@@ -403,4 +401,66 @@ impl Vm {
         }
         Ok(None)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_calls_reuse_stack_storage() -> Exec {
+    let source = r#"
+        function add(x, y, z) { return x + y + z; }
+        let total = 0;
+        for (let i = 0; i < 1000; i++) total += add(Number(i), 1, 2);
+        return total;
+    "#;
+    let program = crate::compile_script(source, &Default::default())?;
+    assert!(
+        !program
+            .chunk
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::Array | Op::Append))
+    );
+    let mut vm = Vm::new(VmConfig::default());
+    vm.load(program);
+    assert!(matches!(vm.step()?, StepResult::Yielded));
+    let bytes = vm.bytes.used();
+    loop {
+        match vm.step()? {
+            StepResult::Yielded => assert_eq!(vm.bytes.used(), bytes),
+            StepResult::Completed(out) => {
+                assert_eq!(out.value, 502_500);
+                break;
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+    assert!(vm.stack.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn suspended_stack_calls_preserve_pending_arguments_and_handlers() -> Exec {
+    let source = r#"
+        function collect(x, ...rest) { return [x.n, ...rest]; }
+        async function run(x, y) {
+            try {
+                return collect({n: x}, await y, ...[await x]);
+            } finally {
+                await 0;
+            }
+        }
+        async function outer() {
+            return collect({n: 1}, await run(2, 3), await run(4, 5));
+        }
+        return outer();
+    "#;
+    let mut vm = Vm::new(VmConfig::default());
+    vm.load(crate::compile_script(source, &Default::default())?);
+    let StepResult::Completed(out) = vm.step()? else {
+        panic!("expected completion");
+    };
+    assert_eq!(out.value, serde_json::json!([1, [2, 3, 2], [4, 5, 4]]));
+    assert!(vm.stack.is_empty());
+    Ok(())
 }

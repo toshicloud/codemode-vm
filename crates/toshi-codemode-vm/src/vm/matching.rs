@@ -341,9 +341,9 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let (a, b) = arguments(self.heap.array(args)?);
+        let (a, b) = arguments(args.values(self)?);
         match method {
             "RegExp" => self.new_regexp(a, b),
             "RegExp.escape" => self.regexp_escape(a),

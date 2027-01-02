@@ -448,7 +448,7 @@ impl Vm {
         let s = self.json_call(
             "JSON.stringify",
             Value::UNDEFINED,
-            args.id().ok_or_else(invalid)?,
+            Args::Heap(args.id().ok_or_else(invalid)?),
         )?;
         self.bytes.copy(self.heap.text(s)?)
     }
@@ -498,8 +498,8 @@ impl Vm {
         })?;
         Ok(Value::new(Kind::Function(id)))
     }
-    pub(super) fn define(&mut self, chunk: &Chunk, args: Id) -> Exec<Value> {
-        let &[key, func] = self.heap.array(args)? else {
+    pub(super) fn define(&mut self, chunk: &Chunk, args: Args) -> Exec<Value> {
+        let &[key, func] = args.values(self)? else {
             return Err(exception(
                 "TypeError",
                 "define requires a name and a function",

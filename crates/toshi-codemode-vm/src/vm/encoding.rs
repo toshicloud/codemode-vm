@@ -88,13 +88,13 @@ fn base64(raw: &str, encode: bool, bytes: &mut ByteBudget) -> Exec<String> {
 }
 
 impl Vm {
-    pub(super) fn encoding_call(&mut self, method: &str, receiver: Value, args: Id) -> Exec<Value> {
-        let a = self
-            .heap
-            .array(args)?
-            .first()
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
+    pub(super) fn encoding_call(
+        &mut self,
+        method: &str,
+        receiver: Value,
+        args: Args,
+    ) -> Exec<Value> {
+        let a = args.first(self)?;
         let label = self.heap.label(a)?.join(receiver.label);
         if matches!(method, "TextEncoder" | "TextDecoder") {
             let encoder = method == "TextEncoder";

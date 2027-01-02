@@ -209,10 +209,10 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
         let receiver = receiver.tagged(self.heap.label(receiver)?);
-        let list = self.heap.array(args)?;
+        let list = args.values(self)?;
         let a = list.first().copied().unwrap_or(Value::UNDEFINED);
         let b = list.get(1).copied().unwrap_or(Value::UNDEFINED);
         let c = list.get(2).copied().unwrap_or(Value::UNDEFINED);

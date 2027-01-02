@@ -134,9 +134,9 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<(Value, Value)> {
-        let (pattern, callback) = arguments(self.heap.array(args)?);
+        let (pattern, callback) = arguments(args.values(self)?);
         let input = self.match_input(receiver)?;
         let mut scan = Scan::new(self, method, input, pattern)?;
         let input = scan.input;

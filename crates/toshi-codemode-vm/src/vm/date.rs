@@ -463,17 +463,17 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
         match method {
             "Date" => {
-                let argc = self.heap.array(args)?.len();
+                let argc = args.values(self)?.len();
                 if argc == 0 {
                     let now = self.host_now_ms()?;
                     return self.make_date(now, Label::TRUSTED_LOCAL);
                 }
                 if argc == 1 {
-                    let arg = *self.heap.array(args)?.first().ok_or_else(invalid)?;
+                    let arg = *args.values(self)?.first().ok_or_else(invalid)?;
                     let label = arg.label;
                     let tv = match arg.kind {
                         Kind::Date(_) => self.date_time(arg)?,
@@ -491,7 +491,7 @@ impl Vm {
                 let count = argc.min(7);
                 for (i, slot) in nums.iter_mut().take(count).enumerate() {
                     self.fuel.consume(1)?;
-                    let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     label = label.join(v.label);
                     *slot = self.number(v)?;
                 }
@@ -500,19 +500,14 @@ impl Vm {
             }
             "Date.now" => Ok(Value::number(self.host_now_ms()?)),
             "Date.parse" => {
-                let arg = self
-                    .heap
-                    .array(args)?
-                    .first()
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
+                let arg = args.first(self)?;
                 let s = self.stringify(arg)?;
                 let text = self.heap.text(s)?;
                 self.fuel.consume(text.len() as u64)?;
                 Ok(Value::number(parse_iso(text)).tagged(s.label))
             }
             "Date.UTC" => {
-                let argc = self.heap.array(args)?.len();
+                let argc = args.values(self)?.len();
                 if argc == 0 {
                     return Ok(Value::number(f64::NAN));
                 }
@@ -521,7 +516,7 @@ impl Vm {
                 let count = argc.min(7);
                 for (i, slot) in nums.iter_mut().take(count).enumerate() {
                     self.fuel.consume(1)?;
-                    let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     label = label.join(v.label);
                     *slot = self.number(v)?;
                 }

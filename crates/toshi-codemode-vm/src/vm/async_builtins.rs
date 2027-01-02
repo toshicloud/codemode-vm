@@ -7,27 +7,16 @@ use super::*;
 impl Vm {
     /// Promise.try calls its callback synchronously in the current turn and
     /// settles the result through the callback frame, adopting returned promises.
-    pub(super) fn promise_try(&mut self, chunk: &Chunk, args: Id) -> Exec {
-        let values = self.heap.array(args)?;
-        let callback = values.first().copied().unwrap_or(Value::UNDEFINED);
-        let count = values.len();
-        let argv = self.array()?;
-        for i in 1..count {
-            self.fuel.consume(1)?;
-            let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
-            let v = if v.kind == Kind::Hole {
-                Value::UNDEFINED
-            } else {
-                v
-            };
-            self.append(argv, v)?;
-        }
+    pub(super) fn promise_try(&mut self, chunk: &Chunk, args: Args, base: usize) -> Exec {
+        let callback = args.first(self)?;
         let out = self.promise()?;
-        let label = self
-            .heap
-            .label(Value::new(Kind::Array(args)))?
-            .join(callback.label);
         if !callable(callback) {
+            self.fuel.consume(args.values(self)?.len() as u64)?;
+            let mut label = callback.label;
+            for &arg in args.values(self)? {
+                label = label.join(self.heap.label(arg)?);
+            }
+            self.stack.truncate(base);
             let reason = self.exception_value(
                 chunk,
                 "TypeError",
@@ -37,17 +26,15 @@ impl Vm {
             self.resolve(out, Reply::err(reason))?;
             return self.push(Value::new(Kind::Promise(out)).tagged(label));
         }
+        let count = args.forward(self, base, Value::UNDEFINED, callback)?;
         self.save_frame()?;
         self.frame = Frame {
             callback: Some((out, None)),
-            base: self.stack.len(),
+            base,
             ..Frame::default()
         };
         self.heap.tasks.idle = false;
-        self.push(Value::UNDEFINED)?;
-        self.push(callback)?;
-        self.push(argv)?;
-        if let Err(e) = self.call(chunk) {
+        if let Err(e) = self.invoke(chunk, false, Some(count)) {
             if let VmError::Exception {
                 kind,
                 message,
@@ -243,9 +230,6 @@ impl Vm {
             let state = group.from_async.as_ref().ok_or_else(invalid)?;
             (state.callback, state.this, state.index, state.label)
         };
-        let args = self.array()?;
-        self.append(args, item)?;
-        self.append(args, Value::number(index as f64).tagged(label))?;
         let step = self.promise()?;
         self.link(out, step)?;
         self.subscribe(step, Action::FromAsync { out })?;
@@ -262,8 +246,9 @@ impl Vm {
         self.heap.tasks.idle = false;
         self.push(this)?;
         self.push(callback)?;
-        self.push(args)?;
-        if let Err(e) = self.call(chunk) {
+        self.push(item)?;
+        self.push(Value::number(index as f64).tagged(label))?;
+        if let Err(e) = self.invoke(chunk, false, Some(2)) {
             if let VmError::Exception {
                 kind,
                 message,

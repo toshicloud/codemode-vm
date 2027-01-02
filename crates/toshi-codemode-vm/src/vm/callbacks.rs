@@ -98,9 +98,9 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<bool> {
-        let values = self.heap.array(args)?;
+        let values = args.values(self)?;
         let (a, b, c) = (
             argument(values, 0),
             argument(values, 1),
@@ -172,6 +172,7 @@ impl Vm {
             }
             "URLSearchParams.forEach" => {
                 d.source = Value::new(Kind::Array(self.url_search_params_callbacks(receiver)?));
+                d.plan = receiver.tagged(self.heap.label(receiver)?);
             }
             "Object.groupBy" => {
                 d.source = Value::new(Kind::Array(self.iterable(a)?)).tagged(a.label);
@@ -298,21 +299,14 @@ impl Vm {
             return Ok(Flow::Return(d.output.tagged(d.label)));
         };
         d.index += 1;
-        self.request_callback(d, args)
+        self.request_callback(d, &args)
     }
-    fn request_callback(&mut self, d: &mut Driver, args: Value) -> Exec<Flow> {
+    fn request_callback(&mut self, d: &mut Driver, args: &[Value]) -> Exec<Flow> {
         d.waiting = true;
-        self.push(d.this)?;
-        self.push(d.callback)?;
-        self.push(args)?;
+        self.bytes.grow_vec(&mut self.stack, args.len() + 2)?;
+        self.stack.extend_from_slice(&[d.this, d.callback]);
+        self.stack.extend_from_slice(args);
         Ok(Flow::Normal)
-    }
-    fn callback_args(&mut self, items: &[Value]) -> Exec<Value> {
-        let args = self.array()?;
-        for &v in items {
-            self.append(args, v)?;
-        }
-        Ok(args)
     }
     pub(super) fn tick(&mut self, chunk: &Chunk) -> Exec<Flow> {
         let mut d = self.frame.driver.take().ok_or_else(invalid)?;
@@ -322,7 +316,15 @@ impl Vm {
         self.frame.driver = Some(d);
         let flow = flow?;
         if invoke {
-            self.call(chunk)?;
+            // A driver has no locals and consumes the prior result before
+            // staging [this, callback, ...args] above its base.
+            let argc = self
+                .stack
+                .len()
+                .checked_sub(self.frame.base + 2)
+                .ok_or_else(invalid)?;
+            let argc = u32::try_from(argc).map_err(|_| invalid())?;
+            self.invoke(chunk, false, Some(argc))?;
         }
         Ok(flow)
     }
@@ -348,15 +350,14 @@ impl Vm {
             }
             d.index += 1;
             let key = d.current.tagged(d.label);
-            let args = self.callback_args(&[key])?;
-            return self.request_callback(d, args);
+            return self.request_callback(d, &[key]);
         }
         if d.name.starts_with("JSON.") {
             return match self.json_next(d.plan, answer)? {
                 Ok(result) => Ok(Flow::Return(result)),
                 Err((holder, args)) => {
                     d.this = holder;
-                    self.request_callback(d, args)
+                    self.request_callback(d, &args)
                 }
             };
         }
@@ -492,25 +493,35 @@ impl Vm {
             v
         };
         let i = Value::number(index as f64);
-        let args = match d.name {
+        match d.name {
             "Array.reduce" | "Array.reduceRight" if d.output.kind == Kind::Hole => {
                 d.output = v;
-                return Ok(Flow::Normal);
+                Ok(Flow::Normal)
             }
             "Array.reduce" | "Array.reduceRight" => {
-                self.callback_args(&[d.output, v, i, d.source])?
+                self.request_callback(d, &[d.output, v, i, d.source])
             }
-            "Map.forEach"
-            | "Set.forEach"
-            | "URLSearchParams.forEach"
-            | "String.replace"
-            | "String.replaceAll" => v,
+            "URLSearchParams.forEach" => {
+                let pairs = self.heap.array(d.source.id().ok_or_else(invalid)?)?;
+                let key = *pairs.get(d.index).ok_or_else(invalid)?;
+                d.index += 1;
+                self.request_callback(d, &[v, key, d.plan])
+            }
+            "String.replace" | "String.replaceAll" => {
+                // These plans already contain variable-width argument arrays.
+                let items = self.heap.array(v.id().ok_or_else(invalid)?)?;
+                self.fuel.consume(items.len() as u64)?;
+                d.waiting = true;
+                self.bytes.grow_vec(&mut self.stack, items.len() + 2)?;
+                self.stack.extend_from_slice(&[d.this, d.callback]);
+                self.stack.extend_from_slice(items);
+                Ok(Flow::Normal)
+            }
             "Array.from" | "Object.groupBy" | "Map.groupBy" => {
-                self.callback_args(&[d.current, i])?
+                self.request_callback(d, &[d.current, i])
             }
-            _ => self.callback_args(&[d.current, i, d.source])?,
-        };
-        self.request_callback(d, args)
+            _ => self.request_callback(d, &[d.current, i, d.source]),
+        }
     }
     // Each tick emits one element or starts one comparison. Both runs and
     // both buffers remain rooted while the callback is executing.
@@ -546,8 +557,7 @@ impl Vm {
             let items = self.heap.array(id)?;
             let lhs = *items.get(m.left).ok_or_else(invalid)?;
             let rhs = *items.get(m.right).ok_or_else(invalid)?;
-            let args = self.callback_args(&[lhs, rhs])?;
-            return self.request_callback(d, args);
+            return self.request_callback(d, &[lhs, rhs]);
         };
         let cursor = if right { &mut m.right } else { &mut m.left };
         let value = *self.heap.array(id)?.get(*cursor).ok_or_else(invalid)?;

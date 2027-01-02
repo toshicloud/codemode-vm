@@ -149,7 +149,11 @@ enum IterStep {
 
 enum Poll {
     Step(IterStep),
-    Call { callback: Value, this: Value, args: Value },
+    Call {
+        callback: Value,
+        this: Value,
+        args: Option<[Value; 2]>,
+    },
 }
 
 struct IterPlan {
@@ -250,9 +254,9 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let values = self.heap.array(args)?;
+        let values = args.values(self)?;
         let a = values.first().copied().unwrap_or(Value::UNDEFINED);
         let argc = values.len();
         match method {
@@ -261,7 +265,7 @@ impl Vm {
                 self.fuel.consume(argc as u64)?;
                 let mut sources = Vec::new();
                 for i in 0..argc {
-                    let v = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let v = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     let iter = self.iter_from_value(v)?;
                     self.bytes.push(&mut sources, iter)?;
                 }
@@ -467,16 +471,6 @@ impl Vm {
         Ok(true)
     }
 
-    fn callback_argv(&mut self, values: &[Value]) -> Exec<Value> {
-        let args = self.array()?;
-        for &v in values {
-            self.fuel.consume(1)?;
-            self.append(args, v)?;
-        }
-        Ok(args)
-    }
-
-
     fn iterator_done(&self, id: Id) -> Exec<bool> {
         match self.heap.get(id)? {
             Cell::Iterator(data) => Ok(data.done),
@@ -525,7 +519,10 @@ impl Vm {
                     d.waiting = true;
                     self.push(this)?;
                     self.push(callback)?;
-                    self.push(args)?;
+                    if let Some([item, index]) = args {
+                        self.push(item)?;
+                        self.push(index)?;
+                    }
                     return Ok(Flow::Normal);
                 }
                 Poll::Step(IterStep::Done) => {
@@ -547,14 +544,15 @@ impl Vm {
         stage: TermStage,
         callback: Value,
         this: Value,
-        args: Value,
+        args: &[Value],
     ) -> Exec {
         d.waiting = true;
         it.terminal_callback = true;
         it.term_stage = stage;
         self.push(this)?;
         self.push(callback)?;
-        self.push(args)?;
+        self.bytes.grow_vec(&mut self.stack, args.len())?;
+        self.stack.extend_from_slice(args);
         Ok(())
     }
 
@@ -582,7 +580,7 @@ impl Vm {
             IterMode::ArrayFrom => {
                 if it.mapped {
                     d.current = v;
-                    let args = self.callback_argv(&[v, Value::number(d.index as f64)])?;
+                    let args = &[v, Value::number(d.index as f64)];
                     let (cb, this) = (d.callback, d.this);
                     self.request_terminal(d, it, TermStage::ArrayFromMap, cb, this, args)?;
                     Ok(Some(Flow::Normal))
@@ -622,7 +620,7 @@ impl Vm {
                     IterMode::Every => TermStage::Every,
                     _ => TermStage::Find,
                 };
-                let args = self.callback_argv(&[v, Value::number(d.index as f64)])?;
+                let args = &[v, Value::number(d.index as f64)];
                 let cb = d.callback;
                 self.request_terminal(d, it, stage, cb, Value::UNDEFINED, args)?;
                 Ok(Some(Flow::Normal))
@@ -636,7 +634,7 @@ impl Vm {
                 } else {
                     d.current = v;
                     let acc = d.output;
-                    let args = self.callback_argv(&[acc, v, Value::number(d.index as f64)])?;
+                    let args = &[acc, v, Value::number(d.index as f64)];
                     let cb = d.callback;
                     self.request_terminal(d, it, TermStage::Reduce, cb, Value::UNDEFINED, args)?;
                     Ok(Some(Flow::Normal))
@@ -715,7 +713,12 @@ impl Vm {
                 let args = self.array()?;
                 self.append(args, d.output)?;
                 let args_id = args.id().ok_or_else(invalid)?;
-                Ok(Flow::Return(self.promise_call(chunk, method, Value::UNDEFINED, args_id)?))
+                Ok(Flow::Return(self.promise_call(
+                    chunk,
+                    method,
+                    Value::UNDEFINED,
+                    Args::Heap(args_id),
+                )?))
             }
         }
     }

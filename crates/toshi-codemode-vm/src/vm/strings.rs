@@ -154,8 +154,8 @@ impl Vm {
         Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
     }
 
-    fn string_raw(&mut self, args: Id) -> Exec<Value> {
-        let args_ref = self.heap.array(args)?;
+    fn string_raw(&mut self, args: Args) -> Exec<Value> {
+        let args_ref = args.values(self)?;
         let sub_count = args_ref.len().saturating_sub(1);
         let template = args_ref.first().copied().unwrap_or(Value::UNDEFINED);
         if template.nullish() {
@@ -195,11 +195,7 @@ impl Vm {
                 break;
             }
             if next_index < sub_count {
-                let sub = *self
-                    .heap
-                    .array(args)?
-                    .get(next_index + 1)
-                    .ok_or_else(invalid)?;
+                let sub = *args.values(self)?.get(next_index + 1).ok_or_else(invalid)?;
                 let sub_text = self.stringify(sub)?;
                 label = label.join(sub.label).join(sub_text.label);
                 let ss = self.heap.text(sub_text)?;
@@ -214,17 +210,17 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
         if matches!(method, "String.fromCharCode" | "String.fromCodePoint") {
-            let count = self.heap.array(args)?.len();
+            let count = args.values(self)?.len();
             let mut text = String::new();
             self.bytes.grow_string(&mut text, count.saturating_mul(4))?;
             let mut label = Label::TRUSTED_LOCAL;
             let mut high: Option<u32> = None;
             for i in 0..count {
                 self.fuel.consume(1)?;
-                let item = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                let item = *args.values(self)?.get(i).ok_or_else(invalid)?;
                 label = label.join(self.heap.label(item)?);
                 let n = self.number(item)?;
                 let mut code = if method == "String.fromCharCode" {
@@ -265,7 +261,7 @@ impl Vm {
             return Err(exception("TypeError", "missing string receiver"));
         }
         let text = self.stringify(receiver)?;
-        let args = self.heap.array(args)?;
+        let args = args.values(self)?;
         let first = args.first().copied().unwrap_or(Value::UNDEFINED);
         let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let mut label = text.label.join(first.label);

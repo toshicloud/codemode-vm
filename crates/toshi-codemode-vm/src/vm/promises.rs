@@ -573,19 +573,11 @@ impl Vm {
             ..Default::default()
         };
         self.heap.tasks.idle = false;
-        let args = self.array()?;
-        self.append(
-            args,
-            Value::new(Kind::Native(Native::PromiseResolve(out, token))).tagged(label),
-        )?;
-        self.append(
-            args,
-            Value::new(Kind::Native(Native::PromiseReject(out, token))).tagged(label),
-        )?;
         self.push(value)?;
         self.push(then)?;
-        self.push(args)?;
-        if let Err(e) = self.call(chunk) {
+        self.push(Value::new(Kind::Native(Native::PromiseResolve(out, token))).tagged(label))?;
+        self.push(Value::new(Kind::Native(Native::PromiseReject(out, token))).tagged(label))?;
+        if let Err(e) = self.invoke(chunk, false, Some(2)) {
             if let VmError::Exception {
                 kind,
                 message,
@@ -608,9 +600,9 @@ impl Vm {
         chunk: &Chunk,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let args = self.heap.array(args)?;
+        let args = args.values(self)?;
         let first = args.first().copied().unwrap_or(Value::UNDEFINED);
         let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         if method == "resolve" {

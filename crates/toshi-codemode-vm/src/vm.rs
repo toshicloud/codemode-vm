@@ -46,6 +46,7 @@ mod control;
 mod diagnostics;
 mod output;
 mod properties;
+use builtins::Args;
 use control::{Flow, Frame, Handler};
 
 type Exec<T = ()> = Result<T, VmError>;
@@ -334,10 +335,12 @@ impl Vm {
         loop {
             self.fuel.consume(1)?;
             if self.heap.due(&self.bytes) {
+                std::hint::cold_path();
                 self.collect()?;
             }
             #[cfg(feature = "indirect-eval")]
             if let Some(source) = self.session.eval.take() {
+                std::hint::cold_path();
                 match self.indirect(program.chunk_mut(), source) {
                     Ok(()) => continue,
                     Err(VmError::Exception {
@@ -359,6 +362,7 @@ impl Vm {
                     return Ok(result);
                 }
                 if self.fuel.consumed() - start >= SLICE {
+                    std::hint::cold_path();
                     return Ok(StepResult::Yielded);
                 }
                 continue;
@@ -388,10 +392,14 @@ impl Vm {
                     message,
                     label,
                 }) => {
+                    std::hint::cold_path();
                     let value = self.exception_value(&program.chunk, kind, message, label)?;
                     Flow::Throw(value)
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    std::hint::cold_path();
+                    return Err(e);
+                }
             };
             if !matches!(flow, Flow::Normal)
                 && let Some(result) = self.unwind(&program.chunk, flow)?
@@ -399,28 +407,10 @@ impl Vm {
                 return Ok(result);
             }
             if self.fuel.consumed() - start >= SLICE {
+                std::hint::cold_path();
                 return Ok(StepResult::Yielded);
             }
         }
-    }
-
-    pub(super) fn exception_value(
-        &mut self,
-        chunk: &Chunk,
-        kind: &'static str,
-        message: Cow<'static, str>,
-        label: Label,
-    ) -> Exec<Value> {
-        let msg = match message {
-            Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
-            Cow::Owned(s) => {
-                self.fuel.consume(s.len() as u64)?;
-                self.bytes.try_alloc(s.capacity())?;
-                Value::new(Kind::Text(self.alloc(Cell::Text(s))?)).tagged(label)
-            }
-        };
-        self.make_error(Some(chunk), kind, msg)
-            .map(|v| v.tagged(label))
     }
 
     fn push(&mut self, v: Value) -> Exec {
@@ -595,22 +585,13 @@ impl Vm {
                 })?;
                 self.push(Value::new(Kind::Function(id)))?;
             }
-            Argument(i) => {
-                let v = self
-                    .heap
-                    .array(self.frame.args.ok_or_else(invalid)?)?
-                    .get(i as usize)
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
+            Argument(i) => self.push(self.frame.argument(self, i)?)?,
+            Rest(i) => {
+                let v = self.rest(i)?;
                 self.push(v)?;
             }
-            Rest(i) | Slice(i) => {
-                let id = if matches!(op, Rest(_)) {
-                    self.frame.args
-                } else {
-                    self.pop()?.id()
-                }
-                .ok_or_else(invalid)?;
+            Slice(i) => {
+                let id = self.pop()?.id().ok_or_else(invalid)?;
                 let v = self.array()?;
                 self.extend(v, id, i as usize)?;
                 self.push(v)?;
@@ -739,9 +720,15 @@ impl Vm {
                 }
                 self.push(v)?;
             }
-            Call => self.call(chunk)?,
+            Call => self.invoke(chunk, false, None)?,
+            Construct => self.invoke(chunk, true, None)?,
+            CallN(n) => self.invoke(chunk, false, Some(n.into()))?,
+            ConstructN(n) => self.invoke(chunk, true, Some(n.into()))?,
             Return => return Ok(Flow::Return(self.pop()?)),
-            Throw => return Ok(Flow::Throw(self.pop()?)),
+            Throw => {
+                std::hint::cold_path();
+                return Ok(Flow::Throw(self.pop()?));
+            }
             Jump(to) => self.frame.pc = to,
             Branch(test, to) => {
                 let v = self.pop()?;
@@ -795,7 +782,6 @@ impl Vm {
             },
             Await => self.pause()?,
             Tick => return self.tick(chunk),
-            Construct => self.invoke(chunk, true)?,
             Constructor(Some(i)) => {
                 let Some(crate::bytecode::Constant::Text(name)) = chunk.pool.get(i as usize) else {
                     return Err(invalid());

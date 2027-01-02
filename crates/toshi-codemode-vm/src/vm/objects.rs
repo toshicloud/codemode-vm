@@ -160,13 +160,13 @@ impl Vm {
         &mut self,
         method: &'static str,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
         let handle = self.host_handle(receiver)?;
         if method == "Host.toString" {
             return self.host_string(receiver);
         }
-        let args = self.heap.array(args)?;
+        let args = args.values(self)?;
         let a = args.first().copied().unwrap_or(Value::UNDEFINED);
         let b = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let label = receiver.label.join(a.label).join(b.label);
@@ -186,11 +186,7 @@ impl Vm {
         }
         let file = handle.downcast_ref::<FileView>().ok_or_else(bad_receiver)?;
         let result = match method {
-            "Host.json" => {
-                let input = self.array()?;
-                self.append(input, receiver)?;
-                self.json_call("JSON.parse", receiver, input.id().ok_or_else(invalid)?)?
-            }
+            "Host.json" => self.parse_value(receiver)?,
             "Host.slice" => {
                 let start = self.number(a)? as i64;
                 let end = if b.kind == Kind::Undefined {

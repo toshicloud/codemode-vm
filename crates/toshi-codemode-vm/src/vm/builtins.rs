@@ -26,6 +26,98 @@ pub(super) fn prototype_methods(name: &str) -> &'static [(&'static str, &'static
     }
 }
 
+/// Fixed calls keep [receiver, callee, ...args] immediately below the locals.
+/// Spread calls already own an arena array. Synthetic frames own neither.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Args {
+    Empty,
+    Stack(u32),
+    Heap(Id),
+}
+
+impl Args {
+    pub(super) fn values_at(self, vm: &Vm, end: usize) -> Exec<&[Value]> {
+        match self {
+            Self::Stack(len) => {
+                let start = end.checked_sub(len as usize).ok_or_else(invalid)?;
+                vm.stack.get(start..end).ok_or_else(invalid)
+            }
+            Self::Heap(id) => vm.heap.array(id),
+            Self::Empty => Ok(&[]),
+        }
+    }
+
+    // Synchronous native calls keep their arguments at the stack top.
+    pub(super) fn values(self, vm: &Vm) -> Exec<&[Value]> {
+        self.values_at(vm, vm.stack.len())
+    }
+
+    pub(super) fn first(self, vm: &Vm) -> Exec<Value> {
+        Ok(self
+            .values(vm)?
+            .first()
+            .copied()
+            .unwrap_or(Value::UNDEFINED))
+    }
+
+    // Function.call and Promise.try both consume the first argument and
+    // forward the rest. Reuse the call prefix, including for zero arguments.
+    pub(super) fn forward(
+        self,
+        vm: &mut Vm,
+        base: usize,
+        receiver: Value,
+        callee: Value,
+    ) -> Exec<u32> {
+        let count = self.values(vm)?.len().saturating_sub(1);
+        vm.fuel.consume(count as u64)?;
+        match self {
+            Self::Stack(n) => {
+                vm.stack[base] = receiver;
+                vm.stack[base + 1] = callee;
+                if n != 0 {
+                    vm.stack.remove(base + 2);
+                }
+            }
+            Self::Heap(id) => {
+                vm.bytes.grow_vec(&mut vm.stack, count + 2)?;
+                vm.stack.extend_from_slice(&[receiver, callee]);
+                if count != 0 {
+                    vm.stack.extend_from_slice(&vm.heap.array(id)?[1..]);
+                }
+            }
+            Self::Empty => return Err(invalid()),
+        }
+        u32::try_from(count).map_err(|_| invalid())
+    }
+
+    pub(super) fn append_to(self, vm: &mut Vm, arr: Value, end: usize, skip: usize) -> Exec {
+        if let Self::Heap(id) = self {
+            return vm.extend(arr, id, skip);
+        }
+        let len = self.values_at(vm, end)?.len();
+        vm.fuel.consume(len.saturating_sub(skip) as u64)?;
+        for i in skip..len {
+            let item = vm.stack[end - len + i];
+            vm.append(arr, item)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn materialize(self, vm: &mut Vm, end: usize, skip: usize) -> Exec<Value> {
+        let arr = vm.array()?;
+        self.append_to(vm, arr, end, skip)?;
+        Ok(arr)
+    }
+
+    pub(super) fn into_array(self, vm: &mut Vm) -> Exec<Value> {
+        match self {
+            Self::Heap(id) => Ok(Value::new(Kind::Array(id))),
+            _ => self.materialize(vm, vm.stack.len(), 0),
+        }
+    }
+}
+
 impl Vm {
     pub(super) fn builtin_get(&mut self, obj: Value, key: Value) -> Exec<Option<Value>> {
         let name = self.heap.text(key)?;
@@ -130,12 +222,96 @@ impl Vm {
             _ => Ok(None),
         }
     }
-    pub(super) fn builtin_call(
+
+    pub(super) fn exception_value(
         &mut self,
-        method: &'static str,
-        receiver: Value,
-        args: Id,
+        chunk: &Chunk,
+        kind: &'static str,
+        message: Cow<'static, str>,
+        label: Label,
     ) -> Exec<Value> {
+        let msg = match message {
+            Cow::Borrowed(s) => Value::new(Kind::Static(s)).tagged(label),
+            Cow::Owned(s) => {
+                self.fuel.consume(s.len() as u64)?;
+                self.bytes.try_alloc(s.capacity())?;
+                Value::new(Kind::Text(self.alloc(Cell::Text(s))?)).tagged(label)
+            }
+        };
+        self.make_error(Some(chunk), kind, msg)
+            .map(|v| v.tagged(label))
+    }
+
+    pub(super) fn invoke_native(
+        &mut self,
+        chunk: &Chunk,
+        n: Native,
+        receiver: Value,
+        args: Args,
+        construct: bool,
+        base: usize,
+    ) -> Exec {
+        let result = match n {
+            Native::Define => self.define(chunk, args)?,
+            #[cfg(feature = "indirect-eval")]
+            Native::Eval => {
+                if !self.config.allow_eval {
+                    return Err(exception("ReferenceError", "eval is not defined"));
+                }
+                let v = args.first(self)?;
+                if v.string() {
+                    self.stack.truncate(base);
+                    self.session.eval = Some(v);
+                    return Ok(());
+                }
+                v
+            }
+            Native::PromiseMethod("try") => {
+                if receiver.kind != Kind::Native(Native::Promise) {
+                    return Err(exception(
+                        "TypeError",
+                        "Promise.try requires Promise constructor receiver",
+                    ));
+                }
+                return self.promise_try(chunk, args, base);
+            }
+            Native::PromiseMethod(method @ ("all" | "allSettled" | "race" | "any"))
+                if matches!(args.first(self)?.kind, Kind::Iterator(_)) =>
+            {
+                let iter = args.first(self)?;
+                self.stack.truncate(base);
+                return self.start_iter_promise_aggregate(method, iter);
+            }
+            Native::Builtin("Date") if !construct => self.date_call_as_function()?,
+            Native::Builtin(name) => {
+                if !construct
+                    && matches!(
+                        name,
+                        "Map"
+                            | "Set"
+                            | "URL"
+                            | "URLSearchParams"
+                            | "Uint8Array"
+                            | "TextEncoder"
+                            | "TextDecoder"
+                    )
+                {
+                    return Err(exception("TypeError", "constructor requires new"));
+                }
+                if self.start_callback(name, receiver, args)? {
+                    // The driver now owns the inputs it needs.
+                    self.stack.truncate(base);
+                    self.frame.base = base;
+                    return Ok(());
+                }
+                self.builtin_call(name, receiver, args)?
+            }
+            _ => self.native(chunk, n, receiver, args)?,
+        };
+        self.stack.truncate(base);
+        self.push(result)
+    }
+    fn builtin_call(&mut self, method: &'static str, receiver: Value, args: Args) -> Exec<Value> {
         match method.split('.').next() {
             Some(
                 "TextEncoder" | "TextDecoder" | "encodeURI" | "decodeURI" | "encodeURIComponent"
@@ -204,13 +380,8 @@ impl Vm {
         self.match_metadata(array, raw, Value::new(Kind::Hole), Value::UNDEFINED)
     }
 
-    fn structured_clone_call(&mut self, args: Id) -> Exec<Value> {
-        let root = self
-            .heap
-            .array(args)?
-            .first()
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
+    fn structured_clone_call(&mut self, args: Args) -> Exec<Value> {
+        let root = args.first(self)?;
         let mut memo = Vec::new();
         let mut work = Vec::new();
         let result = self.clone_graph(root, &mut memo, &mut work);
@@ -388,7 +559,7 @@ fn structured_clone_charges_regexp_text() -> Exec {
     vm.append(args, regexp)?;
     vm.bytes.try_alloc(vm.bytes.remaining() - 2048)?;
     assert!(matches!(
-        vm.structured_clone_call(args.id().ok_or_else(invalid)?),
+        vm.structured_clone_call(Args::Heap(args.id().ok_or_else(invalid)?)),
         Err(VmError::OutOfMemory {
             requested: 4096,
             ..

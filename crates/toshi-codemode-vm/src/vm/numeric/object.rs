@@ -59,7 +59,7 @@ impl Vm {
     pub(super) fn object_call(
         &mut self,
         method: &str,
-        args: Id,
+        args: Args,
         a: Value,
         b: Value,
     ) -> Exec<Value> {
@@ -134,9 +134,9 @@ impl Vm {
                 Ok(out)
             }
             "Object.assign" => {
-                for i in 1..self.heap.array(args)?.len() {
+                for i in 1..args.values(self)?.len() {
                     self.fuel.consume(1)?;
-                    let src = *self.heap.array(args)?.get(i).ok_or_else(invalid)?;
+                    let src = *args.values(self)?.get(i).ok_or_else(invalid)?;
                     self.for_own(src, |vm, key, value| vm.set(a, key, value))?;
                 }
                 Ok(a)

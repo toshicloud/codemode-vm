@@ -624,13 +624,8 @@ impl Vm {
         self.set(error, Value::new(Kind::Static("message")), message)?;
         Ok(error.tagged(message.label))
     }
-    pub(super) fn error_is_error(&mut self, args: Id) -> Exec<Value> {
-        let value = self
-            .heap
-            .array(args)?
-            .first()
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
+    pub(super) fn error_is_error(&mut self, args: Args) -> Exec<Value> {
+        let value = args.first(self)?;
         let is = match value.kind {
             Kind::Object(id) => matches!(self.heap.get(id)?, Cell::Object(_, Some(_))),
             _ => false,
@@ -660,9 +655,9 @@ impl Vm {
         chunk: &Chunk,
         n: Native,
         receiver: Value,
-        args: Id,
+        args: Args,
     ) -> Exec<Value> {
-        let values = self.heap.array(args)?;
+        let values = args.values(self)?;
         let first = values.first().copied().unwrap_or(Value::UNDEFINED);
         let empty = values.is_empty();
         match n {
@@ -671,16 +666,8 @@ impl Vm {
             }
             #[cfg(feature = "indirect-eval")]
             Native::Eval => Err(exception("TypeError", "invalid eval context")),
-            Native::Builtin(name) => self.builtin_call(name, receiver, args),
-            Native::PromiseMethod(method) => {
-                if matches!(method, "all" | "allSettled" | "race" | "any")
-                    && matches!(first.kind, Kind::Iterator(_))
-                {
-                    self.start_iter_promise_aggregate(method, first)?;
-                    return Ok(Value::UNDEFINED);
-                }
-                self.promise_call(chunk, method, receiver, args)
-            }
+            Native::Builtin(_) => Err(invalid()),
+            Native::PromiseMethod(method) => self.promise_call(chunk, method, receiver, args),
             Native::PromiseResolve(id, token) => {
                 self.resolve_once(id, token, Reply::ok(first))?;
                 Ok(Value::UNDEFINED)
@@ -709,11 +696,11 @@ impl Vm {
                     self.set(array, Value::new(Kind::Static("length")), first)?;
                     Ok(array)
                 } else {
-                    Ok(Value::new(Kind::Array(args)))
+                    args.into_array(self)
                 }
             }
             Native::Push => {
-                self.extend(receiver, args, 0)?;
+                args.append_to(self, receiver, self.stack.len(), 0)?;
                 let Kind::Array(id) = receiver.kind else {
                     return Err(exception("TypeError", "expected array"));
                 };
@@ -737,9 +724,8 @@ impl Vm {
                 Ok(err.tagged(self.heap.label(errors)?))
             }
             Native::Error(kind) => {
-                let options = self
-                    .heap
-                    .array(args)?
+                let options = args
+                    .values(self)?
                     .get(1)
                     .copied()
                     .unwrap_or(Value::UNDEFINED);

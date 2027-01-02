@@ -542,7 +542,7 @@ impl Vm {
                 0 => k,
                 1 => v,
                 2 => { let p = self.array()?; self.append(p, k)?; self.append(p, v)?; p.tagged(obj.label) }
-                _ => { let a = self.array()?; self.append(a, v)?; self.append(a, k)?; self.append(a, obj)?; a }
+                _ => { self.append(out, v)?; k }
             };
             self.append(out, item)?;
         }
@@ -585,9 +585,10 @@ impl Vm {
             _ => Ok(None),
         }
     }
-    pub(super) fn url_call(&mut self, method: &'static str, receiver: Value, args: Id) -> Exec<Value> {
-        let a = self.heap.array(args)?.first().copied().unwrap_or(Value::UNDEFINED);
-        let b = self.heap.array(args)?.get(1).copied().unwrap_or(Value::UNDEFINED);
+    pub(super) fn url_call(&mut self, method: &'static str, receiver: Value, args: Args) -> Exec<Value> {
+        let values = args.values(self)?;
+        let a = values.first().copied().unwrap_or(Value::UNDEFINED);
+        let b = values.get(1).copied().unwrap_or(Value::UNDEFINED);
         match method {
             "URL" | "URL.canParse" => {
                 let iv = self.stringify(a)?;
