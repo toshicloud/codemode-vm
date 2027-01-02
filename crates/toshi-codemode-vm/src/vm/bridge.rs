@@ -2,6 +2,7 @@
 //! cancellation, timers and delivery of responses. No future is parked here.
 use super::*;
 use crate::{CallDisposition, CallId, EffectClass};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,14 @@ pub(super) struct Bridge {
     pub cleanup: FuelBudget,
     pub reserved: usize,
     pub effects: Vec<(String, EffectClass)>,
+    pub effects_map: HashMap<String, EffectClass>,
+    pub effects_map_bytes: usize,
     pub started: Instant,
     pub deadline: Option<Instant>,
     pub now: u64,
     pub pending: Option<StepResult>,
     pub cancelled: Vec<CallId>,
-    pub call_sites: Vec<Option<String>>,
+    pub call_sites: Vec<Option<diagnostics::CallSite>>,
     pub suspensions: usize,
     pub quiesce: u64,
 }
@@ -27,6 +30,8 @@ impl Default for Bridge {
             cleanup: FuelBudget::new(0),
             reserved: 0,
             effects: Vec::new(),
+            effects_map: HashMap::new(),
+            effects_map_bytes: 0,
             started: Instant::now(),
             deadline: None,
             now: 0,
@@ -45,10 +50,85 @@ impl Vm {
     pub fn register_tool(&mut self, name: &str, effect: EffectClass) -> Exec {
         if let Some((_, class)) = self.bridge.effects.iter_mut().find(|(k, _)| k == name) {
             *class = effect;
+            if let Some(slot) = self.bridge.effects_map.get_mut(name) {
+                *slot = effect;
+            }
             return Ok(());
         }
         let key = self.bytes.copy(name)?;
-        self.bytes.push(&mut self.bridge.effects, (key, effect))
+        let synced = self.bridge.effects_map.len() == self.bridge.effects.len();
+        self.bytes.push(&mut self.bridge.effects, (key, effect))?;
+        if synced {
+            self.insert_effect_map(name, effect)?;
+        }
+        Ok(())
+    }
+
+    fn effects_map_cost(cap: usize) -> usize {
+        cap.saturating_mul(size_of::<(String, EffectClass)>().saturating_add(1))
+    }
+
+    fn insert_effect_map(&mut self, name: &str, effect: EffectClass) -> Exec {
+        let key = self.bytes.copy(name)?;
+        let old_cap = self.bridge.effects_map.capacity();
+        if self.bridge.effects_map.try_reserve(1).is_err() {
+            self.bytes.release(key.capacity());
+            return Err(VmError::OutOfMemory {
+                requested: size_of::<(String, EffectClass)>(),
+                used: self.bytes.used(),
+                limit: self.bytes.limit(),
+            });
+        }
+        let new_cap = self.bridge.effects_map.capacity();
+        let extra = Self::effects_map_cost(new_cap.saturating_sub(old_cap));
+        if extra > 0
+            && let Err(err) = self.bytes.try_alloc(extra)
+        {
+            self.bytes.release(key.capacity());
+            return Err(err);
+        }
+        self.bridge.effects_map_bytes = self
+            .bridge
+            .effects_map_bytes
+            .saturating_add(extra)
+            .saturating_add(key.capacity());
+        self.bridge.effects_map.insert(key, effect);
+        Ok(())
+    }
+
+    fn sync_effects_map(&mut self) -> Exec {
+        if self.bridge.effects_map.len() == self.bridge.effects.len() {
+            return Ok(());
+        }
+        self.bridge.effects_map.clear();
+        let old_bytes = std::mem::take(&mut self.bridge.effects_map_bytes);
+        self.bytes.release(old_bytes);
+        self.bridge.effects_map = HashMap::new();
+        let count = self.bridge.effects.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if self.bridge.effects_map.try_reserve(count).is_err() {
+            return Err(VmError::OutOfMemory {
+                requested: Self::effects_map_cost(count),
+                used: self.bytes.used(),
+                limit: self.bytes.limit(),
+            });
+        }
+        let table_bytes = Self::effects_map_cost(self.bridge.effects_map.capacity());
+        self.bytes.try_alloc(table_bytes)?;
+        self.bridge.effects_map_bytes = table_bytes;
+        for i in 0..count {
+            let (name, effect) = &self.bridge.effects[i];
+            let key = self.bytes.copy(name)?;
+            let effect = *effect;
+            self.bridge.effects_map_bytes = self
+                .bridge
+                .effects_map_bytes
+                .saturating_add(key.capacity());
+            self.bridge.effects_map.insert(key, effect);
+        }
+        Ok(())
     }
     /// Set the maximum time in milliseconds to wait for in-flight mutations.
     pub fn set_quiesce_ms(&mut self, ms: u64) {
@@ -110,18 +190,17 @@ impl Vm {
             Native::Tool(id)
         })))
     }
-    pub(super) fn dispatch_tool(&mut self, chunk: &Chunk, path: Id, args: Value) -> Exec<Value> {
+    pub(super) fn dispatch_tool(&mut self, _chunk: &Chunk, path: Id, args: Value) -> Exec<Value> {
         let (args, label) = self.tool_args_json(args)?;
+        self.sync_effects_map()?;
         let name = self.heap.text(Value::new(Kind::Text(path)))?;
-        let mut found = None;
-        for (tool, class) in &self.bridge.effects {
-            self.fuel.consume(1 + name.len().min(tool.len()) as u64)?;
-            if tool == name {
-                found = Some(*class);
-                break;
-            }
-        }
-        let effect = found.ok_or_else(|| exception("ToolError", "unknown host tool"))?;
+        self.fuel.consume(1)?;
+        let effect = self
+            .bridge
+            .effects_map
+            .get(name)
+            .copied()
+            .ok_or_else(|| exception("ToolError", "unknown host tool"))?;
         let request = ToolCallPolicyRequest {
             tool: name,
             effect,
@@ -153,61 +232,29 @@ impl Vm {
         };
         self.bytes.try_alloc(reserve)?;
         self.bridge.reserved = self.bridge.reserved.saturating_add(reserve);
-        let call_site = self.capture_call_site(chunk)?;
-        let site_cap = call_site.capacity();
-        if let Err(err) = self.bytes.grow_vec(&mut self.bridge.call_sites, 1) {
-            self.bytes.release(site_cap);
-            return Err(err);
-        }
+        let call_site = self.capture_call_site()?;
+        self.bytes.grow_vec(&mut self.bridge.call_sites, 1)?;
         let name = self.heap.text(Value::new(Kind::Text(path)))?;
-        let call = match self.nursery.try_register(
+        let call = self.nursery.try_register(
             name,
             args,
             label,
             effect,
             &mut self.bytes,
             &mut self.fuel,
-        ) {
-            Ok(call) => call,
-            Err(err) => {
-                self.bytes.release(site_cap);
-                return Err(err);
-            }
-        };
-        let idx = match call.index().ok_or_else(invalid) {
-            Ok(idx) => idx,
-            Err(err) => {
-                self.bytes.release(site_cap);
-                return Err(err);
-            }
-        };
+        )?;
+        let idx = call.index().ok_or_else(invalid)?;
         let site_needed = (idx + 1).saturating_sub(self.bridge.call_sites.len());
-        if site_needed > 0
-            && let Err(err) = self.bytes.grow_vec(&mut self.bridge.call_sites, site_needed)
-        {
-            self.bytes.release(site_cap);
-            return Err(err);
+        if site_needed > 0 {
+            self.bytes.grow_vec(&mut self.bridge.call_sites, site_needed)?;
         }
         let slot_needed = (idx + 1).saturating_sub(self.heap.tasks.call_slots.len());
-        if slot_needed > 0
-            && let Err(err) = self
-                .bytes
-                .grow_vec(&mut self.heap.tasks.call_slots, slot_needed)
-        {
-            self.bytes.release(site_cap);
-            return Err(err);
+        if slot_needed > 0 {
+            self.bytes
+                .grow_vec(&mut self.heap.tasks.call_slots, slot_needed)?;
         }
-        if let Err(err) = self.bytes.grow_vec(&mut self.heap.tasks.calls, 1) {
-            self.bytes.release(site_cap);
-            return Err(err);
-        }
-        let id = match self.promise() {
-            Ok(id) => id,
-            Err(err) => {
-                self.bytes.release(site_cap);
-                return Err(err);
-            }
-        };
+        self.bytes.grow_vec(&mut self.heap.tasks.calls, 1)?;
+        let id = self.promise()?;
         let promise = self.state_mut(id)?;
         promise.host = Some(call);
         promise.has_host = true;
@@ -319,6 +366,75 @@ impl Vm {
         )
     }
 
+    /// Deliver a shared UTF-8 string directly as a zero-copy `Cell::Shared`
+    /// arena entry without copying bytes into `serde_json::Value` or `Cell::Text`.
+    /// When snapshot recording is enabled, the JSON-encoded form is appended to
+    /// the replay journal (charging `ByteBudget` and `FuelBudget` accordingly).
+    pub fn resume_shared_str(
+        &mut self,
+        id: CallId,
+        text: std::sync::Arc<str>,
+        label: Label,
+    ) -> Exec {
+        let Some(target) = self.delivery(id, true)? else {
+            return Ok(());
+        };
+        let v = Value::new(Kind::Text(self.alloc(Cell::Shared(text))?)).tagged(label);
+        #[cfg(feature = "snapshots")]
+        let event = if self.config.record_snapshots {
+            Some(snapshot::Event {
+                step: self.session.steps,
+                call: id,
+                data: self.json_text(v)?,
+                error: None,
+                meter: None,
+                tool_step: None,
+                label,
+            })
+        } else {
+            None
+        };
+        self.accept(
+            id,
+            target,
+            Reply::ok(v),
+            #[cfg(feature = "snapshots")]
+            event,
+        )
+    }
+
+    /// Stream a JSON text reply directly into VM arena cells via
+    /// `serde_json::Deserializer::from_str`, bypassing intermediate
+    /// `serde_json::Value` tree allocation and drop. Enforces nesting depth,
+    /// `ByteBudget`, `FuelBudget`, provenance `label`, and snapshot journaling.
+    pub fn resume_json_str(&mut self, id: CallId, json: &str, label: Label) -> Exec {
+        let Some(target) = self.delivery(id, true)? else {
+            return Ok(());
+        };
+        let v = self.import_json_str(json, label)?;
+        #[cfg(feature = "snapshots")]
+        let event = if self.config.record_snapshots {
+            Some(snapshot::Event {
+                step: self.session.steps,
+                call: id,
+                data: self.bytes.copy(json)?,
+                error: None,
+                meter: None,
+                tool_step: None,
+                label,
+            })
+        } else {
+            None
+        };
+        self.accept(
+            id,
+            target,
+            Reply::ok(v),
+            #[cfg(feature = "snapshots")]
+            event,
+        )
+    }
+
     /// Deliver an opaque immutable value without projecting the payload to JSON.
     pub fn resume_host(
         &mut self,
@@ -408,14 +524,12 @@ impl Vm {
         )
     }
 
-    fn take_call_site(&mut self, id: CallId) -> Option<String> {
+    fn take_call_site(&mut self, id: CallId) -> Option<diagnostics::CallSite> {
         self.bridge.call_sites.get_mut(id.index()?)?.take()
     }
 
     fn drop_call_site(&mut self, id: CallId) {
-        if let Some(site) = self.take_call_site(id) {
-            self.bytes.release(site.capacity());
-        }
+        let _ = self.take_call_site(id);
     }
 
     fn tool_error(
@@ -428,14 +542,26 @@ impl Vm {
     ) -> Exec<Value> {
         let msg = self.text(message)?.tagged(label);
         let call_site = self.take_call_site(id);
+        let formatted = match (call_site, self.program.take()) {
+            (Some(site), Some(program)) => {
+                let res = self.format_call_site(&program.chunk, site);
+                self.program = Some(program);
+                Some(res?)
+            }
+            (_, Some(program)) => {
+                self.program = Some(program);
+                None
+            }
+            _ => None,
+        };
         let v = self.make_tagged_error_with_site(
             None,
             "ToolError",
             msg,
             Some(id),
-            call_site.as_deref().filter(|s| !s.is_empty()),
+            formatted.as_deref().filter(|s| !s.is_empty()),
         );
-        if let Some(site) = call_site {
+        if let Some(site) = formatted {
             self.bytes.release(site.capacity());
         }
         let v = v?;

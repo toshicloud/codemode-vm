@@ -509,3 +509,45 @@ fn compile_cache_is_thread_safe_across_shared_base_images() {
     }
     assert_eq!(image.compile_cache_stats().0, 1);
 }
+
+#[test]
+fn compile_cache_hash_buckets_preserve_exact_lru_eviction() {
+    let image = BaseImage::default().with_compile_cache_capacity(2, 4096);
+    let s1 = "return 101;";
+    let s2 = "return 202;";
+    let s3 = "return 303;";
+    let _ = image.compile_cached(s1).unwrap();
+    let _ = image.compile_cached(s2).unwrap();
+    // Touch s1 so s2 becomes the least-recently-used entry.
+    let p1 = image.compile_cached(s1).unwrap();
+    let _ = image.compile_cached(s3).unwrap();
+    assert_eq!(image.compile_cache_stats(), (2, s1.len() + s3.len()));
+    // s1 must still be cached (same Arc pointer via ptr_eq on inner source).
+    let p1_again = image.compile_cached(s1).unwrap();
+    assert!(std::ptr::eq(&*p1, &*p1_again));
+    // Recompiling s2 evicts s3 (the LRU entry after touching s1).
+    let _ = image.compile_cached(s2).unwrap();
+    assert_eq!(image.compile_cache_stats(), (2, s1.len() + s2.len()));
+}
+
+#[test]
+fn thread_local_parse_arena_resets_between_small_and_large_scripts() {
+    let opts = CompileOptions {
+        max_script_bytes: 512 * 1024,
+        ..CompileOptions::default()
+    };
+    let big = (0..1_000)
+        .map(|i| format!("const v{i} = {i};"))
+        .collect::<String>()
+        + "return v999;";
+    let p_big = compile_script(&big, &opts).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        max_heap_bytes: 16 * 1024 * 1024,
+        ..Default::default()
+    });
+    vm.load(p_big);
+    assert_eq!(drive(&mut vm).value, json!(999));
+    let p_small = compile_script("return 42;", &opts).unwrap();
+    vm.load(p_small);
+    assert_eq!(drive(&mut vm).value, json!(42));
+}

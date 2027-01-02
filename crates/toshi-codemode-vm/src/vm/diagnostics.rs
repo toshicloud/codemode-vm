@@ -4,8 +4,23 @@ use std::fmt::Write;
 
 const STOP_FRAMES: usize = 10;
 const STOP_NAME_BYTES: usize = 96;
+const SCRIPT_TEMPLATE: u32 = u32::MAX;
 // A bounded resource message plus ten frame strings and their vector slots.
 pub(super) const REPORT_BYTES: usize = 2048;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SiteFrame {
+    pc: u32,
+    template: u32,
+}
+
+/// Compact `Copy` call-site capture stored per in-flight host call.
+/// Formatting is deferred until a host rejection actually builds a `ToolError`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CallSite {
+    frames: [SiteFrame; STOP_FRAMES],
+    len: u8,
+}
 
 fn site<'a>(
     heap: &Arena,
@@ -56,13 +71,48 @@ impl Vm {
         Ok(())
     }
 
-    pub(super) fn capture_call_site(&mut self, chunk: &Chunk) -> Exec<String> {
-        let mut out = String::new();
+    pub(super) fn capture_call_site(&mut self) -> Exec<CallSite> {
+        let mut out = CallSite::default();
         for frame in std::iter::once(&self.frame)
             .chain(self.frames.iter().rev())
             .take(STOP_FRAMES)
         {
-            let (name, loc) = site(&self.heap, chunk, frame)?;
+            let template = if let Kind::Function(id) = frame.callee.kind {
+                let Cell::Closure { template, .. } = self.heap.get(id)? else {
+                    return Err(invalid());
+                };
+                *template
+            } else {
+                SCRIPT_TEMPLATE
+            };
+            out.frames[out.len as usize] = SiteFrame {
+                pc: frame.pc.saturating_sub(1),
+                template,
+            };
+            out.len += 1;
+        }
+        self.fuel.consume(out.len as u64)?;
+        Ok(out)
+    }
+
+    pub(super) fn format_call_site(&mut self, chunk: &Chunk, call_site: CallSite) -> Exec<String> {
+        let mut out = String::new();
+        for frame in &call_site.frames[..call_site.len as usize] {
+            let end = chunk.locations.partition_point(|&(start, _)| start <= frame.pc);
+            let &(_, loc) = chunk.locations[..end].last().ok_or_else(invalid)?;
+            let name = if frame.template != SCRIPT_TEMPLATE {
+                match chunk
+                    .functions
+                    .get(frame.template as usize)
+                    .and_then(|f| f.name)
+                    .and_then(|i| chunk.pool.get(i as usize))
+                {
+                    Some(Constant::Text(name)) => name.as_str(),
+                    _ => "<anonymous>",
+                }
+            } else {
+                "<script>"
+            };
             let name = &name[..name.floor_char_boundary(STOP_NAME_BYTES)];
             self.fuel.consume(1 + name.len() as u64)?;
             self.bytes.grow_string(&mut out, 5)?;
