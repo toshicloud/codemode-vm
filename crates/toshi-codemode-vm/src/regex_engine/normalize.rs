@@ -62,8 +62,14 @@ pub(crate) fn normalize_js_pattern<'a>(
     let mut depth = 0usize;
     let mut escaped = false;
     let mut class = false;
-    for b in pattern.bytes() {
+    let mut lookaround = false;
+    for (i, b) in pattern.bytes().enumerate() {
         if escaped {
+            // The parser also accepts non-JS anchors. Identity escapes must
+            // instead be syntax errors in Unicode mode, not zero-width matches.
+            if unicode && matches!(b, b'A' | b'z' | b'Z') {
+                return Err(VmError::Regex("invalid Unicode regex escape".into()));
+            }
             escaped = false;
             continue;
         }
@@ -72,6 +78,10 @@ pub(crate) fn normalize_js_pattern<'a>(
             b'[' => class = true,
             b']' => class = false,
             b'(' if !class => {
+                lookaround |= matches!(
+                    &pattern.as_bytes()[i + 1..],
+                    [b'?', b'=' | b'!', ..] | [b'?', b'<', b'=' | b'!', ..]
+                );
                 depth += 1;
                 if depth > 64 {
                     return Err(VmError::Regex("pattern nesting limit".into()));
@@ -124,14 +134,32 @@ pub(crate) fn normalize_js_pattern<'a>(
                     std::str::from_utf8(&hex).ok()
                 }
                 Some(b'0') if !raw.get(i + 2).is_some_and(u8::is_ascii_digit) => Some(r"\x00"),
-                Some(b'd') if !unicode => Some(if in_class { "0-9" } else { "[0-9]" }),
-                Some(b'w') if !unicode => Some(if in_class {
+                // In JS, /u alone doesn't expand word characters or digits to Unicode.
+                Some(b'd') => Some(if in_class { "0-9" } else { "[0-9]" }),
+                Some(b'w') => Some(if in_class {
                     "A-Za-z0-9_"
                 } else {
                     "[A-Za-z0-9_]"
                 }),
-                Some(b'D') if !unicode => Some("[^0-9]"),
-                Some(b'W') if !unicode => Some("[^A-Za-z0-9_]"),
+                Some(b'D') => Some("[^0-9]"),
+                Some(b'W') => Some("[^A-Za-z0-9_]"),
+                Some(b'b') if in_class => Some(r"\x08"),
+                Some(b'B') if in_class && !unicode => Some("B"),
+                // In non-Unicode JS these are literals, not Rust's anchors,
+                // directional word boundaries or bell character.
+                Some(b'A' | b'z' | b'Z' | b'<' | b'>' | b'a') if !unicode => {
+                    Some(&pattern[i + 1..i + 2])
+                }
+                // Only disable Unicode for the assertion, never for the text
+                // on either side. The lookaround backend can't switch modes.
+                Some(b'b') if lookaround => {
+                    Some(r"(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))")
+                }
+                Some(b'B') if lookaround => {
+                    Some(r"(?:(?<![A-Za-z0-9_])(?![A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_]))")
+                }
+                Some(b'b') => Some(r"(?-u:\b)"),
+                Some(b'B') => Some(r"(?-u:\B)"),
                 _ => None,
             };
             if let Some(replacement) = replacement {

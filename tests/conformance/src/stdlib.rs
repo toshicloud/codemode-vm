@@ -4,6 +4,10 @@ use std::process::Command;
 #[test]
 fn stdlib_matches_node() -> Result<(), Box<dyn std::error::Error>> {
     let bodies = [
+        r#"return ['naïve café'.match(/\b\w+\b/g),'über uns'.match(/\b[a-z]+\b/gu),'aé'.match(/a\B/),'éΣ'.match(/\B/g)]"#,
+        r#"return ['<div>'.match(/\<div\>/), 'AzZ'.match(/\A/), 'AzZ'.match(/\z/), 'foo'.match(new RegExp('\\<foo\\>'))]"#,
+        r#"return ['éä'.match(/\w/u), 'éA'.match(/[\W]/gu), '٤4'.match(/[\d]/gu), '٤'.match(/\D/u), /[\b]/.test('\b'), /[\B]/.test('B')]"#,
+        r#"return ['A'.match(/[\\A]/), 'a\\b'.match(/\\b/), /\\A/.source, /\bfoo\b/.source, /\<div\>/.source]"#,
         r#"return [/\u0041/.test('A'),/\w/.test('é'),/\d/.test('٤'),/[\w\d]/.test('٤'),/\0/.test('\0'),/[^]/.test('\n'),/[]/.test('A')]"#,
         r#"const r=/a/yusmig; r.lastIndex=2;return [r.flags,r.sticky,r.exec('😺A').index,r.lastIndex,r.test('😺A'),r.lastIndex]"#,
         r#"const re=/(?<k>\w+)=(?<v>\d+)/g;return ['n=42'.replace(re,'$<v>:$<k>'),[...'a=1 n=2'.matchAll(re)].map(m=>m.groups)]"#,
