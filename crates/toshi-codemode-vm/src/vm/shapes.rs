@@ -88,6 +88,15 @@ pub(super) struct ShapeTable {
 }
 
 impl ShapeTable {
+    pub(super) fn bytes(&self) -> usize {
+        self.edges.capacity() * size_of::<Transition>()
+            + self
+                .edges
+                .iter()
+                .map(|edge| edge.key.capacity())
+                .sum::<usize>()
+    }
+
     fn transition(
         &mut self,
         parent: u32,

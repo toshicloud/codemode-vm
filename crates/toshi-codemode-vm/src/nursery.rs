@@ -366,7 +366,11 @@ impl CallNursery {
 
     pub(crate) fn has_active_calls(&self, fuel: &mut FuelBudget) -> Result<bool, VmError> {
         fuel.consume(1)?;
-        Ok(self.queued.len > 0 || self.in_flight.len > 0)
+        Ok(!self.is_idle())
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.queued.len == 0 && self.in_flight.len == 0
     }
 
     fn slot_mut(&mut self, id: CallId) -> Result<&mut NurserySlot, VmError> {

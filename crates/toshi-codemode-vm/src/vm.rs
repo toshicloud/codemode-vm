@@ -33,6 +33,8 @@ mod json;
 mod matching;
 mod numeric;
 mod objects;
+mod persistent;
+pub use persistent::PersistentVar;
 mod session;
 mod shapes;
 #[cfg(feature = "snapshots")]
@@ -181,6 +183,7 @@ pub struct Vm {
     regex: RegexEngine,
     console: Vec<ConsoleEntry>,
     program: Option<Program>,
+    persistent: persistent::Persistence,
     heap: Arena,
     text_constants: Vec<RawValue>,
     shapes: shapes::ShapeTable,
@@ -213,6 +216,7 @@ impl Vm {
             nursery: CallNursery::new(),
             console: Vec::new(),
             program: None,
+            persistent: Default::default(),
             heap: Arena::default(),
             text_constants: Vec::new(),
             shapes: Default::default(),
@@ -269,12 +273,11 @@ impl Vm {
 
     /// Loads a compiled [`Program`] into the VM.
     pub fn load(&mut self, program: Program) {
+        self.persistent = Default::default();
         self.session.begin();
         self.heap = Arena::default();
-        self.match_cache.clear(&mut self.bytes);
         self.random_state = self.config.rng_seed;
-        self.nursery = CallNursery::new();
-        self.nursery.set_quiesce_ms(self.bridge.quiesce);
+        self.reset_turn();
         self.bridge.begin(&mut self.bytes);
         self.text_constants = Vec::new();
         self.shapes = Default::default();
@@ -283,11 +286,6 @@ impl Vm {
         self.method_keys = Vec::new();
         self.frames = Vec::new();
         self.handlers = Vec::new();
-        self.frame = Frame::default();
-        self.console = Vec::new();
-        self.console_bytes = 0;
-        self.fuel = FuelBudget::new(self.config.max_fuel);
-        self.fuel.set_cpu_budget(self.config.cpu_budget);
         self.program = Some(program);
     }
 
@@ -319,6 +317,7 @@ impl Vm {
                 .and_then(|_| self.run_slice(&mut program))
                 .and_then(|step| self.fuel.check_time().map(|()| step));
             self.fuel.end_slice();
+            self.persistent.poisoned |= slice.is_err();
             match slice {
                 Ok(step) => self.shutdown(step),
                 Err(error) if self.bridge.reserved > 0 => {
@@ -329,8 +328,11 @@ impl Vm {
             }
         };
         self.session.record_step(&result);
+        self.persistent.poisoned |= result.is_err();
         if matches!(result, Ok(StepResult::Yielded | StepResult::Suspended(_))) {
             self.program = Some(program);
+        } else if self.persistent.active && !self.persistent.poisoned {
+            self.persistent.base = Some(program);
         }
         result
     }

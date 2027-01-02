@@ -385,7 +385,7 @@ impl Vm {
                 .unwrap_or(0.0)
         };
         #[cfg(feature = "snapshots")]
-        if self.config.record_snapshots {
+        if self.record_replay() {
             self.bytes.push(&mut self.session.date_observations, now)?;
         }
         Ok(now)

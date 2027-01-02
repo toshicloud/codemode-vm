@@ -214,6 +214,11 @@ impl Vm {
     pub fn has_read_secret(&self) -> bool {
         self.session.has_read_secret
     }
+
+    pub(super) fn record_replay(&self) -> bool {
+        self.config.record_snapshots && !self.persistent.active
+    }
+
     /// Last committed label for one key. Failed runs never update saved state.
     pub fn state_label(&self, key: &str) -> Option<Label> {
         self.session
@@ -263,7 +268,7 @@ impl Vm {
         input: JsonValue,
         label: Label,
     ) -> Exec {
-        if self.session.steps != 0 || self.program.is_none() {
+        if self.persistent.base.is_none() && (self.session.steps != 0 || self.program.is_none()) {
             return Err(exception(
                 "TypeError",
                 "host bindings require a fresh loaded program",
@@ -273,7 +278,8 @@ impl Vm {
         // value, and globalThis.state always references the same object.
         if !self.session.prepared {
             let mut program = self.program.take().ok_or_else(invalid)?;
-            self.prepare(&mut program)?;
+            self.prepare(&mut program)
+                .inspect_err(|_| self.persistent.poisoned = true)?;
             self.program = Some(program);
         }
         let target = match destination {
@@ -283,7 +289,7 @@ impl Vm {
         let key = self.text(name)?;
         let value = self.import_json(&input, label)?;
         // Keep the original inputs, not guest mutations, for suspended replay.
-        let entry = if self.config.record_snapshots {
+        let entry = if self.record_replay() {
             let entry = Stored {
                 key: self.bytes.copy(name)?,
                 text: self.json_text(value)?,
@@ -372,6 +378,11 @@ impl Vm {
         }
         self.session.prepared = true;
         self.resize_prop_ics(&program.chunk)?;
+        self.prepare_storage(true)?;
+        self.install_helpers(program)
+    }
+
+    pub(super) fn prepare_storage(&mut self, hydrate: bool) -> Exec {
         // load resets the run budget. Re-account retained session storage
         // before allocating a new realm, even on a restored VM.
         for list in [&self.session.saved, &self.session.helpers] {
@@ -383,18 +394,23 @@ impl Vm {
             }
         }
         self.fuel.consume(self.bridge.effects.len() as u64)?;
-        let saved = std::mem::take(&mut self.session.saved);
-        let result = self.hydrate(&saved);
-        self.session.saved = saved;
-        result?;
+        if hydrate {
+            let saved = std::mem::take(&mut self.session.saved);
+            let result = self.hydrate(&saved);
+            self.session.saved = saved;
+            result?;
+        }
         if !self.session.saved_values.is_empty() {
             self.bytes
                 .try_alloc(self.session.saved_values.capacity() * size_of::<StateEntry>())?;
             let values = std::mem::take(&mut self.session.saved_values);
-            let result = self.hydrate_values(&values);
+            let result = self.prepare_values(&values, hydrate);
             self.session.saved_values = values;
             result?;
         }
+        Ok(())
+    }
+    fn install_helpers(&mut self, program: &mut Program) -> Exec {
         for i in 0..self.session.helpers.len() {
             self.fuel.consume(1)?;
             let def = self.session.helpers.get(i).ok_or_else(invalid)?;
@@ -427,10 +443,13 @@ impl Vm {
         }
         Ok(())
     }
-    fn hydrate_values(&mut self, values: &[StateEntry]) -> Exec {
+    fn prepare_values(&mut self, values: &[StateEntry], hydrate: bool) -> Exec {
         for item in values {
             self.bytes.try_alloc(item.key.capacity())?;
             self.charge_projection(&item.value, 0)?;
+            if !hydrate {
+                continue;
+            }
             let state = self.ensure_state()?;
             let key = self.text(&item.key)?;
             let value = self.import_json(&item.value, item.label)?;

@@ -46,6 +46,11 @@ impl Default for Bridge {
 
 impl Bridge {
     pub(super) fn begin(&mut self, bytes: &mut ByteBudget) {
+        self.reset_calls();
+        bytes.release(bytes.used().saturating_sub(self.effects_bytes()));
+    }
+
+    pub(super) fn reset_calls(&mut self) {
         *self = Self {
             effects: std::mem::take(&mut self.effects),
             effects_map: std::mem::take(&mut self.effects_map),
@@ -53,16 +58,18 @@ impl Bridge {
             quiesce: self.quiesce,
             ..Default::default()
         };
+    }
+
+    pub(super) fn effects_bytes(&self) -> usize {
         // Registrations may precede or follow load. Keep their charges here
         // rather than charging them a second time on the first step.
-        let retained = self.effects_map_bytes
+        self.effects_map_bytes
             + self.effects.capacity() * size_of::<(String, EffectClass)>()
             + self
                 .effects
                 .iter()
                 .map(|(key, _)| key.capacity())
-                .sum::<usize>();
-        bytes.release(bytes.used().saturating_sub(retained));
+                .sum::<usize>()
     }
 
     fn discard_effects_map(&mut self, bytes: &mut ByteBudget) {
@@ -375,7 +382,7 @@ impl Vm {
         };
         let v = self.import_json(&result, label)?;
         #[cfg(feature = "snapshots")]
-        let event = if self.config.record_snapshots {
+        let event = if self.record_replay() {
             Some(snapshot::Event {
                 step: self.session.steps,
                 call: id,
@@ -412,7 +419,7 @@ impl Vm {
         };
         let v = Value::new(Kind::Text(self.alloc(Cell::Shared(text))?)).tagged(label);
         #[cfg(feature = "snapshots")]
-        let event = if self.config.record_snapshots {
+        let event = if self.record_replay() {
             Some(snapshot::Event {
                 step: self.session.steps,
                 call: id,
@@ -444,7 +451,7 @@ impl Vm {
         };
         let v = self.import_json_str(json, label)?;
         #[cfg(feature = "snapshots")]
-        let event = if self.config.record_snapshots {
+        let event = if self.record_replay() {
             Some(snapshot::Event {
                 step: self.session.steps,
                 call: id,
@@ -527,7 +534,7 @@ impl Vm {
             self.set(v, Value::atom(Atom::Meter), value)?;
         }
         #[cfg(feature = "snapshots")]
-        let event = if self.config.record_snapshots {
+        let event = if self.record_replay() {
             let mut scratch = ByteBudget::new(self.bytes.remaining());
             let data = scratch.copy(message)?;
             let error = Some(scratch.copy(kind)?);

@@ -276,6 +276,37 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
+    pub fn reset_tasks(&mut self) {
+        self.tasks = Default::default();
+        for slot in &mut self.slots {
+            if let Cell::Promise(p) = &mut slot.cell {
+                p.detach_turn();
+            }
+        }
+    }
+
+    // Count only arena-owned storage. Shared strings and host objects are
+    // external; their Arc handles are already included in the slot size.
+    pub fn retained_bytes(&mut self) -> usize {
+        self.text_meta_charged = self.text_meta.bytes();
+        let mut total = self.slots.capacity() * size_of::<Slot>()
+            + self.indices.bytes()
+            + self.text_meta_charged
+            + self
+                .last_index
+                .as_ref()
+                .map_or(0, |(_, index)| index.bytes());
+        for (id, slot) in self.slots.iter().enumerate() {
+            total += slot.cell.bytes();
+            if slot.has(FLAG_HAS_INDEX)
+                && let Some(Some(index)) = self.indices.get(id as Id)
+            {
+                total += index.bytes();
+            }
+        }
+        total
+    }
+
     #[cold]
     fn sync_text_meta_budget_cold(&mut self, bytes: &mut ByteBudget, actual: usize) -> Result<()> {
         if actual > self.text_meta_charged {
