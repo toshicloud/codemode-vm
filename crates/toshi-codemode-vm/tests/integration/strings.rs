@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use toshi_codemode_vm::{StepResult, Vm, VmConfig, VmError, compile_script};
+use toshi_codemode_vm::{Label, StepResult, Vm, VmConfig, VmError, compile_script};
 
 fn run(src: &str, config: VmConfig) -> Result<Value, VmError> {
     let program = compile_script(src, &config.compile)?;
@@ -274,5 +274,104 @@ fn expansion_is_bounded_before_allocation() {
     assert!(matches!(
         run("return 'x'.repeat(100000)", config),
         Err(VmError::OutOfMemory { .. })
+    ));
+}
+
+#[test]
+fn array_join_handles_sparse_null_nested_and_large_arrays() {
+    let result = run(
+        r#"
+        const cycle = [1];
+        cycle.push(cycle);
+        const mixed = [];
+        for (let i = 0; i < 600; i++) {
+            mixed.push(i % 4 === 0 ? "x" + i : i % 4 === 1 ? i : i % 4 === 2 ? true : null);
+        }
+        const joined = mixed.join("|");
+        const parts = joined.split("|");
+        const reference = mixed.map(x => x == null ? "" : String(x)).join(",");
+        return [
+            [1,,null,undefined,2].join("-"),
+            [1,[2,,3],4].join("|"),
+            ["a",["b","c"],"d"].join(""),
+            cycle.join("+"),
+            [[1,2],[3,4]].join(";"),
+            [1,2,3].join(0),
+            [].join("-"),
+            [5].join("-"),
+            parts.length,
+            parts[0], parts[1], parts[2], parts[3],
+            parts[596], parts[597], parts[598], parts[599],
+            mixed.join().length === reference.length,
+        ];
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        json!([
+            "1----2", "1|2,,3|4", "ab,cd", "1+", "1,2;3,4", "10203", "", "5",
+            600, "x0", "1", "true", "", "x596", "597", "true", "",
+            true
+        ])
+    );
+}
+
+#[test]
+fn array_join_preserves_provenance_and_reports_heap_bounds() {
+    let drive = |src: &str, secret: &Value| {
+        let mut vm = Vm::new(VmConfig::default());
+        vm.load(compile_script(src, &Default::default()).unwrap());
+        vm.set_global_json("secret", secret.clone(), Label::SECRET)
+            .unwrap();
+        loop {
+            match vm.step().unwrap() {
+                StepResult::Yielded => continue,
+                StepResult::Completed(out) => return out,
+                other => panic!("unexpected step: {other:?}"),
+            }
+        }
+    };
+    let out = drive(r#"return [secret, 1, true].join("|");"#, &json!("s3cr3t"));
+    assert_eq!(out.value, json!("s3cr3t|1|true"));
+    assert!(out.label.is_secret());
+    let out = drive(r#"return [1, 2].join(secret);"#, &json!("s3cr3t"));
+    assert_eq!(out.value, json!("1s3cr3t2"));
+    assert!(out.label.is_secret());
+    let config = VmConfig {
+        max_heap_bytes: 65536,
+        ..VmConfig::default()
+    };
+    assert!(matches!(
+        run(
+            "const s='abcdefgh'; const a=new Array(3000).fill(s); return a.join(',');",
+            config
+        ),
+        Err(VmError::OutOfMemory { .. }) | Err(VmError::FuelExhausted { .. })
+    ));
+}
+
+#[test]
+fn repeat_doubles_correctly_and_stays_budgeted() {
+    let result = run(
+        r#"
+        return ["ab".repeat(5), "😀".repeat(7), "x".repeat(1000).length,
+                "ab".repeat(2.9), "".repeat(1e9), "abc".repeat(0)];
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        json!(["ababababab", "😀😀😀😀😀😀😀", 1000, "abab", "", ""])
+    );
+    let config = VmConfig {
+        max_heap_bytes: 65536,
+        ..VmConfig::default()
+    };
+    assert!(matches!(
+        run("return 'ab'.repeat(100000);", config),
+        Err(VmError::OutOfMemory { .. }) | Err(VmError::FuelExhausted { .. })
     ));
 }

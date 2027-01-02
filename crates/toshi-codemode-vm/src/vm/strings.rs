@@ -399,8 +399,14 @@ impl Vm {
                     let size = s.len().checked_mul(count).ok_or_else(range_error)?;
                     self.fuel.consume(size as u64)?;
                     self.bytes.grow_string(&mut out, size)?;
-                    for _ in 0..count {
+                    if size > 0 {
                         out.push_str(s);
+                        let mut filled = s.len();
+                        while filled < size {
+                            let take = filled.min(size - filled);
+                            out.extend_from_within(..take);
+                            filled += take;
+                        }
                     }
                 }
             }

@@ -450,6 +450,67 @@ impl Vm {
         Ok(out)
     }
 
+    // One pass over the same traversal computes the exact UTF-8 length when
+    // every leaf is a string, number, boolean or skipped nullish/hole. Joining
+    // then reserves the result once instead of repeatedly growing and copying.
+    fn join_scalar_len(&mut self, v: Value) -> Exec<Option<usize>> {
+        match v.kind {
+            Kind::Text(_) | Kind::Static(_) => Ok(Some(self.heap.text(v)?.len())),
+            Kind::Number(Num(n)) => {
+                let mut buffer = zmij_ecma::Buffer::new();
+                Ok(Some(buffer.format(n).len()))
+            }
+            Kind::Bool(true) => Ok(Some(4)),
+            Kind::Bool(false) => Ok(Some(5)),
+            _ => Ok(None),
+        }
+    }
+
+    fn join_measure(
+        &mut self,
+        stack: &mut Vec<(Id, usize)>,
+        root: Id,
+        sep_len: usize,
+    ) -> Exec<Option<usize>> {
+        let mut total = 0usize;
+        self.bytes.push(stack, (root, 0usize))?;
+        while let Some((id, i)) = stack.pop() {
+            self.fuel.consume(1)?;
+            let Some(&v) = self.heap.array(id)?.get(i) else {
+                continue;
+            };
+            if i != 0 {
+                let len = if id == root { sep_len } else { 1 };
+                let Some(next) = total.checked_add(len) else {
+                    return Ok(None);
+                };
+                total = next;
+            }
+            self.bytes.push(stack, (id, i + 1))?;
+            if let Kind::Array(child) = v.kind {
+                self.fuel.consume(stack.len() as u64)?;
+                if stack.iter().any(|(parent, _)| *parent == child) {
+                    continue;
+                }
+                if stack.len() >= self.config.max_call_depth {
+                    return Err(VmError::CallDepthExceeded {
+                        limit: self.config.max_call_depth,
+                    });
+                }
+                self.bytes.push(stack, (child, 0))?;
+            } else if !v.nullish() && v.kind != Kind::Hole {
+                let Some(len) = self.join_scalar_len(v)? else {
+                    return Ok(None);
+                };
+                let Some(next) = total.checked_add(len) else {
+                    return Ok(None);
+                };
+                total = next;
+            }
+        }
+        Ok(Some(total))
+    }
+
     fn array_join(&mut self, root: Id, sep: Value) -> Exec<Value> {
         if sep.kind == Kind::Undefined {
             return self.stringify(Value::new(Kind::Array(root)));
@@ -458,6 +519,15 @@ impl Vm {
         let mut label = sep.label;
         let mut out = String::new();
         let mut stack = Vec::new();
+        let mut reserved = false;
+        if !self.heap.array(root)?.is_empty() {
+            let sep_len = self.heap.text(sep)?.len();
+            if let Some(size) = self.join_measure(&mut stack, root, sep_len)? {
+                self.bytes.try_reserve_string(&mut out, size)?;
+                reserved = true;
+            }
+            stack.clear();
+        }
         self.bytes.push(&mut stack, (root, 0usize))?;
         while let Some((id, i)) = stack.pop() {
             self.fuel.consume(1)?;
@@ -471,7 +541,9 @@ impl Vm {
                     ","
                 };
                 self.fuel.consume(s.len() as u64)?;
-                self.bytes.grow_string(&mut out, s.len())?;
+                if !reserved {
+                    self.bytes.grow_string(&mut out, s.len())?;
+                }
                 out.push_str(s);
             }
             self.bytes.push(&mut stack, (id, i + 1))?;
@@ -488,11 +560,42 @@ impl Vm {
                 }
                 self.bytes.push(&mut stack, (child, 0))?;
             } else if !v.nullish() && v.kind != Kind::Hole {
-                let text = self.stringify(v)?;
-                let s = self.heap.text(text)?;
-                self.fuel.consume(s.len() as u64)?;
-                self.bytes.grow_string(&mut out, s.len())?;
-                out.push_str(s);
+                if reserved {
+                    match v.kind {
+                        Kind::Text(_) | Kind::Static(_) => {
+                            let s = self.heap.text(v)?;
+                            self.fuel.consume(s.len() as u64)?;
+                            out.push_str(s);
+                        }
+                        Kind::Number(Num(n)) => {
+                            let mut buffer = zmij_ecma::Buffer::new();
+                            let s = buffer.format(n);
+                            self.fuel.consume(s.len() as u64)?;
+                            out.push_str(s);
+                        }
+                        Kind::Bool(true) => {
+                            self.fuel.consume(4)?;
+                            out.push_str("true");
+                        }
+                        Kind::Bool(false) => {
+                            self.fuel.consume(5)?;
+                            out.push_str("false");
+                        }
+                        _ => {
+                            let text = self.stringify(v)?;
+                            let s = self.heap.text(text)?;
+                            self.fuel.consume(s.len() as u64)?;
+                            self.bytes.grow_string(&mut out, s.len())?;
+                            out.push_str(s);
+                        }
+                    }
+                } else {
+                    let text = self.stringify(v)?;
+                    let s = self.heap.text(text)?;
+                    self.fuel.consume(s.len() as u64)?;
+                    self.bytes.grow_string(&mut out, s.len())?;
+                    out.push_str(s);
+                }
             }
         }
         self.bytes

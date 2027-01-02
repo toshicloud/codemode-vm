@@ -286,16 +286,28 @@ impl Vm {
         let id = rest.id().ok_or_else(invalid)?;
         let key = self.stringify(key)?;
         if let Some((i, _)) = self.property(id, key)? {
+            let len = match self.heap.get(id)? {
+                Cell::Object(fields, _, _) => fields.len(),
+                _ => return Err(invalid()),
+            };
+            if i >= len {
+                return Err(invalid());
+            }
+            let last = i + 1 == len;
+            if last {
+                // Removing the tail leaves every other field offset intact,
+                // so the existing hash index only needs the removed bucket.
+                self.remove_index_tail(id, super::index::Keys::Fields, len, i)?;
+            }
             let Cell::Object(fields, _, shape) = self.heap.get_mut(id)? else {
                 return Err(invalid());
             };
-            self.fuel.consume(fields.len() as u64)?;
-            if i >= fields.len() {
-                return Err(invalid());
-            }
+            self.fuel.consume(len as u64)?;
             fields.remove(i);
             *shape = 0;
-            self.invalidate_keys(id)?;
+            if !last {
+                self.invalidate_keys(id)?;
+            }
         }
         Ok(())
     }

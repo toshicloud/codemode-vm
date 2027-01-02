@@ -3,10 +3,13 @@
 use super::*;
 use std::hash::BuildHasher;
 
-const THRESHOLD: usize = 24;
+pub(super) const THRESHOLD: usize = 24;
 // Prepay one fuel unit per probe in bounded blocks, independently of
 // the VM's hash seed for ordinary short probe sequences.
 const PROBE_BLOCK: usize = 64;
+
+const EMPTY: u32 = 0;
+const TOMBSTONE: u32 = u32::MAX;
 
 // The fingerprint avoids accessing candidate strings on bucket collisions.
 // Ordinary randomized probes must not change replay slice boundaries.
@@ -19,7 +22,13 @@ struct Bucket {
 #[derive(Debug, Default)]
 pub(crate) struct KeyIndex {
     buckets: Vec<Bucket>,
+    // Backing entries [0, indexed) have been hashed. Appended entries beyond
+    // `indexed` are live until a lookup catches them up.
     indexed: usize,
+    // Live entries among [0, indexed); excludes backing holes and tombstones.
+    live: usize,
+    // Occupied buckets including tombstones, used to schedule rehashes.
+    filled: usize,
 }
 
 impl KeyIndex {
@@ -27,11 +36,24 @@ impl KeyIndex {
         size_of::<Self>() + self.buckets.capacity() * size_of::<Bucket>()
     }
 
-    fn grow(&mut self, len: usize, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Exec {
-        if len <= self.buckets.len() / 2 {
-            return Ok(());
-        }
-        let count = len
+    pub(crate) fn live_total(&self, slots: usize) -> Option<usize> {
+        slots
+            .checked_sub(self.indexed)
+            .map(|pending| self.live + pending)
+    }
+
+    pub(crate) fn has_holes(&self) -> bool {
+        self.indexed > self.live
+    }
+
+    fn probes(&self, hash: u64) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let n = self.buckets.len();
+        (0..n).map(move |i| (i, (hash as usize).wrapping_add(i) & (n - 1)))
+    }
+
+    fn rebuild(&mut self, needed: usize, bytes: &mut ByteBudget, fuel: &mut FuelBudget) -> Exec {
+        let count = needed
+            .max(2)
             .checked_next_power_of_two()
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(invalid)?;
@@ -42,30 +64,68 @@ impl KeyIndex {
         bytes.release(self.buckets.capacity() * size_of::<Bucket>());
         self.buckets = next;
         self.indexed = 0;
+        self.live = 0;
+        self.filled = 0;
         Ok(())
     }
 
-    fn insert(&mut self, hash: u64, fuel: &mut FuelBudget) -> Exec {
+    fn insert(&mut self, hash: u64, pos: usize, fuel: &mut FuelBudget) -> Exec {
+        let offset = u32::try_from(pos + 1).map_err(|_| invalid())?;
+        if offset == TOMBSTONE {
+            return Err(invalid());
+        }
+        let mut tomb = None;
+        let mut empty = None;
+        for (i, slot) in self.probes(hash) {
+            if i % PROBE_BLOCK == 0 {
+                fuel.consume(PROBE_BLOCK as u64)?;
+            }
+            match self.buckets[slot].offset {
+                EMPTY => {
+                    empty = Some(slot);
+                    break;
+                }
+                TOMBSTONE if tomb.is_none() => tomb = Some(slot),
+                _ => {}
+            }
+        }
+        let (target, fresh) = match (empty, tomb) {
+            (Some(_), Some(reuse)) => (reuse, false),
+            (Some(slot), None) => (slot, true),
+            (None, Some(reuse)) => (reuse, false),
+            (None, None) => return Err(invalid()),
+        };
+        if fresh {
+            self.filled += 1;
+        }
+        self.buckets[target] = Bucket {
+            offset,
+            fingerprint: (hash >> 32) as u32,
+        };
+        self.live += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, hash: u64, pos: usize, fuel: &mut FuelBudget) -> Exec {
+        let offset = u32::try_from(pos + 1).map_err(|_| invalid())?;
+        if offset == TOMBSTONE {
+            return Err(invalid());
+        }
         for (i, slot) in self.probes(hash) {
             if i % PROBE_BLOCK == 0 {
                 fuel.consume(PROBE_BLOCK as u64)?;
             }
             let bucket = &mut self.buckets[slot];
-            if bucket.offset == 0 {
-                bucket.offset = u32::try_from(self.indexed + 1).map_err(|_| invalid())?;
-                bucket.fingerprint = (hash >> 32) as u32;
-                self.indexed += 1;
+            if bucket.offset == EMPTY {
+                return Err(invalid());
+            }
+            if bucket.offset == offset {
+                bucket.offset = TOMBSTONE;
+                self.live = self.live.saturating_sub(1);
                 return Ok(());
             }
         }
         Err(invalid())
-    }
-
-    // Meter blocks of probes, including the first one. A half-full table
-    // normally needs only a few probes; long clusters still pay for work.
-    fn probes(&self, hash: u64) -> impl Iterator<Item = (usize, usize)> + use<> {
-        let n = self.buckets.len();
-        (0..n).map(move |i| (i, (hash as usize).wrapping_add(i) & (n - 1)))
     }
 }
 
@@ -127,6 +187,46 @@ impl Vm {
         self.equal(a, b, false)
     }
 
+    // Hash appended entries, skipping deleted holes, and rehash when the
+    // bucket table has accumulated too many tombstones or would exceed half
+    // full. Deletions never discard a live index.
+    fn catch_up_index(
+        &mut self,
+        index: &mut KeyIndex,
+        id: Id,
+        keys: Keys,
+        slots: usize,
+    ) -> Exec<()> {
+        if index.indexed > slots {
+            return Err(invalid());
+        }
+        let pending = slots - index.indexed;
+        if pending == 0 {
+            return Ok(());
+        }
+        let needed = index.live.checked_add(pending).ok_or_else(invalid)?;
+        let capacity = index.buckets.len();
+        let too_small = capacity == 0
+            || needed.checked_mul(2).is_none_or(|n| n > capacity)
+            || index
+                .filled
+                .checked_add(pending)
+                .is_none_or(|n| n.checked_mul(2).is_none_or(|m| m > capacity));
+        if too_small {
+            index.rebuild(needed, &mut self.bytes, &mut self.fuel)?;
+        }
+        while index.indexed < slots {
+            let pos = index.indexed;
+            let key = keys.at(&self.heap, id, pos)?;
+            if key.kind != Kind::Hole {
+                let hash = self.key_hash(key)?;
+                index.insert(hash, pos, &mut self.fuel)?;
+            }
+            index.indexed = pos + 1;
+        }
+        Ok(())
+    }
+
     pub(super) fn find_key(
         &mut self,
         id: Id,
@@ -137,14 +237,16 @@ impl Vm {
         if len <= THRESHOLD {
             for pos in 0..len {
                 self.fuel.consume(1)?;
-                if self.key_equal(key, keys.at(&self.heap, id, pos)?)? {
+                let candidate = keys.at(&self.heap, id, pos)?;
+                if candidate.kind == Kind::Hole {
+                    continue;
+                }
+                if self.key_equal(key, candidate)? {
                     return Ok(Some(pos));
                 }
             }
             return Ok(None);
         }
-        // Append-only changes are indexed lazily. Deletes invalidate the
-        // offsets, so the next lookup rebuilds them from the ordered storage.
         let mut index = match self.heap.take_index(id)? {
             Some(index) => index,
             None => {
@@ -165,27 +267,72 @@ impl Vm {
         len: usize,
         key: Value,
     ) -> Exec<Option<usize>> {
-        index.grow(len, &mut self.bytes, &mut self.fuel)?;
-        while index.indexed < len {
-            let hash = self.key_hash(keys.at(&self.heap, id, index.indexed)?)?;
-            index.insert(hash, &mut self.fuel)?;
-        }
+        self.catch_up_index(index, id, keys, len)?;
         let hash = self.key_hash(key)?;
         for (i, slot) in index.probes(hash) {
-            let bucket = index.buckets[slot];
             if i % PROBE_BLOCK == 0 {
                 self.fuel.consume(PROBE_BLOCK as u64)?;
             }
-            let Some(pos) = bucket.offset.checked_sub(1) else {
+            let bucket = index.buckets[slot];
+            if bucket.offset == EMPTY {
                 return Ok(None);
-            };
+            }
+            if bucket.offset == TOMBSTONE {
+                continue;
+            }
+            let pos = (bucket.offset - 1) as usize;
             if bucket.fingerprint == (hash >> 32) as u32
-                && self.key_equal(key, keys.at(&self.heap, id, pos as usize)?)?
+                && self.key_equal(key, keys.at(&self.heap, id, pos)?)?
             {
-                return Ok(Some(pos as usize));
+                return Ok(Some(pos));
             }
         }
         Err(invalid())
+    }
+
+    // Remove one live entry from an existing index and return the remaining
+    // live count (only valid when indexed == slots after catch-up).
+    pub(super) fn remove_index_entry(
+        &mut self,
+        id: Id,
+        keys: Keys,
+        slots: usize,
+        pos: usize,
+    ) -> Exec<usize> {
+        let mut index = self.heap.take_index(id)?.ok_or_else(invalid)?;
+        let result = (|| -> Exec<usize> {
+            self.catch_up_index(&mut index, id, keys, slots)?;
+            let key = keys.at(&self.heap, id, pos)?;
+            let hash = self.key_hash(key)?;
+            index.remove(hash, pos, &mut self.fuel)?;
+            Ok(index.live)
+        })();
+        self.heap.put_index(&mut self.bytes, id, index)?;
+        result
+    }
+
+    // Tail removal keeps every other entry offset intact; syncing `indexed`
+    // lets a later append catch up without rebuilding the table.
+    pub(super) fn remove_index_tail(
+        &mut self,
+        id: Id,
+        keys: Keys,
+        old_slots: usize,
+        pos: usize,
+    ) -> Exec {
+        let Some(mut index) = self.heap.take_index(id)? else {
+            return Ok(());
+        };
+        let result = (|| -> Exec {
+            self.catch_up_index(&mut index, id, keys, old_slots)?;
+            let key = keys.at(&self.heap, id, pos)?;
+            let hash = self.key_hash(key)?;
+            index.remove(hash, pos, &mut self.fuel)?;
+            index.indexed = old_slots.checked_sub(1).ok_or_else(invalid)?;
+            Ok(())
+        })();
+        self.heap.put_index(&mut self.bytes, id, index)?;
+        result
     }
 
     pub(super) fn invalidate_keys(&mut self, id: Id) -> Exec {
