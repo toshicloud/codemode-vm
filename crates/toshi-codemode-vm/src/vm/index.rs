@@ -145,7 +145,7 @@ impl Vm {
         }
         // Append-only changes are indexed lazily. Deletes invalidate the
         // offsets, so the next lookup rebuilds them from the ordered storage.
-        let mut index = match self.heap.index(id)?.take() {
+        let mut index = match self.heap.take_index(id)? {
             Some(index) => index,
             None => {
                 self.bytes.try_alloc(size_of::<KeyIndex>())?;
@@ -153,7 +153,7 @@ impl Vm {
             }
         };
         let found = self.lookup_index(&mut index, id, keys, len, key);
-        *self.heap.index(id)? = Some(index);
+        self.heap.put_index(&mut self.bytes, id, index)?;
         found
     }
 
@@ -189,7 +189,7 @@ impl Vm {
     }
 
     pub(super) fn invalidate_keys(&mut self, id: Id) -> Exec {
-        if let Some(index) = self.heap.index(id)?.take() {
+        if let Some(index) = self.heap.take_index(id)? {
             self.bytes.release(index.bytes());
         }
         Ok(())
