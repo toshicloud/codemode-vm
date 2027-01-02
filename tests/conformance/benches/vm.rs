@@ -50,6 +50,32 @@ fn file_view(c: &mut Criterion) {
 fn workloads(c: &mut Criterion) {
     for (name, script, expected) in [
         (
+            "object_props_polymorphic",
+            r#"
+            const rows = [{x:0}, {a:1,x:0}, {a:1,b:2,x:0}, {a:1,b:2,c:3,x:0}];
+            let sum=0;
+            for (let i=0; i<10000; i++) {
+                const row = rows[i % 4];
+                row.x += 1;
+                sum += row.x;
+            }
+            return sum;
+        "#,
+            12_505_000,
+        ),
+        (
+            "object_literal_construct",
+            r#"
+            let sum=0;
+            for (let i=0; i<5000; i++) {
+                const row = {a:i, b:i, c:i, d:i, e:i};
+                sum += row.e;
+            }
+            return sum;
+        "#,
+            12_497_500,
+        ),
+        (
             "object_5k",
             r#"
             const obj = {};

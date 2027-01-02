@@ -30,6 +30,7 @@ impl Chunk {
                 Op::GetPropLocal(_, site)
                 | Op::GetProp(site)
                 | Op::GetMethodProp(site)
+                | Op::DefineProp(site)
                 | Op::SetProp(site) => {
                     site.key = site.key.checked_add(constants).ok_or(VmError::Snapshot)?;
                     site.ic = site.ic.checked_add(sites).ok_or(VmError::Snapshot)?;

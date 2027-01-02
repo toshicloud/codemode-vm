@@ -342,6 +342,12 @@ impl Arena {
         Ok(id)
     }
 
+    pub fn has_index(&self, id: Id) -> bool {
+        self.slots
+            .get(id as usize)
+            .is_some_and(|s| s.has(FLAG_HAS_INDEX))
+    }
+
     pub fn take_index(&mut self, id: Id) -> Result<Option<Box<crate::vm::index::KeyIndex>>> {
         let slot = self.slots.get_mut(id as usize).ok_or_else(invalid)?;
         if !slot.has(FLAG_HAS_INDEX) {

@@ -97,13 +97,25 @@ impl Vm {
                 *self.stack.last_mut()? = value;
                 cost = 2;
             }
-            SetProp(site) if step_budget >= 2 => {
+            GetMethodProp(site) if step_budget >= 2 && room > 0 => {
+                let value = self.cached_get(site, *self.stack.last()?)?;
+                // Non-callables need the diagnostic key recorded by execute.
+                if !matches!(value.kind, Kind::Function(_) | Kind::Native(_)) {
+                    return None;
+                }
+                self.stack.push(value);
+                cost = 2;
+            }
+            SetProp(site) | DefineProp(site) if step_budget >= 2 => {
                 let [.., obj, value] = self.stack[..] else {
                     return None;
                 };
-                let slot = self.cached_slot(site, obj)?;
-                self.write_slot(slot, value).ok()?;
-                self.stack[len - 2] = value;
+                // Appends needing buffer growth go through ordinary dispatch.
+                let hit = self.cached_write(site, obj, false)?;
+                self.write_hit(chunk, site, hit, value).ok()?;
+                if matches!(op, SetProp(_)) {
+                    self.stack[len - 2] = value;
+                }
                 self.stack.pop();
                 cost = 2;
             }

@@ -252,8 +252,9 @@ impl Vm {
             Op::Constant(i)
             | Op::GetProp(crate::bytecode::PropSite { key: i, .. })
             | Op::GetMethodProp(crate::bytecode::PropSite { key: i, .. })
+            | Op::DefineProp(crate::bytecode::PropSite { key: i, .. })
             | Op::SetProp(crate::bytecode::PropSite { key: i, .. }) => {
-                let push = if matches!(op, Op::SetProp(_) | Op::GetProp(_)) {
+                let push = if matches!(op, Op::SetProp(_) | Op::DefineProp(_) | Op::GetProp(_)) {
                     0
                 } else {
                     push

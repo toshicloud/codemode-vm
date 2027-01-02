@@ -113,6 +113,8 @@ pub(crate) enum Op {
     Object,
     Merge,
     Define,
+    /// Like SetProp, but leave the object rather than the assigned value.
+    DefineProp(PropSite),
     Get,
     /// Retain base and key below the value for a compound assignment.
     GetKeep,

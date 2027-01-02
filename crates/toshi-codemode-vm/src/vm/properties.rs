@@ -230,8 +230,10 @@ impl Vm {
         site: Option<u32>,
     ) -> Exec<Option<(Value, bool)>> {
         if let Some((slot, value)) = self.property(id, key)? {
-            if let Some(site) = site {
-                self.cache_field(site, id, slot)?;
+            if let Some(site) = site
+                && let Cell::Object(_, None, shape) = self.heap.get(id)?
+            {
+                self.prop_ics[site as usize].record(*shape, slot, None);
             }
             return Ok(Some((value, true)));
         }

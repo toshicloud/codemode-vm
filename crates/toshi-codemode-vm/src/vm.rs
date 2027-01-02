@@ -640,11 +640,13 @@ impl Vm {
                     *self.stack.last_mut().ok_or_else(invalid)? = v;
                 }
             }
-            SetProp(site) => {
+            SetProp(site) | DefineProp(site) => {
                 let v = self.pop()?;
-                let obj = self.pop()?;
+                let obj = self.top()?;
                 self.set_prop(chunk, site, obj, v)?;
-                self.push(v)?;
+                if matches!(op, SetProp(_)) {
+                    *self.stack.last_mut().ok_or_else(invalid)? = v;
+                }
             }
             SaveOldProp => {
                 let old = self.pop()?;
