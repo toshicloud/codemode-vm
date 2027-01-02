@@ -420,63 +420,89 @@ impl Vm {
                     let Kind::Map(map_id) = source.kind else {
                         return Err(invalid());
                     };
-                    if index >= self.heap.array(map_id)?.len() / 2 {
+                    let mut next = index;
+                    let found = loop {
+                        let pairs = self.heap.array(map_id)?.len() / 2;
+                        if next >= pairs {
+                            break None;
+                        }
+                        let slot = next * 2;
+                        let key = *self.heap.array(map_id)?.get(slot).ok_or_else(invalid)?;
+                        if key.kind == Kind::Hole {
+                            self.fuel.consume(1)?;
+                            next += 1;
+                            continue;
+                        }
+                        let value = *self.heap.array(map_id)?.get(slot + 1).ok_or_else(invalid)?;
+                        break Some((key, value));
+                    };
+                    let Some((key, value)) = found else {
                         self.mark_done(id)?;
                         self.stack_pop(stack, depth)?;
                         pending = Some(IterStep::Done);
-                    } else {
-                        let slot = index * 2;
-                        let key = *self.heap.array(map_id)?.get(slot).ok_or_else(invalid)?;
-                        let value = *self.heap.array(map_id)?.get(slot + 1).ok_or_else(invalid)?;
-                        let label = self
-                            .heap
-                            .label(iter)?
-                            .join(self.heap.label(source)?)
-                            .join(self.heap.label(key)?)
-                            .join(self.heap.label(value)?);
-                        let pair = self.array()?;
-                        self.append(pair, key.tagged(label))?;
-                        self.append(pair, value.tagged(label))?;
-                        if let Cell::Iterator(data) = self.heap.get_mut(id)? {
-                            if let IterKind::Map { index: idx, .. } = &mut data.kind {
-                                *idx = index + 1;
-                            } else {
-                                return Err(invalid());
-                            }
+                        continue;
+                    };
+                    let label = self
+                        .heap
+                        .label(iter)?
+                        .join(self.heap.label(source)?)
+                        .join(self.heap.label(key)?)
+                        .join(self.heap.label(value)?);
+                    let pair = self.array()?;
+                    self.append(pair, key.tagged(label))?;
+                    self.append(pair, value.tagged(label))?;
+                    if let Cell::Iterator(data) = self.heap.get_mut(id)? {
+                        if let IterKind::Map { index: idx, .. } = &mut data.kind {
+                            *idx = next + 1;
                         } else {
                             return Err(invalid());
                         }
-                        self.stack_pop(stack, depth)?;
-                        pending = Some(IterStep::Value(pair.tagged(label)));
+                    } else {
+                        return Err(invalid());
                     }
+                    self.stack_pop(stack, depth)?;
+                    pending = Some(IterStep::Value(pair.tagged(label)));
                 }
                 Begin::Set(source, index) => {
                     let Kind::Set(set_id) = source.kind else {
                         return Err(invalid());
                     };
-                    if index >= self.heap.array(set_id)?.len() {
+                    let mut next = index;
+                    let found = loop {
+                        let len = self.heap.array(set_id)?.len();
+                        if next >= len {
+                            break None;
+                        }
+                        let raw = *self.heap.array(set_id)?.get(next).ok_or_else(invalid)?;
+                        if raw.kind == Kind::Hole {
+                            self.fuel.consume(1)?;
+                            next += 1;
+                            continue;
+                        }
+                        break Some(raw);
+                    };
+                    let Some(raw) = found else {
                         self.mark_done(id)?;
                         self.stack_pop(stack, depth)?;
                         pending = Some(IterStep::Done);
-                    } else {
-                        let raw = *self.heap.array(set_id)?.get(index).ok_or_else(invalid)?;
-                        let label = self
-                            .heap
-                            .label(iter)?
-                            .join(self.heap.label(source)?)
-                            .join(self.heap.label(raw)?);
-                        if let Cell::Iterator(data) = self.heap.get_mut(id)? {
-                            if let IterKind::Set { index: idx, .. } = &mut data.kind {
-                                *idx = index + 1;
-                            } else {
-                                return Err(invalid());
-                            }
+                        continue;
+                    };
+                    let label = self
+                        .heap
+                        .label(iter)?
+                        .join(self.heap.label(source)?)
+                        .join(self.heap.label(raw)?);
+                    if let Cell::Iterator(data) = self.heap.get_mut(id)? {
+                        if let IterKind::Set { index: idx, .. } = &mut data.kind {
+                            *idx = next + 1;
                         } else {
                             return Err(invalid());
                         }
-                        self.stack_pop(stack, depth)?;
-                        pending = Some(IterStep::Value(raw.tagged(label)));
+                    } else {
+                        return Err(invalid());
                     }
+                    self.stack_pop(stack, depth)?;
+                    pending = Some(IterStep::Value(raw.tagged(label)));
                 }
                 Begin::Bytes(source, index) => {
                     let Kind::Uint8Array(uid) = source.kind else {

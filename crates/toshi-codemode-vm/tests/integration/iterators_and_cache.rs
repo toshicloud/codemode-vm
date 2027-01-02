@@ -551,3 +551,35 @@ fn thread_local_parse_arena_resets_between_small_and_large_scripts() {
     vm.load(p_small);
     assert_eq!(drive(&mut vm).value, json!(42));
 }
+
+#[test]
+fn iterator_from_map_and_set_skips_tombstoned_deletes() {
+    let result = run(
+        r#"
+        const m = new Map();
+        const s = new Set();
+        for (let i = 0; i < 40; i++) {
+            m.set("k" + i, i);
+            s.add(i);
+        }
+        for (let i = 0; i < 40; i += 2) {
+            m.delete("k" + i);
+            s.delete(i);
+        }
+        const mapKeys = Iterator.from(m).map(([k, v]) => k + "=" + v).toArray();
+        const setVals = Iterator.from(s).filter((x) => x > 30).toArray();
+        const concatVals = Iterator.concat(Iterator.from(s).take(3), [99]).toArray();
+        return { mapCount: mapKeys.length, mapFirst: mapKeys[0], mapLast: mapKeys[mapKeys.length - 1], setVals, concatVals };
+        "#,
+    );
+    assert_eq!(
+        result,
+        json!({
+            "mapCount": 20,
+            "mapFirst": "k1=1",
+            "mapLast": "k39=39",
+            "setVals": [31, 33, 35, 37, 39],
+            "concatVals": [1, 3, 5, 99],
+        })
+    );
+}

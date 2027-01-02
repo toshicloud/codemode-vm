@@ -142,6 +142,7 @@ impl Vm {
             "lastIndexOf" => Bi::StringLastIndexOf,
             "padStart" => Bi::StringPadStart,
             "padEnd" => Bi::StringPadEnd,
+            "concat" => Bi::StringConcat,
             "repeat" => Bi::StringRepeat,
             "charAt" => Bi::StringCharAt,
             "charCodeAt" => Bi::StringCharCodeAt,
@@ -206,6 +207,96 @@ impl Vm {
         Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
     }
 
+    fn string_concat(&mut self, receiver: Value, args: Args) -> Exec<Value> {
+        if receiver.nullish() {
+            return Err(exception("TypeError", "missing string receiver"));
+        }
+        let text = self.stringify(receiver)?;
+        let argc = args.values(self)?.len();
+        if argc == 0 {
+            return Ok(text);
+        }
+        let mut label = text.label;
+        let base_len = self.heap.text(text)?.len();
+        if argc == 1 {
+            let arg = args.values(self)?[0];
+            let other = self.stringify(arg)?;
+            label = label.join(other.label);
+            let other_len = self.heap.text(other)?.len();
+            if other_len == 0 {
+                return Ok(text.tagged(label));
+            }
+            if base_len == 0 {
+                return Ok(other.tagged(label));
+            }
+            let total = base_len.checked_add(other_len).ok_or_else(|| VmError::OutOfMemory {
+                requested: usize::MAX,
+                used: self.bytes.used(),
+                limit: self.bytes.limit(),
+            })?;
+            self.fuel.consume(total as u64)?;
+            let mut out = String::new();
+            self.bytes.try_reserve_string(&mut out, total)?;
+            out.push_str(self.heap.text(text)?);
+            out.push_str(self.heap.text(other)?);
+            return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label));
+        }
+        const INLINE: usize = 8;
+        let mut inline = [Value::UNDEFINED; INLINE];
+        let mut spilled: Vec<Value> = Vec::new();
+        let mut total = base_len;
+        let mut collect = |vm: &mut Vm,
+                           inline: &mut [Value; INLINE],
+                           spilled: &mut Vec<Value>|
+         -> Exec {
+            if argc > INLINE {
+                vm.bytes.grow_vec(spilled, argc)?;
+            }
+            for i in 0..argc {
+                vm.fuel.consume(1)?;
+                let arg = *args.values(vm)?.get(i).ok_or_else(invalid)?;
+                let part = vm.stringify(arg)?;
+                label = label.join(part.label);
+                let part_len = vm.heap.text(part)?.len();
+                total = total.checked_add(part_len).ok_or_else(|| VmError::OutOfMemory {
+                    requested: usize::MAX,
+                    used: vm.bytes.used(),
+                    limit: vm.bytes.limit(),
+                })?;
+                if let Some(slot) = (argc <= INLINE).then(|| inline.get_mut(i)).flatten() {
+                    *slot = part;
+                } else {
+                    spilled.push(part);
+                }
+            }
+            Ok(())
+        };
+        let collect_res = collect(self, &mut inline, &mut spilled);
+        if let Err(err) = collect_res {
+            self.bytes
+                .release(spilled.capacity() * size_of::<Value>());
+            return Err(err);
+        }
+        let build_res = (|| -> Exec<Value> {
+            self.fuel.consume(total as u64)?;
+            let mut out = String::new();
+            self.bytes.try_reserve_string(&mut out, total)?;
+            out.push_str(self.heap.text(text)?);
+            let parts = if argc <= INLINE {
+                &inline[..argc]
+            } else {
+                &spilled[..]
+            };
+            for &part in parts {
+                out.push_str(self.heap.text(part)?);
+            }
+            Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
+        })();
+        self.bytes
+            .release(spilled.capacity() * size_of::<Value>());
+        build_res
+    }
+
     pub(super) fn strings_call(&mut self, method: Bi, receiver: Value, args: Args) -> Exec<Value> {
         if matches!(method, Bi::StringFromCharCode | Bi::StringFromCodePoint) {
             let count = args.values(self)?.len();
@@ -245,6 +336,9 @@ impl Vm {
         }
         if method == Bi::StringRaw {
             return self.string_raw(args);
+        }
+        if method == Bi::StringConcat {
+            return self.string_concat(receiver, args);
         }
         if matches!(method, Bi::StringToString | Bi::StringValueOf) {
             if !receiver.string() {

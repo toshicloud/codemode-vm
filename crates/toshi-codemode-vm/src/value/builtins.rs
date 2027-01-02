@@ -251,6 +251,7 @@ builtins! {
         StringCharAt,
         StringCharCodeAt,
         StringCodePointAt,
+        StringConcat,
         StringEndsWith,
         StringFromCharCode,
         StringFromCodePoint,

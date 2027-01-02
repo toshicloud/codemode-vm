@@ -375,3 +375,61 @@ fn repeat_doubles_correctly_and_stays_budgeted() {
         Err(VmError::OutOfMemory { .. }) | Err(VmError::FuelExhausted { .. })
     ));
 }
+
+#[test]
+fn string_concat_presized_and_provenance() {
+    let result = run(
+        r#"
+        const basic = "hello".concat(" ", "world", "!", 1, 2, 3, 4, 5, 6, 7, 8, 9);
+        const zero = "solo".concat();
+        const one = "a".concat("b");
+        const empty = "".concat("x");
+        const coerced = String.prototype.concat.call(42, "-", true, "-", null, "-", undefined);
+        return { basic, zero, one, empty, coerced };
+        "#,
+        VmConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        json!({
+            "basic": "hello world!123456789",
+            "zero": "solo",
+            "one": "ab",
+            "empty": "x",
+            "coerced": "42-true-null-undefined",
+        })
+    );
+
+    // Provenance taint propagates through String.prototype.concat and + with empty string.
+    let cfg = VmConfig::default();
+    let program = compile_script(
+        r#"
+        return {
+            c1: "prefix:".concat(secret),
+            c2: "p".concat("1", "2", "3", "4", "5", "6", "7", "8", secret),
+            addEmpty: secret + "",
+            emptyAdd: "" + secret,
+        };
+        "#,
+        &cfg.compile,
+    )
+    .unwrap();
+    let mut vm = Vm::new(cfg);
+    vm.load(program);
+    vm.set_global_json("secret", json!("tok"), Label::SECRET)
+        .unwrap();
+    let StepResult::Completed(done) = vm.step().unwrap() else {
+        panic!("expected completed");
+    };
+    assert!(done.label.is_secret());
+    assert_eq!(
+        done.value,
+        json!({
+            "c1": "prefix:tok",
+            "c2": "p12345678tok",
+            "addEmpty": "tok",
+            "emptyAdd": "tok",
+        })
+    );
+}

@@ -9,6 +9,7 @@ pub(super) fn prototype_methods(name: ProtoId) -> &'static [(Atom, Bi)] {
         ],
         ProtoId::Array => &[(Atom::ToString, Bi::ArrayToString)],
         ProtoId::String => &[
+            (Atom::Concat, Bi::StringConcat),
             (Atom::LocaleCompare, Bi::StringLocaleCompare),
             (Atom::IsWellFormed, Bi::StringIsWellFormed),
             (Atom::ToWellFormed, Bi::StringToWellFormed),

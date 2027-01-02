@@ -170,6 +170,17 @@ impl Vm {
                 if matches!(self.heap.get(id)?, Cell::Object(_, Some(_), _)) {
                     return self.error_string_at(v, depth);
                 }
+                if let Some((to_str, _)) = self.own_property(id, Value::atom(Atom::ToString))?
+                    && !promises::callable(to_str)
+                    && !self
+                        .own_property(id, Value::atom(Atom::ValueOf))?
+                        .is_some_and(|(vf, _)| promises::callable(vf))
+                {
+                    return Err(exception(
+                        "TypeError",
+                        "cannot convert object to primitive value",
+                    ));
+                }
                 Atom::TagObject
             }
             Kind::Native(
@@ -392,11 +403,27 @@ impl Vm {
                 }
                 if op == B::Addition && (a.string() || b.string()) {
                     let (s, t) = (self.stringify(a)?, self.stringify(b)?);
+                    let combined = s.label.join(t.label);
+                    let (s_len, t_len) = (self.heap.text(s)?.len(), self.heap.text(t)?.len());
+                    if t_len == 0 {
+                        return Ok(s.tagged(combined));
+                    }
+                    if s_len == 0 {
+                        return Ok(t.tagged(combined));
+                    }
+                    let total = s_len.checked_add(t_len).ok_or_else(|| VmError::OutOfMemory {
+                        requested: usize::MAX,
+                        used: self.bytes.used(),
+                        limit: self.bytes.limit(),
+                    })?;
+                    self.fuel.consume(total as u64)?;
                     let mut out = String::new();
-                    self.append_text(&mut out, s)?;
-                    self.append_text(&mut out, t)?;
-                    return Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?))
-                        .tagged(s.label.join(t.label)));
+                    self.bytes.try_reserve_string(&mut out, total)?;
+                    out.push_str(self.heap.text(s)?);
+                    out.push_str(self.heap.text(t)?);
+                    return Ok(
+                        Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(combined)
+                    );
                 }
                 if matches!(
                     op,
