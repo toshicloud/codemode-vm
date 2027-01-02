@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "toshi-codemode-vm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fancy-regex",
  "indexmap",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "toshi-codemode-vm-conformance"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "serde_json",
