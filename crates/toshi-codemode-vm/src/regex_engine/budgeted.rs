@@ -247,8 +247,8 @@ impl BudgetedRegex {
         self.exec_for(input, start, rest, bytes, fuel)
     }
 
-    /// Like [`exec_at`](Self::exec_at), for a loop that searches the same text again and again: pays for
-    /// the text each search reads, where that can be measured.
+    /// Like [`exec_at`](Self::exec_at), for a loop that searches the same text again and again: pays
+    /// less where the work of each search can be estimated.
     pub(crate) fn exec_next(
         &mut self,
         input: &str,

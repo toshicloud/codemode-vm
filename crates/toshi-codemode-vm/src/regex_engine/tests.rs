@@ -235,7 +235,7 @@ fn visit(pattern: &str, flags: &str, input: &str) -> Result<(u64, u64), VmError>
         }
     }
     assert!(re.has_meter(), "/{pattern}/{flags} never earned a meter");
-    // The meter fits in what the regex reserved, so it can't push a script over its heap limit.
+    // The heap isn't charged for the meter, so it can't push a script over its limit.
     assert_eq!((bytes.used(), re.charged_bytes()), (program, program));
     Ok((metered, full))
 }
