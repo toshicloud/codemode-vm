@@ -26,12 +26,31 @@ pub(crate) struct Promise {
 
 #[derive(Debug)]
 pub(super) struct Group {
-    values: Value,
-    remaining: usize,
-    method: &'static str,
+    pub(super) values: Value,
+    pub(super) remaining: usize,
+    pub(super) method: &'static str,
+    pub(super) from_async: Option<FromAsync>,
 }
 
-fn callable(v: Value) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FromAsyncStage {
+    Start,
+    Item,
+    Mapped,
+}
+
+#[derive(Debug)]
+pub(super) struct FromAsync {
+    pub(super) input: Value,
+    pub(super) callback: Value,
+    pub(super) this: Value,
+    pub(super) current: Value,
+    pub(super) index: usize,
+    pub(super) stage: FromAsyncStage,
+    pub(super) label: Label,
+}
+
+pub(super) fn callable(v: Value) -> bool {
     matches!(v.kind, Kind::Function(_) | Kind::Native(_))
 }
 fn object_like(kind: Kind) -> bool {
@@ -63,6 +82,14 @@ impl Promise {
                 self.result.and_then(|r| r.value.id()),
                 self.group.as_ref().and_then(|g| g.values.id()),
             ]);
+        }
+        if let Some(state) = self.group.as_ref().and_then(|g| g.from_async.as_ref()) {
+            match i {
+                1 => return Some([state.input.id(), state.callback.id()]),
+                2 => return Some([state.this.id(), state.current.id()]),
+                _ => {}
+            }
+            return Some([Some(*self.sources.get(i - 3)?), None]);
         }
         Some([Some(*self.sources.get(i - 1)?), None])
     }
@@ -140,7 +167,8 @@ impl Vm {
             CallRoots::OtherConsumers(out) => {
                 for reaction in self.heap.tasks.reactions() {
                     self.fuel.consume(1)?;
-                    if let Action::Member { out: group, .. } = reaction.action
+                    if let Action::Member { out: group, .. }
+                    | Action::FromAsync { out: group } = reaction.action
                         && (group == out || self.state_of(group)?.result.is_some())
                     {
                         continue;
@@ -303,7 +331,7 @@ impl Vm {
         state.pair_label = label;
         Ok(state.token)
     }
-    fn exception_reason(
+    pub(super) fn exception_reason(
         &mut self,
         kind: &'static str,
         message: std::borrow::Cow<'static, str>,
@@ -358,7 +386,16 @@ impl Vm {
         let methods: &[&'static str] = if matches!(obj.kind, Kind::Promise(_)) {
             &["then", "catch", "finally"]
         } else {
-            &["resolve", "reject", "all", "allSettled", "race", "any", "withResolvers"]
+            &[
+                "resolve",
+                "reject",
+                "all",
+                "allSettled",
+                "race",
+                "any",
+                "withResolvers",
+                "try",
+            ]
         };
         methods
             .iter()
@@ -497,6 +534,7 @@ impl Vm {
             values,
             remaining: len,
             method,
+            from_async: None,
         });
         if len == 0 {
             let result = match method {

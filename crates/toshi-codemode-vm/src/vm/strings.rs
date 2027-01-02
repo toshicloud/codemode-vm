@@ -147,6 +147,8 @@ impl Vm {
             "charCodeAt" => "String.charCodeAt",
             "codePointAt" => "String.codePointAt",
             "at" => "String.at",
+            "isWellFormed" => "String.isWellFormed",
+            "toWellFormed" => "String.toWellFormed",
             _ => return Ok(None),
         };
         Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
@@ -269,6 +271,11 @@ impl Vm {
         let mut label = text.label.join(first.label);
         let mut out = String::new();
         match method {
+            "String.isWellFormed" => {
+                // Arena strings are valid UTF-8, so they never contain lone surrogates.
+                return Ok(Value::new(Kind::Bool(true)).tagged(text.label));
+            }
+            "String.toWellFormed" => return Ok(text),
             "String.localeCompare" => {
                 let other = self.stringify(first)?;
                 let (a, b) = (self.heap.text(text)?, self.heap.text(other)?);

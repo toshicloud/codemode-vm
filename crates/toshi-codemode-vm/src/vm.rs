@@ -16,6 +16,7 @@ use crate::regex_engine::RegexEngine;
 use crate::value::{Id, Kind, Native, Value};
 
 mod arrays;
+mod async_builtins;
 mod bridge;
 mod builtins;
 mod callbacks;

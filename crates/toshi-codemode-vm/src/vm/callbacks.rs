@@ -81,7 +81,7 @@ impl Vm {
                 true
             }
             "Array.from" if b.kind != Kind::Undefined => true,
-            "Object.groupBy" => true,
+            "Object.groupBy" | "Map.groupBy" | "Map.getOrInsertComputed" => true,
             "Array.map"
             | "Array.filter"
             | "Array.find"
@@ -141,6 +141,27 @@ impl Vm {
                 d.this = Value::UNDEFINED;
                 d.output = self.object()?.tagged(a.label);
             }
+            "Map.groupBy" => {
+                d.source = Value::new(Kind::Array(self.iterable(a)?)).tagged(a.label);
+                d.this = Value::UNDEFINED;
+                let id = self.alloc(Cell::Array(Vec::new()))?;
+                d.output = Value::new(Kind::Map(id)).tagged(a.label);
+                d.label = a.label.join(d.callback.label);
+            }
+            "Map.getOrInsertComputed" => {
+                if !matches!(receiver.kind, Kind::Map(_)) {
+                    return Err(exception("TypeError", "incompatible collection receiver"));
+                }
+                d.source = receiver;
+                d.this = Value::UNDEFINED;
+                d.current = a;
+                d.end = 1;
+                d.label = receiver.label.join(a.label).join(d.callback.label);
+                if let Some(existing) = self.map_entry(receiver, a)? {
+                    d.output = existing;
+                    d.index = 1;
+                }
+            }
             "Array.from" => {
                 d.source = self.array_from(a)?;
                 d.this = c;
@@ -195,7 +216,10 @@ impl Vm {
             _ => {}
         }
         if !method.starts_with("JSON.")
-            && !matches!(method, "Map.forEach" | "Set.forEach")
+            && !matches!(
+                method,
+                "Map.forEach" | "Set.forEach" | "Map.getOrInsertComputed"
+            )
         {
             let Kind::Array(src) = d.source.kind else {
                 return Err(exception("TypeError", "expected array"));
@@ -272,6 +296,21 @@ impl Vm {
         } else {
             None
         };
+        if d.name == "Map.getOrInsertComputed" {
+            if let Some(result) = answer {
+                let label = d.label.join(self.heap.label(result)?);
+                let value = result.tagged(label);
+                self.map_insert(d.source, d.current, value)?;
+                return Ok(Flow::Return(value));
+            }
+            if d.index >= d.end {
+                return Ok(Flow::Return(d.output.tagged(d.label)));
+            }
+            d.index += 1;
+            let key = d.current.tagged(d.label);
+            let args = self.callback_args(&[key])?;
+            return self.request_callback(d, args);
+        }
         if d.name.starts_with("JSON.") {
             return match self.json_next(d.plan, answer)? {
                 Ok(result) => Ok(Flow::Return(result)),
@@ -314,6 +353,23 @@ impl Vm {
                         existing
                     };
                     self.append(group, d.current)?;
+                }
+                "Map.groupBy" => {
+                    let label = d
+                        .label
+                        .join(self.heap.label(result)?)
+                        .join(self.heap.label(d.current)?);
+                    let key = result.tagged(label);
+                    let group = match self.map_entry(d.output, key)? {
+                        Some(existing) => existing,
+                        None => {
+                            let arr = self.array()?.tagged(label);
+                            self.map_insert(d.output, key, arr)?;
+                            arr
+                        }
+                    };
+                    self.append(group, d.current.tagged(label))?;
+                    d.label = label;
                 }
                 "Array.find" | "Array.findLast" if self.truthy(result)? => {
                     return Ok(Flow::Return(d.current.tagged(d.label)));
@@ -409,7 +465,9 @@ impl Vm {
             | "URLSearchParams.forEach"
             | "String.replace"
             | "String.replaceAll" => v,
-            "Array.from" | "Object.groupBy" => self.callback_args(&[d.current, i])?,
+            "Array.from" | "Object.groupBy" | "Map.groupBy" => {
+                self.callback_args(&[d.current, i])?
+            }
             _ => self.callback_args(&[d.current, i, d.source])?,
         };
         self.request_callback(d, args)

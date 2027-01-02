@@ -63,6 +63,14 @@ fn syntax(pattern: &str, flags: &str, e: VmError, label: Label) -> VmError {
     }
 }
 
+fn push_hex(out: &mut String, value: u32, digits: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..digits).rev() {
+        let nibble = ((value >> (shift * 4)) & 0xf) as usize;
+        out.push(char::from(HEX[nibble]));
+    }
+}
+
 fn arguments(args: &[Value]) -> (Value, Value) {
     (
         args.first().copied().unwrap_or(Value::UNDEFINED),
@@ -82,7 +90,12 @@ pub(super) fn fields(heap: &Arena, obj: Value) -> Exec<(Value, Value, Value)> {
 
 impl Vm {
     pub(super) fn matching_get(&mut self, obj: Value, key: &str) -> Exec<Option<Value>> {
-        let method = if obj.string() {
+        let method = if matches!(obj.kind, Kind::Native(Native::Builtin("RegExp"))) {
+            match key {
+                "escape" => "RegExp.escape",
+                _ => return Ok(None),
+            }
+        } else if obj.string() {
             match key {
                 "match" => "String.match",
                 "matchAll" => "String.matchAll",
@@ -135,6 +148,70 @@ impl Vm {
         };
         *v.get_mut(2).ok_or_else(invalid)? = value;
         Ok(true)
+    }
+
+    fn regexp_escape(&mut self, input: Value) -> Exec<Value> {
+        if !input.string() {
+            return Err(exception("TypeError", "RegExp.escape requires a string"));
+        }
+        let label = self.heap.label(input)?;
+        let mut out = String::new();
+        {
+            let raw = self.heap.text(input)?;
+            self.fuel.consume_bytes(raw.len())?;
+            let mut first = true;
+            for c in raw.chars() {
+                self.fuel.consume(1)?;
+                let leading = first;
+                first = false;
+                let cp = c as u32;
+                if matches!(
+                    c,
+                    '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}'
+                        | '|' | '/'
+                ) {
+                    self.bytes.grow_string(&mut out, 2)?;
+                    out.push('\\');
+                    out.push(c);
+                } else if matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r') {
+                    self.bytes.grow_string(&mut out, 2)?;
+                    out.push('\\');
+                    out.push(match c {
+                        '\t' => 't',
+                        '\n' => 'n',
+                        '\u{b}' => 'v',
+                        '\u{c}' => 'f',
+                        _ => 'r',
+                    });
+                } else if c.is_ascii_alphanumeric() && leading {
+                    self.bytes.grow_string(&mut out, 4)?;
+                    out.push_str("\\x");
+                    push_hex(&mut out, cp, 2);
+                } else if c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()) {
+                    if cp <= 0xff {
+                        self.bytes.grow_string(&mut out, 4)?;
+                        out.push_str("\\x");
+                        push_hex(&mut out, cp, 2);
+                    } else {
+                        self.bytes.grow_string(&mut out, 6)?;
+                        out.push_str("\\u");
+                        push_hex(&mut out, cp, 4);
+                    }
+                } else if matches!(
+                    c,
+                    '!' | '"' | '#' | '%' | '&' | '\'' | ',' | '-' | ':' | ';' | '<' | '=' | '>'
+                        | '@' | '`' | '~'
+                ) {
+                    self.bytes.grow_string(&mut out, 4)?;
+                    out.push_str("\\x");
+                    push_hex(&mut out, cp, 2);
+                } else {
+                    self.bytes.grow_string(&mut out, c.len_utf8())?;
+                    out.push(c);
+                }
+            }
+        }
+        Ok(Value::new(Kind::Text(self.alloc(Cell::Text(out))?)).tagged(label))
     }
 
     fn escaped_source(&mut self, source: Value) -> Exec<Value> {
@@ -269,6 +346,7 @@ impl Vm {
         let (a, b) = arguments(self.heap.array(args)?);
         match method {
             "RegExp" => self.new_regexp(a, b),
+            "RegExp.escape" => self.regexp_escape(a),
             "RegExp.toString" => self.regexp_string(receiver),
             "RegExp.test" | "RegExp.exec" => {
                 let input = self.stringify(a)?;

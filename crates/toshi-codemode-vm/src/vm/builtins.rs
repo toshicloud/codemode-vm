@@ -8,8 +8,20 @@ pub(super) fn prototype_methods(name: &str) -> &'static [(&'static str, &'static
             ("toString", "Object.toString"),
         ],
         "Array" => &[("toString", "Array.toString")],
-        "String" => &[("localeCompare", "String.localeCompare")],
+        "String" => &[
+            ("localeCompare", "String.localeCompare"),
+            ("isWellFormed", "String.isWellFormed"),
+            ("toWellFormed", "String.toWellFormed"),
+        ],
         "Number" => &[("toLocaleString", "Number.toLocaleString")],
+        "Map" => &[
+            ("getOrInsert", "Map.getOrInsert"),
+            ("getOrInsertComputed", "Map.getOrInsertComputed"),
+        ],
+        "Uint8Array" => &[
+            ("toBase64", "Uint8Array.toBase64"),
+            ("toHex", "Uint8Array.toHex"),
+        ],
         _ => &[],
     }
 }
@@ -31,6 +43,8 @@ impl Vm {
                 Kind::Native(Native::Array) => "Array",
                 Kind::Native(Native::String) => "String",
                 Kind::Native(Native::Number) => "Number",
+                Kind::Native(Native::Builtin("Map")) => "Map",
+                Kind::Native(Native::Builtin("Uint8Array")) => "Uint8Array",
                 _ => return Ok(None),
             };
             return Ok(Some(Value::new(Kind::Native(Native::Prototype(name)))));
@@ -74,12 +88,20 @@ impl Vm {
                 Ok(Some(Value::new(Kind::Native(Native::Builtin(method)))))
             }
             Kind::Native(Native::Array) => self.arrays_get(obj, key),
-            Kind::Map(_) | Kind::Set(_) => self.collections_get(obj, key),
+            Kind::Native(Native::Builtin("Map")) | Kind::Map(_) | Kind::Set(_) => {
+                self.collections_get(obj, key)
+            }
+            Kind::Native(Native::Builtin("RegExp")) => self.matching_get(obj, key),
+            Kind::Native(Native::Error(_)) => Ok(
+                (key == "isError").then(|| Value::new(Kind::Native(Native::Builtin("Error.isError")))),
+            ),
             Kind::Date(_) | Kind::Native(Native::Builtin("Date")) => self.date_get(obj, key),
             Kind::Url(_)
             | Kind::UrlSearchParams(_)
             | Kind::Native(Native::Builtin("URL" | "URLSearchParams")) => self.url_get(obj, key),
-            Kind::Uint8Array(_) => self.typed_array_get(obj, key),
+            Kind::Native(Native::Builtin("Uint8Array")) | Kind::Uint8Array(_) => {
+                self.typed_array_get(obj, key)
+            }
             Kind::RegExp(_) => self.matching_get(obj, key),
             Kind::Native(Native::String) => self.strings_get(obj, key),
             Kind::Text(_) | Kind::Static(_) => {
@@ -136,7 +158,11 @@ impl Vm {
             Some("Date") => self.date_call(method, receiver, args),
             Some("URL" | "URLSearchParams") => self.url_call(method, receiver, args),
             Some("Uint8Array") => self.typed_array_call(method, receiver, args),
-            Some("Error") if method == "Error.toString" => self.error_string(receiver),
+            Some("Error") => match method {
+                "Error.toString" => self.error_string(receiver),
+                "Error.isError" => self.error_is_error(args),
+                _ => Err(invalid()),
+            },
             Some("structuredClone") => self.structured_clone_call(args),
             Some("RegExp") => self.matching_call(method, receiver, args),
             Some("String") => match method {

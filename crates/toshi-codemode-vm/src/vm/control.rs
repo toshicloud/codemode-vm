@@ -451,6 +451,9 @@ impl Vm {
                 }
             }
             Kind::Native(n) => {
+                if matches!(n, Native::PromiseMethod("try")) {
+                    return self.promise_try(chunk, args);
+                }
                 if let Native::Builtin(name) = n {
                     if !construct && name == "Date" {
                         let v = self.date_call_as_function()?;

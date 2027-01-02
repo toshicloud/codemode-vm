@@ -612,6 +612,37 @@ impl Vm {
         self.set(error, Value::new(Kind::Static("message")), message)?;
         Ok(error.tagged(message.label))
     }
+    pub(super) fn error_is_error(&mut self, args: Id) -> Exec<Value> {
+        let value = self
+            .heap
+            .array(args)?
+            .first()
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+        let is = match value.kind {
+            Kind::Object(id) => matches!(self.heap.get(id)?, Cell::Object(_, Some(_))),
+            _ => false,
+        };
+        Ok(Value::new(Kind::Bool(is)).tagged(value.label))
+    }
+
+    fn install_error_cause(&mut self, err: Value, options: Value) -> Exec<Value> {
+        let Some(id) = options.id() else {
+            return Ok(err);
+        };
+        if !matches!(self.heap.get(id)?, Cell::Object(..)) {
+            return Ok(err);
+        }
+        let key = Value::new(Kind::Static("cause"));
+        let Some((cause, _)) = self.own_property(id, key)? else {
+            return Ok(err);
+        };
+        let cause_label = self.heap.label(cause)?.join(options.label);
+        let label = err.label.join(options.label).join(cause_label);
+        self.set(err, key.tagged(options.label), cause.tagged(options.label))?;
+        Ok(err.tagged(label))
+    }
+
     pub(super) fn native(
         &mut self,
         chunk: &Chunk,
@@ -671,6 +702,7 @@ impl Vm {
             }
             Native::Error("AggregateError") => {
                 let message = values.get(1).copied().unwrap_or(Value::UNDEFINED);
+                let options = values.get(2).copied().unwrap_or(Value::UNDEFINED);
                 let items = self.iterable(first)?;
                 let errors = self.array()?.tagged(first.label);
                 self.extend(errors, items, 0)?;
@@ -681,15 +713,23 @@ impl Vm {
                 };
                 let err = self.make_error(Some(chunk), "AggregateError", message)?;
                 self.set(err, Value::new(Kind::Static("errors")), errors)?;
+                let err = self.install_error_cause(err, options)?;
                 Ok(err.tagged(self.heap.label(errors)?))
             }
             Native::Error(kind) => {
+                let options = self
+                    .heap
+                    .array(args)?
+                    .get(1)
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED);
                 let message = if first.kind == Kind::Undefined {
                     Value::new(Kind::Static("")).tagged(first.label)
                 } else {
                     self.stringify(first)?
                 };
-                self.make_error(Some(chunk), kind, message)
+                let err = self.make_error(Some(chunk), kind, message)?;
+                self.install_error_cause(err, options)
             }
             Native::Console => Err(exception("TypeError", "console is not callable")),
         }

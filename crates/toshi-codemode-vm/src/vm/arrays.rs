@@ -23,6 +23,7 @@ impl Vm {
         let name = match obj.kind {
             Kind::Native(Native::Array) => match key {
                 "from" => "Array.from",
+                "fromAsync" => "Array.fromAsync",
                 "of" => "Array.of",
                 "isArray" => "Array.isArray",
                 _ => return Ok(None),
@@ -76,6 +77,7 @@ impl Vm {
             }
             "Array.from" if b.kind == Kind::Undefined => return self.array_from(a),
             "Array.from" => return Err(exception("TypeError", "expected mapping function")),
+            "Array.fromAsync" => return self.start_array_from_async(a, b, c),
             _ => {}
         }
         let Kind::Array(id) = receiver.kind else {

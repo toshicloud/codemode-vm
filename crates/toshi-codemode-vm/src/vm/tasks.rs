@@ -43,6 +43,9 @@ pub(super) enum Action {
         out: Id,
         index: usize,
     },
+    FromAsync {
+        out: Id,
+    },
     Root,
 }
 #[derive(Clone, Copy, Debug)]
@@ -90,7 +93,7 @@ impl Tasks {
             fuel.consume(1)?;
             heap.mark(Some(r.source))?;
             match r.action {
-                Action::Member { out, .. } => heap.mark(Some(out))?,
+                Action::Member { out, .. } | Action::FromAsync { out } => heap.mark(Some(out))?,
                 Action::Forward(id, prior) => {
                     heap.mark(Some(id))?;
                     heap.mark(prior.and_then(|p| p.value.id()))?;
@@ -197,15 +200,22 @@ impl Vm {
     pub(super) fn finish_callback(&mut self, out: Id, prior: Option<Reply>, reply: Reply) -> Exec {
         self.stack.truncate(self.frame.base);
         self.frame = Frame::default();
-        self.heap.tasks.idle = true;
         if !reply.rejected
             && let Some(original) = prior
         {
             let id = self.as_promise(reply.value)?;
             self.link(out, id)?;
-            self.subscribe(id, Action::Forward(out, Some(original)))
+            self.subscribe(id, Action::Forward(out, Some(original)))?;
         } else {
-            self.resolve(out, reply)
+            self.resolve(out, reply)?;
+        }
+        if let Some(caller) = self.frames.pop() {
+            self.frame = caller;
+            self.heap.tasks.idle = false;
+            self.push(Value::new(Kind::Promise(out)))
+        } else {
+            self.heap.tasks.idle = true;
+            Ok(())
         }
     }
     pub(super) fn finish_root(&mut self, reply: Reply) -> Exec {
@@ -325,6 +335,7 @@ impl Vm {
                 },
             )?,
             Action::Member { out, index } => self.member(out, index, reply)?,
+            Action::FromAsync { out } => self.async_from_step(chunk, out, reply)?,
             Action::Root => self.heap.tasks.completed = Some(reply),
         }
         Ok(None)

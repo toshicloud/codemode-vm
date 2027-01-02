@@ -535,6 +535,9 @@ mod numeric;
 #[path = "integration/strings.rs"]
 mod strings;
 
+#[path = "integration/es2025_builtins.rs"]
+mod es2025_builtins;
+
 #[path = "integration/objects.rs"]
 mod objects;
 #[path = "integration/session.rs"]

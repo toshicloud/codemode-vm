@@ -82,6 +82,10 @@ enum View {
 
 impl Vm {
     pub(super) fn collections_get(&self, obj: Value, key: &str) -> Exec<Option<Value>> {
+        if obj.kind == Kind::Native(Native::Builtin("Map")) {
+            return Ok((key == "groupBy")
+                .then(|| Value::new(Kind::Native(Native::Builtin("Map.groupBy")))));
+        }
         let map = match obj.kind {
             Kind::Map(_) => true,
             Kind::Set(_) => false,
@@ -146,6 +150,8 @@ impl Vm {
             }
             "get" if map => "Map.get",
             "set" if map => "Map.set",
+            "getOrInsert" if map => "Map.getOrInsert",
+            "getOrInsertComputed" if map => "Map.getOrInsertComputed",
             "add" if !map => "Set.add",
             "union" if !map => "Set.union",
             "intersection" if !map => "Set.intersection",
@@ -180,6 +186,15 @@ impl Vm {
                 data.insert(self, key, value)?;
                 Ok(receiver)
             }
+            "Map.getOrInsert" => {
+                let label = receiver.label.join(self.heap.label(key)?);
+                if let Some(existing) = self.map_entry(receiver, key)? {
+                    return Ok(existing.tagged(label));
+                }
+                self.map_insert(receiver, key, value)?;
+                Ok(value.tagged(label).tagged(self.heap.label(value)?))
+            }
+            "Map.getOrInsertComputed" => Err(invalid()),
             "Map.get" | "Map.has" | "Set.has" | "Map.delete" | "Set.delete" => {
                 let found = data.find(self, key)?;
                 let mut label = receiver.label.join(self.heap.label(key)?);
@@ -223,6 +238,31 @@ impl Vm {
             | "Set.isDisjointFrom" => self.set_operation(method, receiver, key),
             _ => Err(exception("TypeError", "invalid collection method")),
         }
+    }
+
+    /// Map lookup preserving map, key and stored entry provenance.
+    pub(super) fn map_entry(&mut self, obj: Value, key: Value) -> Exec<Option<Value>> {
+        if !matches!(obj.kind, Kind::Map(_)) {
+            return Err(exception("TypeError", "incompatible collection receiver"));
+        }
+        let data = Storage::of(obj)?;
+        let Some(i) = data.find(self, key)? else {
+            return Ok(None);
+        };
+        let label = self
+            .heap
+            .label(obj)?
+            .join(self.heap.label(key)?)
+            .join(data.entry_label(self, i)?);
+        Ok(Some(data.slot(self, i + 1)?.tagged(label)))
+    }
+
+    /// Insert into a Map with SameValueZero key equality and provenance joining.
+    pub(super) fn map_insert(&mut self, obj: Value, key: Value, value: Value) -> Exec {
+        if !matches!(obj.kind, Kind::Map(_)) {
+            return Err(exception("TypeError", "incompatible collection receiver"));
+        }
+        Storage::of(obj)?.insert(self, key, value)
     }
 
     fn new_collection(&mut self, map: bool, source: Value) -> Exec<Value> {
