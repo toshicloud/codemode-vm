@@ -18,8 +18,8 @@ enum Backend {
     Lookaround(fancy_regex::Regex),
 }
 
-/// Text that continued searches pay full price for before a regex earns a meter. Even for a large
-/// pattern, building one costs about as much as reading this.
+/// Text that continued searches pay full price for before a regex earns a meter. That more than pays
+/// for building one.
 const METER_AFTER: usize = 1 << 20;
 /// With no more text left than this, the full price is small.
 const METER_MIN_TEXT: usize = 1024;
@@ -141,8 +141,8 @@ impl BudgetedRegex {
         self.charged
     }
 
-    /// Fuel for a search from `start`: for the text it reads if that can be measured, else for all
-    /// that is left. A search from the beginning always pays for the whole text.
+    /// Fuel for a search from `start`: an estimate of its work if the text it reads can be measured,
+    /// else a unit for each byte left. A search from the beginning always pays for the whole text.
     fn price(&mut self, input: &str, start: usize) -> usize {
         let rest = input.len().saturating_sub(start);
         if start == 0 || rest <= METER_MIN_TEXT {
@@ -168,7 +168,7 @@ impl BudgetedRegex {
         };
         // Few searches can read this much of what's left, so those may as well pay in full.
         match meter.settled(input, start, (rest / 64).max(256)) {
-            Ok(Some(read)) => rest.min(read * meter.rate),
+            Ok(Some(read)) => rest.min(meter.fuel(read, rest)),
             Ok(None) => rest,
             Err(_) => {
                 // A pattern that fills the cache costs more to measure than that saves.

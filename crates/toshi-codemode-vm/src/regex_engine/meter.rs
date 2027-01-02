@@ -6,7 +6,7 @@
 
 use regex_automata::hybrid::dfa::{Cache, DFA};
 use regex_automata::hybrid::{CacheError, StartError};
-use regex_automata::nfa::thompson;
+use regex_automata::nfa::thompson::NFA;
 use regex_automata::util::{start::Config, syntax};
 use regex_automata::{Input, MatchKind};
 
@@ -15,30 +15,39 @@ use super::RegexFlags;
 /// At worst the engine steps every state of the pattern for every byte. A unit of fuel buys about this
 /// many steps.
 const STATES_PER_FUEL: usize = 8;
+/// Largest table the engine's backtracker clears before it looks for groups: a bit for every state and
+/// byte left. A unit of fuel buys about a KiB.
+const MAX_TABLE: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub(super) struct Meter {
     dfa: DFA,
     cache: Cache,
-    /// Fuel for each byte read.
-    pub(super) rate: usize,
+    states: usize,
+    groups: bool,
 }
 
 impl Meter {
     /// Build from a pattern the linear engine accepted. `None` when it doesn't fit.
     ///
-    /// The heap isn't charged for a meter. Every regex reserves `size_limit` bytes for its program, and
-    /// one this small leaves room there for the meter's NFA and DFA states.
+    /// The heap isn't charged for a meter, which keeps about a sixteenth of the `size_limit` bytes that
+    /// every regex reserves for its program: half for the NFA and half for DFA states.
     pub(super) fn build(pattern: &str, flags: RegexFlags, size_limit: usize) -> Option<Self> {
-        let limit = size_limit / 8;
-        let dfa = DFA::builder()
+        let limit = size_limit / 32;
+        // Keep the groups. The engine steps their states too, and a counted repeat copies them.
+        let nfa = NFA::compiler()
             .syntax(
                 syntax::Config::new()
                     .case_insensitive(flags.ignore_case)
                     .multi_line(flags.multiline)
                     .dot_matches_new_line(flags.dot_all),
             )
-            .thompson(thompson::Config::new().nfa_size_limit(Some(limit)))
+            .configure(NFA::config().nfa_size_limit(Some(limit)))
+            .build(pattern)
+            .ok()?;
+        let states = nfa.states().len();
+        let groups = nfa.group_info().explicit_slot_len() > 0;
+        let dfa = DFA::builder()
             .configure(
                 DFA::config()
                     .match_kind(MatchKind::LeftmostFirst)
@@ -48,11 +57,26 @@ impl Meter {
                     // Fail when the cache is full instead of starting over.
                     .minimum_cache_clear_count(Some(0)),
             )
-            .build(pattern)
+            .build_from_nfa(nfa)
             .ok()?;
         let cache = dfa.create_cache();
-        let rate = 1 + dfa.get_nfa().states().len() / STATES_PER_FUEL;
-        Some(Self { dfa, cache, rate })
+        Some(Self {
+            dfa,
+            cache,
+            states,
+            groups,
+        })
+    }
+
+    /// Estimated fuel for a search settled by `read` of the `rest` bytes left.
+    pub(super) fn fuel(&self, read: usize, rest: usize) -> usize {
+        let steps = read.saturating_mul(1 + self.states / STATES_PER_FUEL);
+        let table = self.states.saturating_mul(rest) / 8;
+        if self.groups && table <= MAX_TABLE {
+            steps.saturating_add(table / 1024)
+        } else {
+            steps
+        }
     }
 
     /// How many bytes after `start` settle the search: nothing later can change its result. `None` when

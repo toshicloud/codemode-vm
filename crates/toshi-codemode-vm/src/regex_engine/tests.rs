@@ -276,7 +276,7 @@ fn searches_that_read_on_past_a_match_pay_in_full() -> Result<(), VmError> {
 fn a_bigger_pattern_pays_more_for_the_same_text() -> Result<(), VmError> {
     let text = "plain words ".repeat(1000);
     let (small, _) = visit("[a-z]+", "gu", &text)?;
-    let (big, full) = visit(r"(?:\p{L}{5}|\p{L})+", "gu", &text)?;
+    let (big, full) = visit(r"(?:\p{L}{2}|\p{L})+", "gu", &text)?;
     assert!(small * 2 < big && big < full, "{small}, {big}, {full}");
     Ok(())
 }
@@ -326,4 +326,18 @@ fn a_pattern_that_fills_its_cache_loses_its_meter() -> Result<(), VmError> {
     }
     assert!(had_meter && !re.has_meter());
     Ok(())
+}
+
+#[test]
+fn groups_and_the_table_for_them_cost_fuel() {
+    let build = |pattern| {
+        meter::Meter::build(pattern, RegexFlags::default(), DEFAULT_REGEX_SIZE_LIMIT).expect("fits")
+    };
+    // A counted repeat copies the groups inside it, and the engine steps every copy.
+    let (plain, grouped) = (build("(?:[a-z]?){20}X"), build("(?:()()()()[a-z]?){20}X"));
+    assert!(grouped.fuel(4, 0) > 3 * plain.fuel(4, 0));
+    // The table grows with the text left, and the engine does without one that's too big.
+    let table = build("([a-z]?)?X");
+    assert!(table.fuel(3, 150_000) > table.fuel(3, 0) + 100);
+    assert_eq!(table.fuel(3, 1 << 30), table.fuel(3, 0));
 }
