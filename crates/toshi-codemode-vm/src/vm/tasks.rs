@@ -1,5 +1,7 @@
 //! Detached activations and FIFO microtasks live in the arena. Only the
 //! currently running activation uses the interpreter's operand stack.
+use std::num::NonZeroUsize;
+
 use super::*;
 use crate::CallId;
 
@@ -48,6 +50,31 @@ pub(super) enum Action {
     },
     Root,
 }
+impl Action {
+    pub(super) fn target_promise(self) -> Option<Id> {
+        match self {
+            Self::Forward(out, _)
+            | Self::Then { out, .. }
+            | Self::Thenable { out, .. }
+            | Self::Member { out, .. }
+            | Self::FromAsync { out } => Some(out),
+            Self::Resume(_) | Self::Root => None,
+        }
+    }
+
+    pub(super) fn edge_pair(self, part: usize) -> [Option<Id>; 2] {
+        match (self, part) {
+            (Self::Member { out, .. } | Self::FromAsync { out }, 0) => [Some(out), None],
+            (Self::Forward(id, prior), 0) => [Some(id), prior.and_then(|p| p.value.id())],
+            (Self::Then { out, ok, .. }, 0) => [Some(out), ok.id()],
+            (Self::Then { err, .. }, 1) => [err.id(), None],
+            (Self::Thenable { out, value, .. }, 0) => [Some(out), value.id()],
+            (Self::Thenable { then, .. }, 1) => [then.id(), None],
+            _ => [None, None],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Reaction {
     pub source: Id,
@@ -61,23 +88,45 @@ struct Suspended {
     handlers: Vec<Handler>,
 }
 
+#[derive(Debug)]
+enum SuspendedSlot {
+    Live(Suspended),
+    Free(Option<usize>),
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Tasks {
     pub(super) idle: bool,
-    pub(super) waiting: Vec<Reaction>,
+    // Unsettled promises that currently own at least one waiter.
+    pub(super) waiter_promises: Vec<Id>,
     pub(super) ready: Vec<(Reaction, Reply)>,
-    head: usize,
-    suspended: Vec<Option<Suspended>>,
+    pub(super) head: usize,
+    suspended: Vec<SuspendedSlot>,
+    suspended_free: Option<usize>,
     pub(super) rejections: Vec<Id>,
+    // Dense active (CallId, Promise Id) pairs + O(1) CallId.index() -> pos + 1 map.
     pub(super) calls: Vec<(CallId, Id)>,
+    pub(super) call_slots: Vec<Option<NonZeroUsize>>,
     pub(super) completed: Option<Reply>,
 }
 
 impl Tasks {
-    pub(super) fn reactions(&self) -> impl Iterator<Item = &Reaction> {
-        self.waiting
-            .iter()
-            .chain(self.ready[self.head..].iter().map(|x| &x.0))
+    pub(super) fn call_promise(&self, id: CallId) -> Option<Id> {
+        let pos = (*self.call_slots.get(id.index()?)?)?.get() - 1;
+        self.calls.get(pos).map(|&(_, out)| out)
+    }
+
+    pub(super) fn take_call(&mut self, id: CallId) -> Option<Id> {
+        let idx = id.index()?;
+        let pos = self.call_slots.get_mut(idx)?.take()?.get() - 1;
+        let (_, out) = self.calls.swap_remove(pos);
+        if let Some(&(moved, _)) = self.calls.get(pos)
+            && let Some(moved_idx) = moved.index()
+            && let Some(slot) = self.call_slots.get_mut(moved_idx)
+        {
+            *slot = NonZeroUsize::new(pos.saturating_add(1));
+        }
+        Some(out)
     }
 
     pub(super) fn trace(&self, heap: &mut Arena, fuel: &mut FuelBudget) -> Exec {
@@ -89,7 +138,11 @@ impl Tasks {
             fuel.consume(1)?;
             heap.mark(Some(id))?;
         }
-        for r in self.reactions() {
+        for &id in &self.waiter_promises {
+            fuel.consume(1)?;
+            heap.mark(Some(id))?;
+        }
+        for &(r, _) in &self.ready[self.head..] {
             fuel.consume(1)?;
             heap.mark(Some(r.source))?;
             match r.action {
@@ -118,7 +171,7 @@ impl Tasks {
         }
         for slot in &self.suspended {
             fuel.consume(1)?;
-            if let Some(s) = slot {
+            if let SuspendedSlot::Live(s) = slot {
                 s.frame.trace(heap)?;
                 fuel.consume((s.operands.len() + s.handlers.len()) as u64)?;
                 for &v in &s.operands {
@@ -178,14 +231,19 @@ impl Vm {
             operands,
             handlers,
         };
-        let slots = &mut self.heap.tasks.suspended;
-        self.fuel.consume(slots.len() as u64)?;
-        let index = if let Some(i) = slots.iter().position(Option::is_none) {
-            *slots.get_mut(i).ok_or_else(invalid)? = Some(suspended);
+        let tasks = &mut self.heap.tasks;
+        let index = if let Some(i) = tasks.suspended_free {
+            let slot = tasks.suspended.get_mut(i).ok_or_else(invalid)?;
+            let SuspendedSlot::Free(next) = *slot else {
+                return Err(invalid());
+            };
+            tasks.suspended_free = next;
+            *slot = SuspendedSlot::Live(suspended);
             i
         } else {
-            self.bytes.push(slots, Some(suspended))?;
-            slots.len() - 1
+            self.bytes
+                .push(&mut tasks.suspended, SuspendedSlot::Live(suspended))?;
+            tasks.suspended.len() - 1
         };
         self.subscribe(source, Action::Resume(index))?;
         if let Some(out) = output {
@@ -262,11 +320,13 @@ impl Vm {
         }
         match reaction.action {
             Action::Resume(i) => {
-                let suspended = tasks
-                    .suspended
-                    .get_mut(i)
-                    .and_then(Option::take)
-                    .ok_or_else(invalid)?;
+                let slot = tasks.suspended.get_mut(i).ok_or_else(invalid)?;
+                let SuspendedSlot::Live(suspended) =
+                    std::mem::replace(slot, SuspendedSlot::Free(tasks.suspended_free))
+                else {
+                    return Err(invalid());
+                };
+                tasks.suspended_free = Some(i);
                 self.frame = suspended.frame;
                 tasks.idle = false;
                 self.fuel

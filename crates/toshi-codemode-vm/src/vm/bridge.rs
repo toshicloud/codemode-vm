@@ -2,6 +2,7 @@
 //! cancellation, timers and delivery of responses. No future is parked here.
 use super::*;
 use crate::{CallDisposition, CallId, EffectClass};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -16,7 +17,7 @@ pub(super) struct Bridge {
     pub now: u64,
     pub pending: Option<StepResult>,
     pub cancelled: Vec<CallId>,
-    pub call_sites: Vec<(CallId, String)>,
+    pub call_sites: Vec<Option<String>>,
     pub suspensions: usize,
     pub quiesce: u64,
 }
@@ -173,6 +174,33 @@ impl Vm {
                 return Err(err);
             }
         };
+        let idx = match call.index().ok_or_else(invalid) {
+            Ok(idx) => idx,
+            Err(err) => {
+                self.bytes.release(site_cap);
+                return Err(err);
+            }
+        };
+        let site_needed = (idx + 1).saturating_sub(self.bridge.call_sites.len());
+        if site_needed > 0
+            && let Err(err) = self.bytes.grow_vec(&mut self.bridge.call_sites, site_needed)
+        {
+            self.bytes.release(site_cap);
+            return Err(err);
+        }
+        let slot_needed = (idx + 1).saturating_sub(self.heap.tasks.call_slots.len());
+        if slot_needed > 0
+            && let Err(err) = self
+                .bytes
+                .grow_vec(&mut self.heap.tasks.call_slots, slot_needed)
+        {
+            self.bytes.release(site_cap);
+            return Err(err);
+        }
+        if let Err(err) = self.bytes.grow_vec(&mut self.heap.tasks.calls, 1) {
+            self.bytes.release(site_cap);
+            return Err(err);
+        }
         let id = match self.promise() {
             Ok(id) => id,
             Err(err) => {
@@ -180,17 +208,24 @@ impl Vm {
                 return Err(err);
             }
         };
-        self.state_mut(id)?.host = Some(call);
-        if let Err(err) = self.bytes.push(&mut self.heap.tasks.calls, (call, id)) {
-            self.bytes.release(site_cap);
-            return Err(err);
+        let promise = self.state_mut(id)?;
+        promise.host = Some(call);
+        promise.has_host = true;
+        let pos = self.heap.tasks.calls.len();
+        self.heap.tasks.calls.push((call, id));
+        if idx >= self.heap.tasks.call_slots.len() {
+            self.heap.tasks.call_slots.resize(idx + 1, None);
         }
-        self.bridge.call_sites.push((call, call_site));
+        self.heap.tasks.call_slots[idx] = NonZeroUsize::new(pos.saturating_add(1));
+        if idx >= self.bridge.call_sites.len() {
+            self.bridge.call_sites.resize(idx + 1, None);
+        }
+        self.bridge.call_sites[idx] = Some(call_site);
         Ok(Value::new(Kind::Promise(id)))
     }
     // During shutdown the executor only owes the nursery an acknowledgement.
     // Do not import data or spend ordinary VM fuel on that path.
-    fn delivery(&mut self, id: CallId, ok: bool) -> Exec<Option<(usize, Id)>> {
+    fn delivery(&mut self, id: CallId, ok: bool) -> Exec<Option<Id>> {
         if self.nursery.disposition(id) != Some(CallDisposition::InFlight) {
             return Err(VmError::UnknownCall(id.0));
         }
@@ -203,20 +238,19 @@ impl Vm {
             }
             return Ok(None);
         }
-        let calls = &self.heap.tasks.calls;
-        self.fuel.consume(calls.len() as u64)?;
-        let pos = calls
-            .iter()
-            .position(|&(c, _)| c == id)
+        self.fuel.consume(1)?;
+        let out = self
+            .heap
+            .tasks
+            .call_promise(id)
             .ok_or(VmError::UnknownCall(id.0))?;
-        let out = calls[pos].1;
         self.state_of(out)?;
-        Ok(Some((pos, out)))
+        Ok(Some(out))
     }
     fn accept(
         &mut self,
         id: CallId,
-        (pos, out): (usize, Id),
+        out: Id,
         reply: Reply,
         #[cfg(feature = "snapshots")] event: Option<snapshot::Event>,
     ) -> Exec {
@@ -247,7 +281,7 @@ impl Vm {
         }
         #[cfg(not(feature = "snapshots"))]
         prepared?;
-        self.heap.tasks.calls.swap_remove(pos);
+        self.heap.tasks.take_call(id);
         self.drop_call_site(id);
         self.session.has_read_secret |= reply.value.label.is_secret();
         #[cfg(feature = "snapshots")]
@@ -375,8 +409,7 @@ impl Vm {
     }
 
     fn take_call_site(&mut self, id: CallId) -> Option<String> {
-        let pos = self.bridge.call_sites.iter().position(|(c, _)| *c == id)?;
-        Some(self.bridge.call_sites.swap_remove(pos).1)
+        self.bridge.call_sites.get_mut(id.index()?)?.take()
     }
 
     fn drop_call_site(&mut self, id: CallId) {
@@ -446,13 +479,13 @@ impl Vm {
         self.bytes
             .release(wait.to_cancel.capacity() * size_of::<CallId>());
         self.bridge.cancelled.extend(wait.to_cancel);
-        for pos in (0..self.heap.tasks.calls.len()).rev() {
+        for &id in calls {
             self.fuel.consume(1)?;
-            let (id, promise) = self.heap.tasks.calls[pos];
             if matches!(
                 self.nursery.disposition(id),
                 Some(CallDisposition::Cancelled | CallDisposition::NeverDispatched)
-            ) {
+            ) && let Some(promise) = self.heap.tasks.take_call(id)
+            {
                 let error = self.tool_error(
                     id,
                     "cancelled",
@@ -463,7 +496,6 @@ impl Vm {
                 self.drop_call_site(id);
                 self.state_mut(promise)?.observed = true;
                 self.resolve(promise, Reply::err(error))?;
-                self.heap.tasks.calls.swap_remove(pos);
             }
         }
         Ok(())
